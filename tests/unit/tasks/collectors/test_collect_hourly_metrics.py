@@ -488,24 +488,20 @@ class TestCollectHourlyMetricsRowLimit:
                 },
             ),
             patch("apps.tasks.collectors.collect_hourly_metrics.generic_collect_metrics", mock_generic),
-            patch("apps.tasks.collectors.collect_hourly_metrics.settings") as mock_settings,
         ):
-            mock_settings.JOBEVENT_ROW_LIMIT = 2_000_000
             kwargs = {"collector_type": collector_type}
             if hour_ts:
                 kwargs["hour_timestamp"] = hour_ts.isoformat()
             collect_hourly_metrics(**kwargs)
 
-    def test_row_limit_injected_for_main_jobevent_service(self):
-        """row_limit must be added to collector_kwargs for main_jobevent_service."""
+    def test_main_jobevent_service_never_samples(self):
+        """Disable both caps even when the installed Utility predates the unlimited default."""
         mock_generic = MagicMock(return_value={"status": "success"})
         self._run("main_jobevent_service", mock_generic, hour_ts=datetime(2024, 1, 1, tzinfo=UTC))
 
         _, call_kwargs = mock_generic.call_args
-        assert "row_limit" in call_kwargs["collector_kwargs"], (
-            "row_limit should be injected into collector_kwargs for main_jobevent_service"
-        )
-        assert call_kwargs["collector_kwargs"]["row_limit"] == 2_000_000
+        assert call_kwargs["collector_kwargs"]["row_limit"] is None
+        assert call_kwargs["collector_kwargs"]["job_limit"] is None
 
     def test_row_limit_not_injected_for_other_collectors(self):
         """row_limit must NOT appear in collector_kwargs for other collector types."""

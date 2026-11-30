@@ -102,8 +102,8 @@ def collect_analytics_on_demand(**kwargs) -> dict[str, Any]:
         (
             {},
             {
-                "row_limit": settings.JOBEVENT_ROW_LIMIT,
-                "job_limit": settings.JOBEVENT_JOB_LIMIT,
+                "row_limit": None,
+                "job_limit": None,
             },
         )[entry.collector_type == "main_jobevent_service"]
     )

@@ -22,6 +22,8 @@ export METRICS_SERVICE_POC_ANALYTICS_STORE=/absolute/path/to/analytics
 
 Use a completed window. Save the returned UUID as `GEN`. Files are at `$METRICS_SERVICE_POC_ANALYTICS_STORE/$GEN/`. The manifest records checksums, row counts, source, window and observation time. Snapshots are observed now, not reconstructed as of the historical window. All collectors must succeed before the generation becomes visible. Repeating the same source/window reuses the generation. Use a store accessible to the worker and web processes.
 
+For large event tables see [uncapped event collection and Controller index plans](poc-controller-event-scans.md), including the read-only plan inspector and fetch-size tuning.
+
 **To schedule collection:** configure `METRICS_SERVICE_FEATURE__PARQUET_COLLECTOR_POC=true`, `METRICS_SERVICE_POC_ANALYTICS_SOURCE_UUID` and the store on the scheduler/worker. Run `manage.py metrics_service init-system-tasks` through the normal deployment procedure. The `hourly_parquet_generation` task runs at minute 15 with the previous hour pinned in the dispatch record. Scheduling collects locally; delivery is a separate explicit operation.
 
 ## Export or send

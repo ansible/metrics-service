@@ -9,7 +9,6 @@ import logging
 from datetime import timedelta
 from typing import Any
 
-from django.conf import settings
 from django.utils import timezone
 
 from apps.dashboard_reports.job_definition import is_nan, prepare_dashboard_records, select_dashboard_jobs
@@ -175,8 +174,8 @@ def collect_hourly_metrics(**kwargs) -> dict[str, Any]:
 
     collector_kwargs: dict[str, Any] = {"since": start_datetime, "until": end_datetime}
     if collector_type == "main_jobevent_service":
-        collector_kwargs["row_limit"] = settings.JOBEVENT_ROW_LIMIT
-        collector_kwargs["job_limit"] = settings.JOBEVENT_JOB_LIMIT
+        # Also disables the historical defaults when running against an older Utility wheel.
+        collector_kwargs.update(row_limit=None, job_limit=None)
 
     # Use generic collector with hourly-specific time window
     return generic_collect_metrics(

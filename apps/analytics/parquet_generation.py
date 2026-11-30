@@ -70,7 +70,8 @@ def open_dataset(path, manifest, name):
 
 class DatasetWriter(RowBatchOutput):
     def __init__(self, path, excluded, key_field):
-        super().__init__()
+        # Transfer batch only: drain the cursor to EOF regardless of this setting.
+        super().__init__(batch_size=int(getattr(settings, "POC_ANALYTICS_FETCH_ROWS", 2048)))
         self.path = path
         self.excluded = excluded
         self.key_field = key_field
@@ -124,6 +125,8 @@ def _gather(connection, stage, since, until):
         kwargs = {"since": since, "until": until} if windowed else {}
         if name == "controller.main_jobevent_service":
             kwargs.update(row_limit=None, job_limit=None)
+        if name == "controller.events_table":
+            kwargs["ordered"] = False
         if name == "hcc.workflow_job_node_table":
             kwargs["controller_export"] = True
         try:
