@@ -32,7 +32,19 @@ def collect_parquet_window(hour_timestamp, **kwargs):
     source = UUID(str(settings.POC_ANALYTICS_SOURCE_UUID))
     since = datetime.fromisoformat(hour_timestamp)
     manifest = collect(connections["awx"], source, since, since + timedelta(hours=1))
-    return create_task_result("success", {"generation": manifest["generation"], "datasets": len(manifest["datasets"])})
+    return create_task_result("success", parquet_collection_result(manifest))
+
+
+def parquet_collection_result(manifest):
+    """Optionally feed the Dashboard only after collection has committed."""
+    result = {"generation": manifest["generation"], "datasets": len(manifest["datasets"])}
+    if getattr(settings, "POC_PARQUET_DASHBOARD", False):
+        from apps.dashboard_reports.parquet import project_dashboard
+        from apps.tasks.task_groups import get_feature_enabled_from_db
+
+        if get_feature_enabled_from_db("DASHBOARD_COLLECTION", raise_errors=True):
+            result["dashboard"] = project_dashboard(manifest["generation"])
+    return result
 
 
 def _collector_func(collector_type: str, mode: str):

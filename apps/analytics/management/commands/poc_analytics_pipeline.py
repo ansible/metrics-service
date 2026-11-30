@@ -18,19 +18,23 @@ class Command(BaseCommand):
         collect.add_argument("--expected-source", required=True, type=UUID)
         for arg in ("since", "until"):
             collect.add_argument("--" + arg, required=True, type=datetime.fromisoformat)
-        for kind in ("prepare", "send-hcc", "send-segment"):
+        for kind in ("prepare", "send-hcc", "send-segment", "project-dashboard"):
             subs.add_parser(kind).add_argument("generation", type=UUID)
 
     def handle(self, *args, **options):
         from apps.analytics.parquet_delivery import deliver
         from apps.analytics.parquet_exports import prepare
         from apps.analytics.parquet_generation import collect, generation_path
+        from apps.analytics.tasks import parquet_collection_result
+        from apps.dashboard_reports.parquet import project_dashboard
 
         action = options["action"]
         try:
             if action == "collect":
                 manifest = collect(connections["awx"], options["expected_source"], options["since"], options["until"])
-                result = {"generation": manifest["generation"], "datasets": len(manifest["datasets"])}
+                result = parquet_collection_result(manifest)
+            elif action == "project-dashboard":
+                result = project_dashboard(options["generation"])
             elif action == "prepare":
                 path = generation_path(options["generation"])
                 result = {dest: str(prepare(path, dest)) for dest in ("hcc", "segment")}

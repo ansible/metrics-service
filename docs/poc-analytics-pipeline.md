@@ -8,6 +8,7 @@ Metrics Service runs the Controller collectors through its read-only `awx` conne
 | HCC | A versioned JSON member bundle and split CSV tarballs with `config.json` and `manifest.json`. Includes the raw modified-time `events_table`, not the filtered event-module rollup. Each tarball is uploaded as multipart `file`. |
 | Segment | Existing Utility rollup processors transform nine Controller datasets read **from Parquet**; `anonymize_rollups` produces the payload and `StorageSegment` sends track events through `/v1/batch`. Raw archives and Controller identity are not Segment inputs. |
 | BI | Admins/auditors can discover generations and page a registry dataset from an immutable generation. Internal `hcc.*` projections are not exposed. The existing JSON endpoints retain their existing contract. |
+| Automation Dashboard | DuckDB joins the generation's `controller.unified_jobs_dashboard` and `controller.job_host_summary_service` files. Terminal jobs, labels, template metadata and per-job host summaries populate the existing dashboard tables. Reports continue using their normal permissions, cost settings and filters. |
 
 ## Run one collection
 
@@ -27,6 +28,22 @@ For large event tables see [uncapped event collection and Controller index plans
 **To schedule collection:** configure `METRICS_SERVICE_FEATURE__PARQUET_COLLECTOR_POC=true`, `METRICS_SERVICE_POC_ANALYTICS_SOURCE_UUID` and the store on the scheduler/worker. Run `manage.py metrics_service init-system-tasks` through the normal deployment procedure. The `hourly_parquet_generation` task runs at minute 15 with the previous hour pinned in the dispatch record. Scheduling collects locally; delivery is a separate explicit operation.
 
 ## Export or send
+
+### Feed the Automation Dashboard
+
+Set `METRICS_SERVICE_POC_ANALYTICS_SOURCE_UUID` to the single Controller whose job IDs belong in this dashboard. The service database must be migrated and `DASHBOARD_COLLECTION` enabled. To project an existing window (Controller need not be reachable):
+
+```sh
+.venv/bin/python manage.py poc_analytics_pipeline project-dashboard "$GEN"
+```
+
+To project after every successful manual or scheduled collection, also set `METRICS_SERVICE_POC_PARQUET_DASHBOARD=true`. When the hourly Parquet collector is enabled, this setting replaces the legacy hourly dashboard hooks with the Parquet feed. Existing one-time backfills, explicitly requested direct Controller syncs and retention jobs retain their own behavior.
+
+The projection checks the source and file checksums and writes one generation transactionally. Replaying the same generation updates rows by job ID; it does not add duplicate runs or hosts. Check `GET /api/v1/dashboard_reports/report/` using a period covering the generation and the normal dashboard credentials. Unlike BI reads, dashboard requests need no generation parameter.
+
+Launcher usernames are intentionally absent from public Parquet. The projector preserves a known username on the same job if the launcher ID still matches; a newly projected job has its Controller launcher ID but no username. Personal leaderboard views that match by username cannot attribute those new jobs from these files alone.
+
+### HCC and Segment
 
 ```sh
 .venv/bin/python manage.py poc_analytics_pipeline prepare "$GEN"       # offline preview of both
