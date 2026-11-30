@@ -448,6 +448,21 @@ INDIRECT_NODE_COLLECTION_GROUP = TaskGroup(
 
 # Registry of all task groups
 TASK_GROUPS = [
+    TaskGroup(
+        name="parquet_collector_poc",
+        description="Controller Parquet pilot (local collection only)",
+        feature_flag="PARQUET_COLLECTOR_POC",
+        tasks=[
+            {
+                "task_id": "hourly_parquet_generation",
+                "function": "collect_parquet_window",
+                "cron": "15 * * * *",
+                "args": {},
+                "enabled": True,
+                "description": "Publish a complete Controller analytics generation for the previous hour",
+            }
+        ],
+    ),
     SYSTEM_TASKS_GROUP,
     METRICS_COLLECTION_GROUP,
     ANONYMIZATION_GROUP,

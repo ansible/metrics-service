@@ -1,5 +1,7 @@
 # ANSTRAT-2255: Controller → Parquet → DuckDB
 
+For the full registry, HCC and Segment delivery, scheduled collection and BI reads, see the [end-to-end pipeline](poc-analytics-pipeline.md).
+
 This manual pilot snapshots **`controller.host_metric_summary_monthly_table`** using the existing Metrics Utility collector and the service’s `awx` database connection. It writes seven typed fields per row under a local store root. The data comes from Controller; the command does not synthesize rows, change schedules or write to Controller.
 
 ## Install the paired branches

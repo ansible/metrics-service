@@ -1,0 +1,52 @@
+# Controller analytics pipeline POC
+
+Metrics Service runs the Controller collectors through its read-only `awx` connection. A successful run publishes one **generation** (one source and requested window). HCC, Segment and BI can each consume that generation independently:
+
+| Path | What is produced |
+| --- | --- |
+| Collection | One Parquet file per enabled Controller analytics dataset, plus the HCC-specific jobs, host metrics and workflow-node projections. At this revision: 33 registry datasets + 3 export projections. SQL results are streamed; dynamic dictionary snapshots are stored as JSON documents in Parquet. |
+| HCC | A versioned JSON member bundle and split CSV tarballs with `config.json` and `manifest.json`. Includes the raw modified-time `events_table`, not the filtered event-module rollup. Each tarball is uploaded as multipart `file`. |
+| Segment | Existing Utility rollup processors transform nine Controller datasets read **from Parquet**; `anonymize_rollups` produces the payload and `StorageSegment` sends track events through `/v1/batch`. Raw archives and Controller identity are not Segment inputs. |
+| BI | Admins/auditors can discover generations and page a registry dataset from an immutable generation. Internal `hcc.*` projections are not exposed. The existing JSON endpoints retain their existing contract. |
+
+## Run one collection
+
+Install the two [paired worktrees and `parquet-poc` extra](poc-controller-parquet.md#install-the-paired-branches). Set up the service's normal Controller `awx` DB alias. It needs SELECT on the collector tables and Controller’s existing `metrics_utility_parse_yaml_field` and `metrics_utility_is_valid_json` helpers. The collection transaction is read-only and repeatable-read.
+
+```sh
+export METRICS_SERVICE_POC_ANALYTICS_STORE=/absolute/path/to/analytics
+.venv/bin/python manage.py poc_analytics_pipeline collect \
+  --expected-source "$CONTROLLER_INSTALL_UUID" \
+  --since 2026-11-28T00:00:00Z --until 2026-11-29T00:00:00Z
+```
+
+Use a completed window. Save the returned UUID as `GEN`. Files are at `$METRICS_SERVICE_POC_ANALYTICS_STORE/$GEN/`. The manifest records checksums, row counts, source, window and observation time. Snapshots are observed now, not reconstructed as of the historical window. All collectors must succeed before the generation becomes visible. Repeating the same source/window reuses the generation. Use a store accessible to the worker and web processes.
+
+**To schedule collection:** configure `METRICS_SERVICE_FEATURE__PARQUET_COLLECTOR_POC=true`, `METRICS_SERVICE_POC_ANALYTICS_SOURCE_UUID` and the store on the scheduler/worker. Run `manage.py metrics_service init-system-tasks` through the normal deployment procedure. The `hourly_parquet_generation` task runs at minute 15 with the previous hour pinned in the dispatch record. Scheduling collects locally; delivery is a separate explicit operation.
+
+## Export or send
+
+```sh
+.venv/bin/python manage.py poc_analytics_pipeline prepare "$GEN"       # offline preview of both
+.venv/bin/python manage.py poc_analytics_pipeline send-hcc "$GEN"      # HCC only
+.venv/bin/python manage.py poc_analytics_pipeline send-segment "$GEN"  # Segment only
+```
+
+`prepare` writes archives and `segment.json` into separate destination directories under `.outbox/$GEN/`. Each send command can prepare its own destination on demand. It checks the source binding and current participation setting before transmission.
+
+- **HCC:** defaults to `https://console.redhat.com/api/ingress/v1/upload`. Set `POC_HCC_BEARER_TOKEN`, or `POC_HCC_CERT` + `POC_HCC_KEY` and the certificate ingress URL in `POC_HCC_URL`. `POC_HCC_CA` can name a custom CA bundle. The POC requires explicit true `INSIGHTS_TRACKING_STATE` and license `valid_key` in Controller settings. Missing/inaccessible entitlement or `SYSTEM_UUID` must be resolved with the Controller owner. Do not run alongside another sender for the same production window.
+- **Segment:** uses `METRICS_SERVICE_SEGMENT_WRITE_KEY`, the existing `ANONYMIZED_DATA_COLLECTION` feature flag, and optionally `METRICS_SERVICE_SEGMENT_URL` (base URL, without `/v1/batch`). The POC event is `Controller Metrics Window Rollup POC`; it is not the existing daily production event. No service-only telemetry is fabricated.
+- **Receipts:** accepted parts are not resent. An outstanding `.attempt` without a `.receipt` means the outcome is unknown; reconcile it with the receiver before explicitly enabling a replay. HTTP acceptance does not prove downstream processing.
+
+## Read from BI
+
+```text
+GET /api/v1/analytics/parquet/generations/
+GET /api/v1/analytics/controller.events_table/parquet/<generation>/?limit=100&offset=0
+```
+
+Use the same authentication and system-admin/auditor permissions as the analytics rows endpoint. The index returns up to 100 recent generations. The response includes source, observation time, requested bounds for windowed data, count, results and `next_offset`. Use the same generation throughout pagination. Raw JSON fields in tabular datasets are represented as text in this prototype.
+
+## Remaining production work
+
+Validate field and archive parity on supported live Controller versions and prove receiver processing (including config/license metadata from Controller rather than local runtime defaults). Production still needs automated entitlement integration, host full-sync/checkpoints, recovery of missed schedule windows, bounded Segment rollup memory, and retention/compaction and PVC/S3 lifecycle. This branch uses local POSIX atomic rename and local receipt files; it does not switch off Controller's sender.

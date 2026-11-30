@@ -20,6 +20,21 @@ from apps.tasks.utils import create_task_result, get_db_connection, parse_dateti
 logger = logging.getLogger(__name__)
 
 
+def collect_parquet_window(hour_timestamp, **kwargs):
+    """Opt-in scheduler entry; dispatch pins the previous hour for retry stability."""
+    from datetime import datetime, timedelta
+    from uuid import UUID
+
+    from django.db import connections
+
+    from apps.analytics.parquet_generation import collect
+
+    source = UUID(str(settings.POC_ANALYTICS_SOURCE_UUID))
+    since = datetime.fromisoformat(hour_timestamp)
+    manifest = collect(connections["awx"], source, since, since + timedelta(hours=1))
+    return create_task_result("success", {"generation": manifest["generation"], "datasets": len(manifest["datasets"])})
+
+
 def _collector_func(collector_type: str, mode: str):
     """Return the metrics-utility collector callable for a collector_type, by mode.
 
