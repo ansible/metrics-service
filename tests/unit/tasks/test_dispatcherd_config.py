@@ -8,6 +8,7 @@ full code coverage.
 import os
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -77,6 +78,38 @@ def test_broker_preserves_postgres_options(use_yaml, password, tmp_path):
     assert parsed["sslmode"] == "verify-full"
     assert parsed["sslcert"] == options["sslcert"]
     assert parsed["sslkey"] == options["sslkey"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_yaml", [False, True])
+def test_sql_server_uses_service_broker_with_the_configured_channels(use_yaml, tmp_path):
+    """Both configuration paths select SQL Server without retaining a PostgreSQL broker."""
+    database = {
+        "ENGINE": "ansible_base.backends.mssql",
+        "NAME": "metrics",
+        "USER": "metrics",
+        "PASSWORD": "test-only",
+        "HOST": "db.example.com",
+        "PORT": "1433",
+        "OPTIONS": {"driver": "ODBC Driver 18 for SQL Server", "extra_params": "Encrypt=yes"},
+    }
+    settings = SimpleNamespace(DATABASES={"default": database}, TASK_TIMEOUT=3600)
+    with patch("django.conf.settings", settings):
+        if use_yaml:
+            config_file = tmp_path / "dispatcherd.yaml"
+            config_file.write_text("brokers:\n  pg_notify:\n    channels: [dashboard, maintenance, metrics]\n")
+            config = _load_config_with_django_db(config_file)
+        else:
+            config = build_config_from_django_settings()
+
+    assert "pg_notify" not in config["brokers"]
+    broker = config["brokers"]["sqlserver"]
+    assert broker["channels"] == ["dashboard", "maintenance", "metrics"]
+    assert config["publish"]["default_broker"] == "sqlserver"
+    assert broker["sync_connection_factory"] == "apps.tasks.dispatcherd_config.pyodbc_connection_from_django"
+    assert "SERVER=db.example.com,1433" in broker["config"]["connection_string"]
+    assert "DATABASE=metrics" in broker["config"]["connection_string"]
+    assert "Encrypt=yes" in broker["config"]["connection_string"]
 
 
 class TestGetConfigFilePath:

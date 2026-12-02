@@ -93,18 +93,16 @@ CACHES = {
 }
 CSRF_TRUSTED_ORIGINS = []
 
-# Databases settings, using PostgreSQL by default
+# Database settings use PostgreSQL by default. Ports are filled by the post-hook
+# after all overrides, so an engine change cannot inherit another backend's port.
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
         "HOST": "",  # require to be set at runtime
-        "PORT": "5432",
         "USER": "metrics_service",
         "PASSWORD": "",  # require to be set at runtime
         "NAME": "metrics_service",
-        "OPTIONS": {
-            "sslmode": "prefer",
-        },
+        "OPTIONS": {},
         # Reuse the primary connection for up to 60 seconds to avoid a new TCP/TLS
         # handshake per request. Health checks validate reused connections first.
         "CONN_MAX_AGE": 60,
@@ -115,13 +113,10 @@ DATABASES = {
     "awx": {
         "ENGINE": "django.db.backends.postgresql",
         "HOST": "",  # require to be set at runtime
-        "PORT": "5432",
         "USER": "awx",
         "PASSWORD": "",  # require to be set at runtime
         "NAME": "awx",
-        "OPTIONS": {
-            "sslmode": "prefer",
-        },
+        "OPTIONS": {},
     },
 }
 
@@ -213,6 +208,23 @@ DASHBOARD_COLLECTION = {
 # Conditional static files directory (avoids staticfiles.W004 when absent)
 _base_dir = Path(__file__).resolve().parent.parent.parent
 STATICFILES_DIRS = [d for d in [_base_dir / "static"] if d.exists()]
+
+
+@post_hook
+def load_database_backend_defaults(settings: Dynaconf) -> dict:
+    """Apply database-specific defaults after the configured engines are known."""
+    from copy import deepcopy
+
+    databases = deepcopy(settings.get("DATABASES", {}))
+    for database in databases.values():
+        if database.get("ENGINE") == "django.db.backends.postgresql":
+            database.setdefault("PORT", "5432")
+            database.setdefault("OPTIONS", {}).setdefault("sslmode", "prefer")
+        elif database.get("ENGINE") == "ansible_base.backends.mssql":
+            database.setdefault("PORT", "1433")
+            # An explicit driver prevents mssql-django from silently falling back to Driver 17.
+            database.setdefault("OPTIONS", {}).setdefault("driver", "ODBC Driver 18 for SQL Server")
+    return {"DATABASES": databases}
 
 
 @post_hook

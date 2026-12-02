@@ -30,7 +30,7 @@ dependencies = [
     "psycopg[binary]>=3.1", # Binary wheel; use [c] only if C build tools available
     "psycopg2-binary>=2.9.0", # Binary wheel for dispatcherd PostgreSQL LISTEN/NOTIFY (no C compiler in Docker)
     "dynaconf>=3.1.0",
-    "dispatcherd>=2026.1.27",
+    "dispatcherd>=2026.11.19",
     "croniter>=6.2.2",
     "apscheduler>=3.10.0",
     "metrics-utility>=0.8.20261118",
@@ -46,6 +46,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mssql = [
+    # 2.x requires mssql-python-odbc, which bundles Microsoft's ODBC driver.
+    "mssql-django==1.7.4",
+    "dispatcherd[sqlserver]>=2026.11.19",
+]
+
 ldap = [
     "python-ldap>=3.4.0",
     "django-auth-ldap>=5.2.0",
@@ -319,4 +325,4 @@ with open('.copier-answers.yml') as f:
 
 [tool.uv.sources]
 # Use resolved commit (not branch "devel") so uv pip compile sees a single ref and does not conflict with requirements-pinned.txt. After uv lock, update this to match the commit in uv.lock for django-ansible-base.
-django-ansible-base = { git = "https://github.com/ansible/django-ansible-base", rev = "bf4d98d3d15fbdbf265c182f26fcc7c00028fa15" } # 2026.11.3
+django-ansible-base = { git = "https://github.com/ansible/django-ansible-base", rev = "df413ee07d41b209a75a2404261f4fe679a4e2e7" } # includes SQL Server support

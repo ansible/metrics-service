@@ -11,7 +11,9 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    VIRTUAL_ENV="/app/.venv" \
+    PATH="/app/.venv/bin:$PATH"
 
 
 # Install only runtime dependencies (no build tools)
@@ -21,6 +23,7 @@ RUN dnf update -y && \
     dnf install -y \
         # Production runtime: Nginx for reverse proxy and TLS termination
         nginx \
+        unixODBC \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
@@ -37,10 +40,10 @@ COPY --chown=root:root licenses /licenses
 
 USER 1001
 
-# Install Python dependencies using pre-built wheels (binaries)
-# Prefer binary packages to avoid compilation during build
-RUN pip install --no-cache-dir --prefer-binary --only-binary :all: . || \
-    pip install --no-cache-dir --prefer-binary .
+# Use the locked DAB revision and SQL Server Python dependencies. The Microsoft
+# ODBC driver itself is supplied separately at runtime.
+RUN python3.12 -m pip install --no-cache-dir uv && \
+    python3.12 -m uv sync --locked --no-dev --extra mssql
 
 # Copy and set up entrypoint scripts, Nginx config, and supervisord configs
 USER root

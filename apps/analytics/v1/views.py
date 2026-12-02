@@ -21,6 +21,7 @@ from rest_framework.response import Response
 from rest_framework.reverse import reverse
 from rest_framework.views import APIView
 
+from apps.analytics.locking import acquire_collector_lock
 from apps.analytics.models import AnalyticsPayload
 from apps.analytics.registry import enabled_collectors, get_entry
 from apps.analytics.v1.serializers import (
@@ -503,8 +504,7 @@ class CollectorCollectView(APIView):
 
         with transaction.atomic():
             # Serialise read-then-create per collector; released automatically on commit/rollback.
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)", [f"analytics:collect:{collector}"])
+            acquire_collector_lock(connection, collector)
 
             now = timezone.now()
             window, error = self._resolve_window(entry, request, now)
