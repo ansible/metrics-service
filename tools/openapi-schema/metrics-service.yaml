@@ -4491,7 +4491,11 @@ paths:
       - service-index
       responses:
         '200':
-          description: No response body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceIndexMetadata'
+          description: ''
       x-ai-description: Retrieve single service index metadatum
   /api/v1/service-index/object-delete/:
     post:
@@ -14674,6 +14678,17 @@ components:
           type: string
         error:
           type: string
+    ServiceIndexMetadata:
+      type: object
+      properties:
+        service_id:
+          type: string
+          format: uuid
+        service_type:
+          type: string
+      required:
+      - service_id
+      - service_type
     ServiceRoleTeamAssignment:
       type: object
       properties:
