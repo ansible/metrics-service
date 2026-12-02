@@ -311,8 +311,7 @@ if (env_settings := Path(apps_settings_dir / f"{environment}.py")).exists():
 
 # load local dev settings if exists
 if (dev_file := Path(BASE_DIR / "settings.local.py")).exists():
-    # Keep all post-hooks deferred until DAB, standard files, and envvars are loaded.
-    DYNACONF.load_file(dev_file, run_hooks=False)
+    DYNACONF.load_file(dev_file)
 
 # DAB default and DAB conditionals that needs to load after project and app settings.
 load_dab_settings(DYNACONF)
