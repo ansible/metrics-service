@@ -8,6 +8,7 @@ with related JobLabel and JobHostSummary for storing AWX job execution records.
 
 import calendar
 import decimal
+import json
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -453,10 +454,10 @@ class JobStatusChoices(models.TextChoices):
 
 class AnyArray(Lookup):
     """
-    ``<column> = ANY(%s)`` with the IDs passed as one Postgres array parameter.
+    Match IDs using one parameter, as a PostgreSQL array or SQL Server JSON array.
 
     Used instead of ``__in`` for ID filters, which can hold thousands of IDs (large report filter
-    selections): the IDs are bound as one array parameter instead of one placeholder per ID.
+    selections): the IDs are bound as one parameter instead of one placeholder per ID.
     Used directly as a filter expression, e.g. ``qs.filter(AnyArray(F("template_id"), ids))``;
     it is not registered as a field lookup.
     """
@@ -467,6 +468,17 @@ class AnyArray(Lookup):
         """Render ``lhs = ANY(%s)`` with the right-hand side as a single list parameter."""
         lhs, lhs_params = self.process_lhs(compiler, connection)
         return f"{lhs} = ANY(%s)", [*lhs_params, list(self.rhs)]
+
+    def as_microsoft(self, compiler: Any, connection: Any) -> tuple[str, list[Any]]:
+        """Use one JSON parameter, ignoring values that cannot match an integer ID."""
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+        # These dashboard ID columns are IntegerFields (SQL Server int). Filtering out
+        # unrepresentable IDs is essential: NULL in an IN set would poison NOT IN.
+        # lhs is compiled by Django; the IDs are bound, not interpolated.
+        sql = (
+            f"{lhs} IN (SELECT TRY_CONVERT(int, [value]) FROM OPENJSON(%s) WHERE TRY_CONVERT(int, [value]) IS NOT NULL)"  # noqa: S608
+        )
+        return sql, [*lhs_params, json.dumps(list(self.rhs))]
 
 
 # Report filter field -> JobData ID column (labels are matched through JobLabel instead).

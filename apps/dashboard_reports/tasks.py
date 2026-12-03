@@ -134,12 +134,29 @@ def _fetch_host_summaries(db_connection, job_ids: list[int]) -> dict[int, list[d
     """Return the Controller host summaries of the given jobs, keyed by job ID."""
     if not job_ids:
         return {}
-    query, params = get_job_host_summaries_for_ids_query(job_ids)
     summaries: dict[int, list[dict]] = {}
     with db_connection.cursor() as cursor:
-        cursor.execute(query, params)
-        for summary_id, host_name, host_id, job_id in cursor:
-            summaries.setdefault(job_id, []).append({"id": summary_id, "host_id": host_id, "host_name": host_name})
+        if getattr(db_connection, "vendor", None) == "microsoft":
+            # Deduplicate across batches, matching ANY's set membership semantics.
+            unique_ids = list(dict.fromkeys(job_ids))
+            for start in range(0, len(unique_ids), 2000):
+                batch = unique_ids[start : start + 2000]
+                placeholders = ", ".join(["%s"] * len(batch))
+                query = (
+                    "SELECT hs.id, hs.host_name, hs.host_id, hs.job_id "  # noqa: S608 only placeholders are interpolated
+                    "FROM main_jobhostsummary hs "
+                    f"WHERE hs.job_id IN ({placeholders}) ORDER BY hs.job_id"
+                )
+                cursor.execute(query, batch)
+                for summary_id, host_name, host_id, job_id in cursor:
+                    summaries.setdefault(job_id, []).append(
+                        {"id": summary_id, "host_id": host_id, "host_name": host_name}
+                    )
+        else:
+            query, params = get_job_host_summaries_for_ids_query(job_ids)
+            cursor.execute(query, params)
+            for summary_id, host_name, host_id, job_id in cursor:
+                summaries.setdefault(job_id, []).append({"id": summary_id, "host_id": host_id, "host_name": host_name})
     return summaries
 
 

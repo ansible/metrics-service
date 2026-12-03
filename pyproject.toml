@@ -24,7 +24,7 @@ version = "1.0.0"
 dependencies = [
     "apscheduler>=3.10.0",
     "croniter>=6.2.2",
-    "dispatcherd>=2026.1.27",
+    "dispatcherd>=2026.11.19",
     "django~=5.2.17",
     "djangorestframework>=3.18.2",
     # >=2025.12.12 accepts both PyPI releases and the git override (2025.12.16.0.dev4 in uv.lock).
@@ -41,6 +41,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mssql = [
+    # 2.x requires mssql-python-odbc, which bundles Microsoft's ODBC driver.
+    "mssql-django==1.7.4",
+    "dispatcherd[sqlserver]>=2026.11.19",
+]
+
 ldap = [
     "django-auth-ldap>=5.2.0",
     "ldap-filter>=1.0.1",
@@ -315,4 +321,4 @@ with open('.copier-answers.yml') as f:
 
 [tool.uv.sources]
 # Use resolved commit (not branch "devel") so uv pip compile sees a single ref and does not conflict with requirements-pinned.txt. After uv lock, update this to match the commit in uv.lock for django-ansible-base.
-django-ansible-base = { git = "https://github.com/ansible/django-ansible-base", rev = "bf4d98d3d15fbdbf265c182f26fcc7c00028fa15" } # 2026.11.3
+django-ansible-base = { git = "https://github.com/ansible/django-ansible-base", rev = "df413ee07d41b209a75a2404261f4fe679a4e2e7" } # includes SQL Server support

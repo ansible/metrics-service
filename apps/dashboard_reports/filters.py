@@ -30,7 +30,7 @@ from rest_framework.views import APIView
 
 from apps.dashboard_reports.awx_queries import fetch_ids_matching_search
 from apps.dashboard_reports.job_definition import dashboard_visibility_filter
-from apps.dashboard_reports.models import JobData, label_ids_to_job_data_ids
+from apps.dashboard_reports.models import JOB_DATA_ID_COLUMNS, AnyArray, JobData, label_ids_to_job_data_ids
 from apps.tasks.utils import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -225,12 +225,8 @@ def apply_or_filters(request: Request, queryset: QuerySet[JobData]) -> QuerySet[
     for field, values in or_options.items():
         if field == "label":
             q |= models.Q(id__in=label_ids_to_job_data_ids(values))
-        elif field == "organization":
-            q |= models.Q(organization_id__in=values)
-        elif field == "template":
-            q |= models.Q(template_id__in=values)
-        elif field == "project":
-            q |= models.Q(project_id__in=values)
+        else:
+            q |= models.Q(AnyArray(models.F(JOB_DATA_ID_COLUMNS[field]), values))
 
     return queryset.filter(q)
 
