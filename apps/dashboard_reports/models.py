@@ -6,8 +6,6 @@ configurations, TemplateMetadata for AWX job template time estimates, and JobDat
 with related JobLabel and JobHostSummary for storing AWX job execution records.
 """
 
-from __future__ import annotations
-
 import calendar
 import decimal
 import logging
@@ -368,7 +366,7 @@ class TemplateMetadata(CommonModel):
         return instance
 
     @classmethod
-    def _lookup_by_id(cls, awx_id: int | None) -> TemplateMetadata | None:
+    def _lookup_by_id(cls, awx_id: int | None) -> "TemplateMetadata | None":
         """Return the TemplateMetadata row matching ``awx_id``, or ``None`` if not found."""
         if awx_id is None:
             return None
@@ -378,7 +376,7 @@ class TemplateMetadata(CommonModel):
             return None
 
     @classmethod
-    def _lookup_or_create_by_name(cls, name: str, awx_id: int | None) -> TemplateMetadata:
+    def _lookup_or_create_by_name(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
         """
         Return the TemplateMetadata row matching ``name``, creating one if needed.
 
@@ -415,7 +413,7 @@ class TemplateMetadata(CommonModel):
         return instance
 
     @classmethod
-    def _create_with_race_handling(cls, name: str, awx_id: int | None) -> TemplateMetadata:
+    def _create_with_race_handling(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
         """Create a TemplateMetadata row, recovering gracefully from concurrent-insert races."""
         try:
             # Wrap in a nested savepoint so that a unique-constraint violation only aborts
@@ -444,7 +442,7 @@ class TemplateMetadata(CommonModel):
             return instance
 
     @classmethod
-    def _apply_time_estimate_defaults(cls, instance: TemplateMetadata, elapsed: decimal.Decimal | None) -> list[str]:
+    def _apply_time_estimate_defaults(cls, instance: "TemplateMetadata", elapsed: decimal.Decimal | None) -> list[str]:
         """
         Set default time estimates on instance if they are not already present.
         Returns the list of field names that were changed (for use with save(update_fields=...)).
@@ -622,7 +620,7 @@ class JobData(CommonModel):
         max_length=512, null=True, blank=True, help_text="Organization name for display (from AWX)"
     )
 
-    organization_ansible_id: models.UUIDField[str | uuid.UUID | None, uuid.UUID | None] = models.UUIDField(
+    organization_ansible_id: "models.UUIDField[str | uuid.UUID | None, uuid.UUID | None]" = models.UUIDField(
         null=True,
         blank=True,
         db_index=True,
@@ -806,7 +804,7 @@ class JobData(CommonModel):
             cls._sync_host_summaries(job_data, host_summaries, existing_summaries)
 
     @classmethod
-    def _sync_labels(cls, job_data: JobData, awx_label_ids: list, existing: dict) -> None:
+    def _sync_labels(cls, job_data: "JobData", awx_label_ids: list, existing: dict) -> None:
         """Sync JobLabel records: create new, delete stale."""
         to_create = [
             JobLabel(job_data=job_data, label_id=lid) for lid in awx_label_ids if existing.pop(lid, None) is None
@@ -819,7 +817,7 @@ class JobData(CommonModel):
             logger.info(f"Deleted {len(existing)} stale JobLabel records for JobData {job_data}")
 
     @classmethod
-    def _sync_host_summaries(cls, job_data: JobData, awx_host_summaries: list, existing: dict) -> None:
+    def _sync_host_summaries(cls, job_data: "JobData", awx_host_summaries: list, existing: dict) -> None:
         """Sync JobHostSummary records: bulk-update existing, bulk-create new, delete stale."""
         to_create = []
         to_update = []
