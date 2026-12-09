@@ -15,14 +15,15 @@ logger = logging.getLogger(__name__)
 STUCK_TASK_ERROR_MESSAGE = "Task timed out — worker died before completion"
 
 
-def fail_stuck_tasks(task_queryset: Any, now: Any, timeout_seconds: int | None = None) -> list[int]:
-    """Fail running tasks older than the timeout and return the affected task IDs.
+def fail_stuck_tasks(task_queryset: Any, now: Any, timeout_seconds: int | None = None) -> int:
+    """Fail running tasks older than the timeout and return the number of Task rows updated.
 
     ``task_queryset`` narrows the candidate set (all tasks for the scheduler, a single
     task for API recovery). Only IDs are selected so large ``task_data``/``result_data``
     JSONB columns are never fetched just to reconcile stuck tasks. Task executions are
     updated before tasks to match the scheduler recovery lock order, avoiding deadlocks
-    when both paths recover the same overdue task concurrently.
+    when both paths recover the same overdue task concurrently. Returns the actual Task
+    UPDATE row count (0 when there are no candidates or the update loses a race).
     """
     from .models import Task, TaskExecution
 
@@ -33,17 +34,16 @@ def fail_stuck_tasks(task_queryset: Any, now: Any, timeout_seconds: int | None =
     with transaction.atomic():
         ids = list(task_queryset.filter(status="running", started_at__lt=cutoff).values_list("id", flat=True))
         if not ids:
-            return []
+            return 0
         TaskExecution.objects.filter(
             task__id__in=ids,
             status="running",
             task__status="running",
             task__started_at__lt=cutoff,
         ).update(status="failed", error_message=STUCK_TASK_ERROR_MESSAGE, completed_at=now)
-        updated = Task.objects.filter(id__in=ids, status="running", started_at__lt=cutoff).update(
+        return Task.objects.filter(id__in=ids, status="running", started_at__lt=cutoff).update(
             status="failed", error_message=STUCK_TASK_ERROR_MESSAGE, completed_at=now
         )
-    return ids if updated else []
 
 
 def ignore_database_override(task_name: str, kwargs: dict[str, Any]) -> None:

@@ -133,8 +133,8 @@ _COLLECT_RESPONSE = inline_serializer(name="AnalyticsCollectResponse", fields=_C
 
 def _fail_stale(task, now):
     """Fail a stuck running task the way the scheduler does, then requeue it."""
-    failed_ids = fail_stuck_tasks(Task.objects.filter(pk=task.pk), now, settings.TASK_TIMEOUT)
-    if not failed_ids:
+    failed_count = fail_stuck_tasks(Task.objects.filter(pk=task.pk), now, settings.TASK_TIMEOUT)
+    if not failed_count:
         return False
     return task.retry(force=True)
 

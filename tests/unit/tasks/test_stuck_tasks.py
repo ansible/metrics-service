@@ -31,9 +31,9 @@ def test_fails_overdue_running_task_and_execution():
     task = _task("overdue", started_at=now - timedelta(hours=2))
     execution = TaskExecution.objects.create(task=task, status="running")
 
-    failed_ids = fail_stuck_tasks(Task.objects.filter(pk=task.pk), now, timeout_seconds=60)
+    failed_count = fail_stuck_tasks(Task.objects.filter(pk=task.pk), now, timeout_seconds=60)
 
-    assert failed_ids == [task.id]
+    assert failed_count == 1
     task.refresh_from_db()
     execution.refresh_from_db()
     assert task.status == "failed"
@@ -49,7 +49,7 @@ def test_leaves_fresh_or_completed_tasks_untouched():
     fresh = _task("fresh", started_at=now)
     completed = _task("completed", status="completed", started_at=now - timedelta(hours=2))
 
-    assert fail_stuck_tasks(Task.objects.filter(pk__in=[fresh.pk, completed.pk]), now, timeout_seconds=60) == []
+    assert fail_stuck_tasks(Task.objects.filter(pk__in=[fresh.pk, completed.pk]), now, timeout_seconds=60) == 0
 
     fresh.refresh_from_db()
     completed.refresh_from_db()
@@ -74,22 +74,44 @@ def test_updates_executions_before_tasks():
     assert update_tables == ["tasks_taskexecution", "tasks_task"]
 
 
-def test_empty_queryset_returns_no_failed_ids():
-    assert fail_stuck_tasks(Task.objects.none(), timezone.now(), timeout_seconds=60) == []
+def test_empty_queryset_returns_zero():
+    assert fail_stuck_tasks(Task.objects.none(), timezone.now(), timeout_seconds=60) == 0
 
 
 def test_multiple_stuck_tasks_are_all_failed():
     now = timezone.now()
     stuck = [_task(f"stuck-{index}", started_at=now - timedelta(hours=2)) for index in range(3)]
 
-    failed_ids = fail_stuck_tasks(Task.objects.all(), now, timeout_seconds=60)
+    failed_count = fail_stuck_tasks(Task.objects.all(), now, timeout_seconds=60)
 
-    assert sorted(failed_ids) == sorted(task.id for task in stuck)
+    assert failed_count == len(stuck)
     assert set(Task.objects.filter(status="failed").values_list("id", flat=True)) == {task.id for task in stuck}
 
 
-def test_returns_empty_when_task_update_loses_race():
-    """A concurrent recovery that wins the Task UPDATE must not report IDs as failed."""
+def test_returns_only_tasks_updated_when_one_candidate_completes():
+    now = timezone.now()
+    started_at = now - timedelta(hours=2)
+    stuck = _task("still-stuck", started_at=started_at)
+    completed = _task("completed-after-selection", started_at=started_at)
+    candidates = Task.objects.filter(pk__in=[stuck.pk, completed.pk])
+    real_update = QuerySet.update
+
+    def fake_update(queryset, **kwargs):
+        if queryset.model is TaskExecution:
+            # Both tasks were selected; complete one before the guarded Task UPDATE.
+            real_update(Task.objects.filter(pk=completed.pk), status="completed", completed_at=now)
+        return real_update(queryset, **kwargs)
+
+    with patch.object(QuerySet, "update", fake_update):
+        assert fail_stuck_tasks(candidates, now, timeout_seconds=60) == 1
+
+    stuck.refresh_from_db()
+    completed.refresh_from_db()
+    assert stuck.status == "failed"
+    assert completed.status == "completed"
+
+
+def test_returns_zero_when_task_update_loses_race():
     now = timezone.now()
     task = _task("raced", started_at=now - timedelta(hours=2))
     real_update = QuerySet.update
@@ -100,7 +122,7 @@ def test_returns_empty_when_task_update_loses_race():
         return real_update(queryset, **kwargs)
 
     with patch.object(QuerySet, "update", fake_update):
-        assert fail_stuck_tasks(Task.objects.filter(pk=task.pk), now, timeout_seconds=60) == []
+        assert fail_stuck_tasks(Task.objects.filter(pk=task.pk), now, timeout_seconds=60) == 0
 
     task.refresh_from_db()
     assert task.status == "running"

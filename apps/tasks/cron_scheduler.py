@@ -310,9 +310,9 @@ class UnifiedTaskScheduler:
         from .models import Task
         from .utils import fail_stuck_tasks
 
-        ids = fail_stuck_tasks(Task.objects.all(), timezone.now(), STUCK_TASK_TIMEOUT_SECONDS)
-        if ids:
-            logger.warning(f"Failed {len(ids)} stuck task(s): {ids}")
+        failed_count = fail_stuck_tasks(Task.objects.all(), timezone.now(), STUCK_TASK_TIMEOUT_SECONDS)
+        if failed_count:
+            logger.warning(f"Failed {failed_count} stuck task(s)")
 
     def _retry_failed_tasks(self):
         """Schedule retries for failed tasks that still have attempts remaining."""
