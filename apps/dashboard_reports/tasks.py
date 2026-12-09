@@ -922,6 +922,7 @@ def _assemble_dashboard_job(row: dict) -> dict:
         "unified_job_template_id": row.get("unified_job_template_id"),
         "organization_id": row.get("organization_id"),
         "organization_name": row.get("organization_name"),
+        "organization_ansible_id": row.get("organization_ansible_id"),
         "started": _parse_dt(row.get("started")),
         "finished": _parse_dt(row.get("finished")),
         "status": row["status"],

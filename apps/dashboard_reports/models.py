@@ -6,9 +6,12 @@ configurations, TemplateMetadata for AWX job template time estimates, and JobDat
 with related JobLabel and JobHostSummary for storing AWX job execution records.
 """
 
+from __future__ import annotations
+
 import calendar
 import decimal
 import logging
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Self
@@ -16,10 +19,10 @@ from typing import Any, Self
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import IntegrityError, models, transaction
-from django.db.models import Exists, F, Lookup, OuterRef, Q, Sum
+from django.db.models import Case, Exists, F, Lookup, OuterRef, Q, Sum, When
 from metrics_utility.library.collectors.dashboard import AWXJobType
 
-from apps.dashboard_reports.job_definition import dashboard_visibility_filter
+from apps.dashboard_reports.job_definition import dashboard_visibility_filter, is_nan, parse_uuid
 
 # Import base classes, handling both DAB and simple fallbacks
 try:
@@ -365,7 +368,7 @@ class TemplateMetadata(CommonModel):
         return instance
 
     @classmethod
-    def _lookup_by_id(cls, awx_id: int | None) -> "TemplateMetadata | None":
+    def _lookup_by_id(cls, awx_id: int | None) -> TemplateMetadata | None:
         """Return the TemplateMetadata row matching ``awx_id``, or ``None`` if not found."""
         if awx_id is None:
             return None
@@ -375,7 +378,7 @@ class TemplateMetadata(CommonModel):
             return None
 
     @classmethod
-    def _lookup_or_create_by_name(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
+    def _lookup_or_create_by_name(cls, name: str, awx_id: int | None) -> TemplateMetadata:
         """
         Return the TemplateMetadata row matching ``name``, creating one if needed.
 
@@ -412,7 +415,7 @@ class TemplateMetadata(CommonModel):
         return instance
 
     @classmethod
-    def _create_with_race_handling(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
+    def _create_with_race_handling(cls, name: str, awx_id: int | None) -> TemplateMetadata:
         """Create a TemplateMetadata row, recovering gracefully from concurrent-insert races."""
         try:
             # Wrap in a nested savepoint so that a unique-constraint violation only aborts
@@ -441,7 +444,7 @@ class TemplateMetadata(CommonModel):
             return instance
 
     @classmethod
-    def _apply_time_estimate_defaults(cls, instance: "TemplateMetadata", elapsed: decimal.Decimal | None) -> list[str]:
+    def _apply_time_estimate_defaults(cls, instance: TemplateMetadata, elapsed: decimal.Decimal | None) -> list[str]:
         """
         Set default time estimates on instance if they are not already present.
         Returns the list of field names that were changed (for use with save(update_fields=...)).
@@ -619,6 +622,13 @@ class JobData(CommonModel):
         max_length=512, null=True, blank=True, help_text="Organization name for display (from AWX)"
     )
 
+    organization_ansible_id: models.UUIDField[str | uuid.UUID | None, uuid.UUID | None] = models.UUIDField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="AWX organization ansible_id (UUID), when collected from the Controller",
+    )
+
     status = models.CharField(
         choices=JobStatusChoices.choices, default=JobStatusChoices.SUCCESSFUL, max_length=25, db_index=True
     )
@@ -764,9 +774,25 @@ class JobData(CommonModel):
         if "launch_type" in awx_job:
             defaults["launch_type"] = awx_job["launch_type"]
 
+        org_ansible_id = parse_uuid(awx_job.get("organization_ansible_id"))
+        incoming_org_id = awx_job.get("organization_id")
+        # INSERT needs a literal NULL here, not an unevaluated CASE expression.
+        create_defaults = None
+        if org_ansible_id is not None:
+            defaults["organization_ansible_id"] = org_ansible_id
+        elif incoming_org_id is None or is_nan(incoming_org_id):
+            defaults["organization_ansible_id"] = None
+        else:
+            defaults["organization_ansible_id"] = Case(
+                When(organization_id=incoming_org_id, then=F("organization_ansible_id")),
+                default=None,
+            )
+            create_defaults = {**defaults, "organization_ansible_id": None}
+
         job_data, created = cls.objects.update_or_create(
             job_id=awx_job["id"],
             defaults=defaults,
+            create_defaults=create_defaults,
         )
         logger.info(f"{'Created' if created else 'Updated'} JobData {job_data}")
 
@@ -780,7 +806,7 @@ class JobData(CommonModel):
             cls._sync_host_summaries(job_data, host_summaries, existing_summaries)
 
     @classmethod
-    def _sync_labels(cls, job_data: "JobData", awx_label_ids: list, existing: dict) -> None:
+    def _sync_labels(cls, job_data: JobData, awx_label_ids: list, existing: dict) -> None:
         """Sync JobLabel records: create new, delete stale."""
         to_create = [
             JobLabel(job_data=job_data, label_id=lid) for lid in awx_label_ids if existing.pop(lid, None) is None
@@ -793,7 +819,7 @@ class JobData(CommonModel):
             logger.info(f"Deleted {len(existing)} stale JobLabel records for JobData {job_data}")
 
     @classmethod
-    def _sync_host_summaries(cls, job_data: "JobData", awx_host_summaries: list, existing: dict) -> None:
+    def _sync_host_summaries(cls, job_data: JobData, awx_host_summaries: list, existing: dict) -> None:
         """Sync JobHostSummary records: bulk-update existing, bulk-create new, delete stale."""
         to_create = []
         to_update = []

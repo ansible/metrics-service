@@ -2,6 +2,7 @@
 
 import datetime as dt
 import threading
+import uuid
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
@@ -11,9 +12,15 @@ from django.http import QueryDict
 from django.urls import reverse
 
 from apps.dashboard_reports.filters import get_job_type_filter
-from apps.dashboard_reports.job_definition import prepare_dashboard_records, select_dashboard_jobs
+from apps.dashboard_reports.job_definition import (
+    parse_uuid,
+    prepare_dashboard_records,
+    select_dashboard_jobs,
+    serialize_dashboard_record,
+)
 from apps.dashboard_reports.models import DashboardTelemetry, JobData, TemplateMetadata
 from apps.dashboard_reports.tasks import (
+    _assemble_dashboard_job,
     _store_dashboard_page,
     _sync_jobs_atomically,
     sync_dashboard_job_records,
@@ -494,3 +501,212 @@ class TestConcurrentPageStorage:
 
         assert results == {0: [], 1: []}
         assert sorted(JobData.objects.values_list("job_id", flat=True)) == [1, 2, 3, 4]
+
+
+@pytest.mark.unit
+class TestOrganizationAnsibleIdSerialization:
+    _UUID = "12345678-1234-5678-1234-567812345678"
+
+    def test_parse_uuid_accepts_uuid_variants(self):
+        canonical = uuid.UUID(self._UUID)
+        assert parse_uuid(self._UUID) == canonical
+        assert parse_uuid(self._UUID.upper()) == canonical
+        assert parse_uuid(f"{{{self._UUID}}}") == canonical
+        assert parse_uuid(self._UUID.replace("-", "")) == canonical
+        assert parse_uuid(f"  {self._UUID}  ") == canonical
+        assert parse_uuid(canonical) is canonical
+
+    def test_parse_uuid_returns_none_for_missing_values(self):
+        for missing in (None, "", "   ", float("nan")):
+            assert parse_uuid(missing) is None
+
+    def test_parse_uuid_returns_none_for_malformed_values(self):
+        for malformed in (
+            "not-a-uuid",
+            "12345",
+            "zzzzzzzz-1234-5678-1234-567812345678",
+            123,
+            4.5,
+            [self._UUID],
+            {"uuid": self._UUID},
+        ):
+            assert parse_uuid(malformed) is None
+
+    def test_parse_uuid_logs_warning_for_malformed_values(self):
+        with patch("apps.dashboard_reports.job_definition.logger") as mock_logger:
+            assert parse_uuid("not-a-uuid") is None
+        mock_logger.warning.assert_called_once()
+        assert mock_logger.warning.call_args.args == ("Ignoring malformed UUID value %r", "not-a-uuid")
+
+    def test_serialize_dashboard_record_emits_canonical_string(self):
+        row = {"organization_ansible_id": uuid.UUID(self._UUID)}
+        serialize_dashboard_record(row)
+        assert row["organization_ansible_id"] == self._UUID
+
+        row = {"organization_ansible_id": f"{{{self._UUID.upper()}}}"}
+        serialize_dashboard_record(row)
+        assert row["organization_ansible_id"] == self._UUID
+
+    def test_serialize_dashboard_record_normalizes_missing_and_malformed_to_none(self):
+        for value in (None, "", "   ", float("nan"), "not-a-uuid", 123):
+            row = {"organization_ansible_id": value}
+            serialize_dashboard_record(row)
+            assert row["organization_ansible_id"] is None
+
+    def test_serialize_dashboard_record_missing_key_becomes_none(self):
+        row = {}
+        serialize_dashboard_record(row)
+        assert row["organization_ansible_id"] is None
+
+    def test_prepare_records_emit_canonical_uuid_string(self):
+        page = _page_with({"id": 1, "organization_ansible_id": f"{{{self._UUID.upper()}}}"})
+        records = prepare_dashboard_records(select_dashboard_jobs(page))
+        assert records[0]["organization_ansible_id"] == self._UUID
+
+    def test_prepare_records_nan_empty_and_malformed_uuids_become_none(self):
+        for value in (float("nan"), "", "not-a-uuid"):
+            page = _page_with({"id": 1, "organization_ansible_id": value})
+            records = prepare_dashboard_records(select_dashboard_jobs(page))
+            assert records[0]["organization_ansible_id"] is None
+
+    def test_prepare_records_without_uuid_column_emit_none(self):
+        records = prepare_dashboard_records(select_dashboard_jobs(_page((1, "successful", "manual"))))
+        assert records[0]["organization_ansible_id"] is None
+
+    def test_prepare_records_without_uuid_column_does_not_warn(self):
+        with patch("apps.dashboard_reports.job_definition.logger") as mock_logger:
+            prepare_dashboard_records(select_dashboard_jobs(_page((1, "successful", "manual"))))
+        for call in mock_logger.warning.call_args_list:
+            assert "missing expected columns" not in call.args[0]
+
+    def test_prepare_records_missing_required_column_still_warns(self):
+        page = _page((1, "successful", "manual")).drop(columns=["organization_name"])
+        with patch("apps.dashboard_reports.job_definition.logger") as mock_logger:
+            records = prepare_dashboard_records(select_dashboard_jobs(page))
+        mock_logger.warning.assert_any_call(
+            "unified_jobs_dashboard is missing expected columns: %s",
+            ["organization_name"],
+        )
+        assert "organization_name" not in records[0]
+
+    def _assemble_row(self, **overrides):
+        row = {
+            "id": 1,
+            "name": "job 1",
+            "model": "job",
+            "unified_job_template_id": 7,
+            "organization_id": 1,
+            "organization_name": "Org",
+            "organization_ansible_id": self._UUID,
+            "started": NOW.isoformat(),
+            "finished": NOW.isoformat(),
+            "status": "successful",
+            "elapsed": 1.5,
+            "launched_by_id": None,
+            "launched_by_username": None,
+            "project_id": None,
+            "project_name": None,
+            "created": NOW.isoformat(),
+            "modified": NOW.isoformat(),
+            "label_ids": None,
+            "num_hosts": 0,
+        }
+        row.update(overrides)
+        return row
+
+    def test_assemble_dashboard_job_passes_uuid_string_through(self):
+        assembled = _assemble_dashboard_job(self._assemble_row())
+        assert assembled["organization_ansible_id"] == self._UUID
+
+    def test_assemble_dashboard_job_missing_key_becomes_none(self):
+        row = self._assemble_row()
+        del row["organization_ansible_id"]
+        assert _assemble_dashboard_job(row)["organization_ansible_id"] is None
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestOrganizationAnsibleIdStorePaths:
+    _UUID = "12345678-1234-5678-1234-567812345678"
+
+    @staticmethod
+    def _store_hourly(page):
+        records = prepare_dashboard_records(select_dashboard_jobs(page))
+        result = sync_dashboard_job_records(raw_jobs=records, hour_timestamp="2024-03-01T00:00:00+00:00")
+        assert result["status"] == "success"
+
+    @staticmethod
+    def _store_backfill(page):
+        stats = _store_dashboard_page(MagicMock(), page, "test_task")
+        assert stats.failed == []
+
+    @classmethod
+    def _store(cls, page, path):
+        if path == "hourly":
+            cls._store_hourly(page)
+        else:
+            cls._store_backfill(page)
+
+    @staticmethod
+    def _stored_uuid():
+        return JobData.objects.get(job_id=1).organization_ansible_id
+
+    @pytest.mark.parametrize("path", ["hourly", "backfill"])
+    def test_payload_uuid_persists_both_paths(self, path):
+        page = _page_with({"id": 1, "organization_ansible_id": self._UUID})
+        self._store(page, path)
+        assert str(self._stored_uuid()) == self._UUID
+
+    @pytest.mark.parametrize("path", ["hourly", "backfill"])
+    def test_uuid_instance_persists_both_paths(self, path):
+        page = _page_with({"id": 1, "organization_ansible_id": uuid.UUID(self._UUID)})
+        self._store(page, path)
+        assert self._stored_uuid() == uuid.UUID(self._UUID)
+
+    @pytest.mark.parametrize("path", ["hourly", "backfill"])
+    def test_new_row_from_old_payload_has_none(self, path):
+        self._store(_page((1, "successful", "manual")), path)
+        assert self._stored_uuid() is None
+
+    @pytest.mark.parametrize("path", ["hourly", "backfill"])
+    def test_absent_uuid_same_org_preserves_stored_uuid(self, path):
+        self._store(_page_with({"id": 1, "organization_ansible_id": self._UUID}), path)
+
+        self._store(_page((1, "successful", "manual")), path)
+
+        assert str(self._stored_uuid()) == self._UUID
+
+    @pytest.mark.parametrize("path", ["hourly", "backfill"])
+    def test_nan_uuid_same_org_preserves_stored_uuid(self, path):
+        self._store(_page_with({"id": 1, "organization_ansible_id": self._UUID}), path)
+
+        self._store(_page_with({"id": 1, "organization_ansible_id": float("nan")}), path)
+
+        assert str(self._stored_uuid()) == self._UUID
+
+    @pytest.mark.parametrize("path", ["hourly", "backfill"])
+    def test_changed_org_clears_stale_uuid(self, path):
+        self._store(_page_with({"id": 1, "organization_ansible_id": self._UUID}), path)
+
+        self._store(_page_with({"id": 1, "organization_id": 2}), path)
+
+        assert self._stored_uuid() is None
+
+    @pytest.mark.parametrize("path", ["hourly", "backfill"])
+    def test_missing_org_clears_stale_uuid(self, path):
+        self._store(_page_with({"id": 1, "organization_ansible_id": self._UUID}), path)
+
+        self._store(_page_with({"id": 1, "organization_id": float("nan")}), path)
+
+        assert self._stored_uuid() is None
+
+    def test_hourly_and_backfill_paths_store_the_same_row(self):
+        page = _page_with({"id": 1, "organization_ansible_id": self._UUID})
+        self._store_hourly(page)
+        hourly = JobData.objects.values_list("job_id", "organization_id", "organization_ansible_id").get()
+
+        JobData.objects.all().delete()
+        self._store_backfill(page)
+        backfill = JobData.objects.values_list("job_id", "organization_id", "organization_ansible_id").get()
+
+        assert hourly == backfill
