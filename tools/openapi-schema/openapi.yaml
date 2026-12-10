@@ -881,7 +881,11 @@ paths:
       description: 'When enabled is false, next_run, initial_collection_status and
         min_collection_timestamp are null. initial_collection_status reflects the
         status of the one-shot initial collection task: ''pending'', ''running'',
-        ''completed'', ''failed'' or ''canceled''.'
+        ''completed'', ''failed'' or ''canceled''. dashboard_view_scope and dashboard_change_scope
+        report the caller''s dashboard access (''all'', ''organizations'' or ''none'')
+        and dashboard_organizations lists the organizations they can use with per-organization
+        edit capability; scope is informational and authoritative only for the UI
+        — report data endpoints are not yet org-scoped.'
       summary: Return dashboard collection feature flag status and task state.
       tags:
       - dashboard_reports
@@ -11458,7 +11462,34 @@ components:
           type: boolean
         show_dashboard:
           type: boolean
+        dashboard_view_scope:
+          enum:
+          - all
+          - organizations
+          - none
+          type: string
+          description: |-
+            * `all` - all
+            * `organizations` - organizations
+            * `none` - none
+        dashboard_change_scope:
+          enum:
+          - all
+          - organizations
+          - none
+          type: string
+          description: |-
+            * `all` - all
+            * `organizations` - organizations
+            * `none` - none
+        dashboard_organizations:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardScopeOrganization'
       required:
+      - dashboard_change_scope
+      - dashboard_organizations
+      - dashboard_view_scope
       - enabled
       - initial_collection_status
       - last_sync
@@ -11549,6 +11580,19 @@ components:
           type: string
       required:
       - detail
+    DashboardScopeOrganization:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        can_change:
+          type: boolean
+      required:
+      - can_change
+      - id
+      - name
     DashboardTelemetry:
       type: object
       description: Serializer for DashboardTelemetry

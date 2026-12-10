@@ -116,8 +116,13 @@ Returns feature enablement and pipeline state for operators:
 | `next_run` | Next `hourly_unified_jobs` cron fire (ongoing sync driver) |
 | `initial_collection_status` | Status of one-shot `initial_dashboard_collection` task |
 | `min_collection_timestamp` | Earliest `JobData` timestamp when data exists |
+| `dashboard_view_scope` | Caller's dashboard view scope: `all`, `organizations`, or `none` |
+| `dashboard_change_scope` | Caller's dashboard edit scope: `all`, `organizations`, or `none` |
+| `dashboard_organizations` | Organizations the caller can use: `{"id", "name", "can_change"}` objects; empty when both scopes are `all`, or when the caller has no dashboard access |
 
-When `enabled` is `false`, timing fields are `null`.
+Access: Platform Admins (superusers) and Platform Auditors can view the dashboard; Platform Admins can also edit. Everyone else is scoped by the `view_automation_dashboard` / `change_automation_dashboard` organization permissions — the Organization Admin managed role includes both; custom roles may grant view only. `show_dashboard` is `true` when the `SHOW_DASHBOARD` feature flag is on and the caller has dashboard view access.
+
+When `enabled` is `false`, timing fields are `null`; the dashboard scope fields are still computed.
 
 ### Collection telemetry (`/collection_telemetry/`)
 

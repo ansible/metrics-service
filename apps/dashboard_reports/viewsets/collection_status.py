@@ -12,6 +12,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
+from apps.dashboard_reports.access import SCOPE_CHOICES, get_dashboard_access
 from apps.dashboard_reports.models import JobData
 from apps.dynamic_settings.models import Setting
 from apps.tasks.models import Task, TaskExecution
@@ -42,7 +43,14 @@ logger = logging.getLogger(__name__)
     ),
     list=extend_schema(
         summary="Return dashboard collection feature flag status and task state.",
-        description="When enabled is false, next_run, initial_collection_status and min_collection_timestamp are null. initial_collection_status reflects the status of the one-shot initial collection task: 'pending', 'running', 'completed', 'failed' or 'canceled'.",
+        description=(
+            "When enabled is false, next_run, initial_collection_status and min_collection_timestamp are null. "
+            "initial_collection_status reflects the status of the one-shot initial collection task: 'pending', "
+            "'running', 'completed', 'failed' or 'canceled'. dashboard_view_scope and dashboard_change_scope report "
+            "the caller's dashboard access ('all', 'organizations' or 'none') and dashboard_organizations lists the "
+            "organizations they can use with per-organization edit capability; scope is informational and "
+            "authoritative only for the UI — report data endpoints are not yet org-scoped."
+        ),
         responses={
             200: inline_serializer(
                 name="DashboardCollectionListResponse",
@@ -54,6 +62,18 @@ logger = logging.getLogger(__name__)
                     "min_collection_timestamp": serializers.DateTimeField(allow_null=True),
                     "show_leaderboard": serializers.BooleanField(),
                     "show_dashboard": serializers.BooleanField(),
+                    "dashboard_view_scope": serializers.ChoiceField(choices=SCOPE_CHOICES),
+                    "dashboard_change_scope": serializers.ChoiceField(choices=SCOPE_CHOICES),
+                    "dashboard_organizations": serializers.ListField(
+                        child=inline_serializer(
+                            name="DashboardScopeOrganization",
+                            fields={
+                                "id": serializers.IntegerField(),
+                                "name": serializers.CharField(),
+                                "can_change": serializers.BooleanField(),
+                            },
+                        )
+                    ),
                 },
             ),
         },
@@ -109,9 +129,15 @@ class DashboardCollectionStatusViewSet(ViewSet):
         "pending", "running", "completed", "failed", or "cancelled".
         """
         is_system_admin_or_auditor = IsSystemAdminOrAuditor().has_permission(request, self)
+        # Computed even when the collection is disabled: the flags alone cannot
+        # express a caller's scope, and skipping the query to save work when the
+        # dashboard is unusable is not worth an inconsistent response shape.
+        dashboard_access = get_dashboard_access(request.user, is_system_admin_or_auditor=is_system_admin_or_auditor)
         enabled = get_feature_enabled_from_db("DASHBOARD_COLLECTION", default=True)
         show_leaderboard = get_feature_enabled_from_db("SHOW_LEADERBOARD", default=True)
-        show_dashboard = get_feature_enabled_from_db("SHOW_DASHBOARD", default=True) and is_system_admin_or_auditor
+        show_dashboard = get_feature_enabled_from_db("SHOW_DASHBOARD", default=True) and (
+            is_system_admin_or_auditor or dashboard_access.can_view_dashboard
+        )
         last_sync = None
 
         next_run = None
@@ -153,6 +179,9 @@ class DashboardCollectionStatusViewSet(ViewSet):
                 "initial_collection_status": initial_collection_status,
                 "min_collection_timestamp": min_collection_timestamp,
                 "show_leaderboard": show_leaderboard,  # toggle-able by admins/system-auditors
-                "show_dashboard": show_dashboard,  # only if user == admin
+                "show_dashboard": show_dashboard,  # SHOW_DASHBOARD flag and caller has dashboard access
+                # Caller's dashboard scope: informational for the UI; report data endpoints
+                # do not enforce per-organization access yet.
+                **dashboard_access.as_response_fields(),
             }
         )

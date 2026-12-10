@@ -46,7 +46,7 @@ class TestDashboardCollectionStatusViewSet:
 
     def _get(self):
         request = factory.get("/api/v1/dashboard_reports/collection_status/")
-        request.user = MagicMock()
+        request.user = MagicMock(is_superuser=True)
         return view(request)
 
     @patch(PATCH_FLAG, return_value=False)
@@ -63,6 +63,9 @@ class TestDashboardCollectionStatusViewSet:
             "min_collection_timestamp": None,
             "show_leaderboard": False,
             "show_dashboard": False,
+            "dashboard_view_scope": "all",
+            "dashboard_change_scope": "all",
+            "dashboard_organizations": [],
         }
         mock_task_class.objects.filter.assert_not_called()
 
@@ -109,6 +112,9 @@ class TestDashboardCollectionStatusViewSet:
             "min_collection_timestamp": None,
             "show_leaderboard": True,
             "show_dashboard": True,
+            "dashboard_view_scope": "all",
+            "dashboard_change_scope": "all",
+            "dashboard_organizations": [],
         }
 
     @patch(PATCH_MIN_TS, return_value=datetime(2024, 3, 1, 8, 30, 0, tzinfo=UTC))
@@ -197,7 +203,7 @@ class TestLastSync:
 
     def _get(self):
         request = factory.get("/api/v1/dashboard_reports/collection_status/")
-        request.user = MagicMock()
+        request.user = MagicMock(is_superuser=True)
         return view(request)
 
     @patch(PATCH_MIN_TS, return_value=None)

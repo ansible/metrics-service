@@ -6,12 +6,14 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from ansible_base.rbac.models import RoleDefinition
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import resolve
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.core.models import Organization
 from apps.dashboard_reports.models import JobData
 from apps.dynamic_settings.models import Setting
 from apps.tasks.cleanup.cleanup_old_tasks import cleanup_old_tasks
@@ -61,6 +63,44 @@ class TestCollectionStatusEndpoint(TestCase):
         """Unauthenticated GET requests are rejected."""
         response = self.client.get(COLLECTION_STATUS_ENDPOINT)
         assert response.status_code == 403
+
+    def test_get_as_superuser_reports_all_scope(self):
+        """Superusers get dashboard scope 'all' for view and change, with nothing enumerated."""
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.get(COLLECTION_STATUS_ENDPOINT)
+        body = response.json()
+        assert body["dashboard_view_scope"] == "all"
+        assert body["dashboard_change_scope"] == "all"
+        assert body["dashboard_organizations"] == []
+        assert body["show_dashboard"] is True
+
+    def test_get_as_org_admin_reports_scoped_access(self):
+        """Organization Admins get dashboard scope 'organizations' limited to their orgs."""
+        org = Organization.objects.create(name="Collection Status Scoped Org")
+        org_user = User.objects.create_user(
+            username="collection_status_org_admin",
+            email="collection_status_org_admin@example.com",
+            password=get_test_password(),
+        )
+        RoleDefinition.objects.get(name="Organization Admin").give_permission(org_user, org)
+
+        self.client.force_authenticate(user=org_user)
+        response = self.client.get(COLLECTION_STATUS_ENDPOINT)
+        body = response.json()
+        assert body["dashboard_view_scope"] == "organizations"
+        assert body["dashboard_change_scope"] == "organizations"
+        assert body["dashboard_organizations"] == [{"id": org.id, "name": org.name, "can_change": True}]
+        assert body["show_dashboard"] is True
+
+    def test_get_as_regular_user_reports_no_access(self):
+        """Users without dashboard permissions get dashboard scope 'none' and no navigation access."""
+        self.client.force_authenticate(user=self.regular_user)
+        response = self.client.get(COLLECTION_STATUS_ENDPOINT)
+        body = response.json()
+        assert body["dashboard_view_scope"] == "none"
+        assert body["dashboard_change_scope"] == "none"
+        assert body["dashboard_organizations"] == []
+        assert body["show_dashboard"] is False
 
     def test_get_default_show_leaderboard_true(self):
         """With no Setting row present, show_leaderboard defaults to True."""

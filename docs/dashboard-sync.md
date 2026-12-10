@@ -183,6 +183,10 @@ one `TemplateMetadata` row:
 - `initial_collection_status`
 - `min_collection_timestamp`
 - `next_run`
+- `dashboard_view_scope` / `dashboard_change_scope` — caller's dashboard scope (`all` | `organizations` | `none`)
+- `dashboard_organizations` — organizations the caller can use, with per-organization edit capability
+
+See [dashboard-reports-api.md](dashboard-reports-api.md) for access rules.
 
 ## Phase 2: Ongoing Sync via Hooks
 
