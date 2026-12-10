@@ -14,6 +14,8 @@ A modern Django-based service built for the Ansible Automation Platform (AAP) ec
 - **📝 API Documentation** - Interactive Swagger/OpenAPI documentation
 - **🔧 Metrics Collection** - Integrated metrics-utility for data collection
 
+- TEST PR
+
 ## Architecture
 
 Architecture documentation lives in [`docs/README.md`](docs/README.md), with
