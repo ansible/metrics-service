@@ -1,7 +1,7 @@
 # Metrics service
 
 A modern Django-based service built for the Ansible Automation Platform (AAP) ecosystem, featuring comprehensive task management, REST APIs, and automated background job processing.
-
+test 2
 ## Features
 
 - **🚀 Modern Django Architecture** - Django 5.2+ with clean app-based structure
