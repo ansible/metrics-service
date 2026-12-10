@@ -46,6 +46,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 DEFAULT_TIME_TAKEN_TO_CREATE_AUTOMATION_MINUTES = 60
 DEFAULT_TIME_TAKEN_TO_MANUALLY_EXECUTE_MINUTES = 30
+_ORGANIZATION_ANSIBLE_ID_FIELD = "organization_ansible_id"
 
 
 def _month_range_iter(start_date, end_date):
@@ -772,20 +773,20 @@ class JobData(CommonModel):
         if "launch_type" in awx_job:
             defaults["launch_type"] = awx_job["launch_type"]
 
-        org_ansible_id = parse_uuid(awx_job.get("organization_ansible_id"))
+        org_ansible_id = parse_uuid(awx_job.get(_ORGANIZATION_ANSIBLE_ID_FIELD))
         incoming_org_id = awx_job.get("organization_id")
         # INSERT needs a literal NULL here, not an unevaluated CASE expression.
         create_defaults = None
         if org_ansible_id is not None:
-            defaults["organization_ansible_id"] = org_ansible_id
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = org_ansible_id
         elif incoming_org_id is None or is_nan(incoming_org_id):
-            defaults["organization_ansible_id"] = None
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = None
         else:
-            defaults["organization_ansible_id"] = Case(
-                When(organization_id=incoming_org_id, then=F("organization_ansible_id")),
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = Case(
+                When(organization_id=incoming_org_id, then=F(_ORGANIZATION_ANSIBLE_ID_FIELD)),
                 default=None,
             )
-            create_defaults = {**defaults, "organization_ansible_id": None}
+            create_defaults = {**defaults, _ORGANIZATION_ANSIBLE_ID_FIELD: None}
 
         job_data, created = cls.objects.update_or_create(
             job_id=awx_job["id"],
