@@ -3,7 +3,7 @@ name: PR Labels
 
 on:
   pull_request_target:
-    types: [opened, synchronize, ready_for_review, converted_to_draft, edited, reopened, closed]
+    types: [opened, synchronize, ready_for_review, converted_to_draft, edited, reopened, closed, labeled, unlabeled]
   # check_suite fires on the base repo for all PRs, including cross-fork PRs
   # where workflow_run doesn't trigger. Filter to non-GitHub-Actions suites to
   # avoid duplicating runs already handled by workflow_run.
@@ -14,32 +14,96 @@ on:
     types: [completed]
 
 permissions:
+  actions: read
   contents: read
   issues: write
   pull-requests: write
   checks: read
 
 jobs:
-  label:
+  resolve-pr:
+    permissions:
+      actions: read
+      pull-requests: read
+      contents: read
     if: >-
-      github.event_name != 'check_suite'
-      || github.event.check_suite.app.slug != 'github-actions'
+      github.repository == 'ansible/metrics-service'
+      && (github.event_name != 'check_suite' || github.event.check_suite.app.slug != 'github-actions')
+      && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
+          || contains(fromJSON('["blocked","do-not-merge"]'), github.event.label.name))
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+      lookup: ${{ steps.resolve.outputs.lookup }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        id: resolve
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            let source = context.payload.workflow_run || context.payload.check_suite;
+            // A nested Sonar run belongs to devel. Follow its trusted run-name
+            // back to the Pytest run rather than guessing from the devel SHA.
+            if (source?.event === 'workflow_run') {
+              const match = /^SonarCloud for Pytest run (\d+)$/.exec(source.display_title);
+              if (source.path !== '.github/workflows/sonar_checks.yml' || !match) return;
+              ({ data: source } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: match[1] }));
+              if (source.path !== '.github/workflows/pytest.yml') return;
+            }
+            if (source?.event && !['pull_request', 'pull_request_review'].includes(source.event)) return;
+            let number = context.payload.pull_request?.number || source?.pull_requests?.[0]?.number;
+            if (!number && source?.head_sha) {
+              const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+              const matches = pulls.filter(p => p.head.sha === source.head_sha
+                && (!source.head_repository || p.head.repo?.id === source.head_repository.id)
+                && (!source.head_branch || p.head.ref === source.head_branch));
+              if (matches.length === 1) number = matches[0].number;
+            }
+            if (!number) return;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (source?.head_sha && source.head_sha !== pr.head.sha) return;
+            core.setOutput('number', number);
+            if (pr.state === 'open' && !['MEMBER','COLLABORATOR','OWNER'].includes(pr.author_association)) {
+              core.setOutput('lookup', pr.user.login);
+            }
+  label:
+    needs: resolve-pr
+    if: needs.resolve-pr.outputs.number != ''
     concurrency:
-      group: pr-labels-${{ github.event.check_suite.head_sha || github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.run_id }}
-      cancel-in-progress: true
+      group: pr-labels-${{ needs.resolve-pr.outputs.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        if: needs.resolve-pr.outputs.lookup != ''
         id: app-token
         with:
           app-id: ${{ vars.ANSIBLE_CICD_BOT_ORG_RW_TOKEN_APP_ID }}
           private-key: ${{ secrets.ANSIBLE_CICD_BOT_ORG_RW_TOKEN_PRIVATE_KEY }}
           owner: ansible
+          permission-members: read
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        if: needs.resolve-pr.outputs.lookup != ''
+        id: membership
+        env:
+          LOGIN: ${{ needs.resolve-pr.outputs.lookup }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            try {
+              const { status } = await github.rest.orgs.checkMembershipForUser({ org: 'ansible', username: process.env.LOGIN });
+              return status === 204;
+            } catch (e) {
+              if (e.status === 404) return false;
+              throw e;
+            }
       - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         id: labeler
         env:
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
+          HAS_SONAR_TOKEN: ${{ secrets.CICD_ORG_SONAR_TOKEN_CICD_BOT != '' }}
+          ORG_MEMBER: ${{ steps.membership.outputs.result }}
           USERNAME_MAPPING: ${{ secrets.USERNAME_MAPPING }}
-          ORG_TOKEN: ${{ steps.app-token.outputs.token }}
         with:
           script: |
             const LABELS = {
@@ -54,74 +118,7 @@ jobs:
 
             const { owner, repo } = context.repo;
 
-            // --- Determine PR number ---
-            let prNumber;
-
-            if (context.eventName === 'check_suite') {
-              // check_suite.pull_requests is populated for same-repo PRs (fast path);
-              // for fork PRs it's empty, so fall back to paginating all open PRs.
-              const csPulls = context.payload.check_suite.pull_requests || [];
-              if (csPulls.length > 0) {
-                prNumber = csPulls[0].number;
-              } else {
-                const headSha = context.payload.check_suite.head_sha;
-                const pulls = await github.paginate(github.rest.pulls.list, {
-                  owner, repo, state: 'open', per_page: 100,
-                });
-                const matched = pulls.filter(p => p.head.sha === headSha);
-                if (matched.length === 0) {
-                  core.info('No open PR found for this check suite');
-                  return;
-                }
-                prNumber = matched[0].number;
-              }
-            } else if (context.eventName === 'workflow_run') {
-              const sourceEvent = context.payload.workflow_run.event;
-              if (!['pull_request', 'pull_request_review', 'workflow_run'].includes(sourceEvent)) {
-                core.info(`Ignoring workflow_run from ${sourceEvent}`);
-                return;
-              }
-
-              const prs = context.payload.workflow_run.pull_requests;
-              if (prs && prs.length > 0) {
-                prNumber = prs[0].number;
-              } else {
-                const headBranch = context.payload.workflow_run.head_branch;
-                const headRepo = context.payload.workflow_run.head_repository;
-                let { data: pulls } = await github.rest.pulls.list({
-                  owner, repo, state: 'open',
-                  head: `${headRepo.owner.login}:${headBranch}`,
-                });
-                if (pulls.length === 0) {
-                  ({ data: pulls } = await github.rest.pulls.list({
-                    owner, repo, state: 'open', per_page: 100,
-                  }));
-                  const headRepoFullName = headRepo?.full_name;
-                  pulls = pulls.filter(p =>
-                    p.head.ref === headBranch &&
-                    (!headRepoFullName || p.head.repo?.full_name === headRepoFullName)
-                  );
-                }
-                if (pulls.length === 0 && context.payload.workflow_run.head_sha) {
-                  const headSha = context.payload.workflow_run.head_sha;
-                  const allPulls = await github.paginate(github.rest.pulls.list, {
-                    owner, repo, state: 'open', per_page: 100,
-                  });
-                  const shaMatch = allPulls.filter(p => p.head.sha === headSha);
-                  if (shaMatch.length > 0) {
-                    pulls = shaMatch;
-                    core.info(`Resolved PR #${pulls[0].number} via head_sha ${headSha}`);
-                  }
-                }
-                if (pulls.length === 0) {
-                  core.info('No open PR found for this workflow run');
-                  return;
-                }
-                prNumber = pulls[0].number;
-              }
-            } else {
-              prNumber = context.payload.pull_request.number;
-            }
+            const prNumber = Number(process.env.PR_NUMBER);
 
             // --- Fetch fresh PR data ---
             const { data: pr } = await github.rest.pulls.get({
@@ -222,8 +219,8 @@ jobs:
               }
             }
 
-            async function removeLabel(name) {
-              if (manualOverrides.has(name.toLowerCase())) {
+            async function removeLabel(name, { force = false } = {}) {
+              if (!force && manualOverrides.has(name.toLowerCase())) {
                 core.info(`Skipping remove "${name}" — manually overridden`);
                 return;
               }
@@ -282,29 +279,7 @@ jobs:
 
             // --- Community ---
             const internalAssociations = new Set(['MEMBER', 'COLLABORATOR', 'OWNER']);
-            let isInternal = internalAssociations.has(pr.author_association);
-
-            if (!isInternal) {
-              try {
-                const { getOctokit } = require('@actions/github');
-                const orgOctokit = getOctokit(process.env.ORG_TOKEN);
-                const { status } = await orgOctokit.rest.orgs.checkMembershipForUser({
-                  org: 'ansible',
-                  username: pr.user.login,
-                });
-                if (status === 204) {
-                  isInternal = true;
-                  core.info(`${pr.user.login} is a member of the ansible org`);
-                }
-              } catch (e) {
-                if (e.status === 302) {
-                  isInternal = true;
-                  core.info(`${pr.user.login} is a member of the ansible org (requester is not org member)`);
-                } else if (e.status !== 404) {
-                  core.warning(`Failed to check org membership for ${pr.user.login}: ${e.message}`);
-                }
-              }
-            }
+            let isInternal = internalAssociations.has(pr.author_association) || process.env.ORG_MEMBER === 'true';
 
             if (!isInternal && Object.keys(usernameMapping).length > 0) {
               const normalizedMapping = Object.fromEntries(
@@ -328,12 +303,12 @@ jobs:
             });
             const latestByReviewer = new Map();
             for (const r of reviews) {
-              if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state) && r.user.login !== pr.user.login) {
+              if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state) && r.user && r.user.login !== pr.user.login) {
                 latestByReviewer.set(r.user.login, r.state);
               }
             }
             const reviewStates = [...latestByReviewer.values()];
-            const hasReviews = reviewStates.length > 0;
+            const hasReviews = reviewStates.some(state => state !== 'DISMISSED');
             const hasApproval = reviewStates.includes('APPROVED');
             const hasChangesRequested = reviewStates.includes('CHANGES_REQUESTED');
 
@@ -354,68 +329,57 @@ jobs:
               await removeLabel('Ready-to-merge');
               core.info('Cleared stale CI labels after new push');
             } else {
-              const { data: checkRuns } = await github.rest.checks.listForRef({
-                owner, repo, ref: pr.head.sha, per_page: 100,
+              const checks = await github.paginate(github.rest.checks.listForRef, {
+                owner, repo, ref: pr.head.sha, per_page: 100, filter: 'latest',
               });
-
-              const ignoredChecks = new Set(['label']);
-              const ignoredSuffixes = ['atf-tests-pull-request'];
-              const ciChecks = checkRuns.check_runs.filter(
-                cr => !ignoredChecks.has(cr.name)
-                  && !ignoredSuffixes.some(s => cr.name.endsWith(s))
-              );
-              const ignoredButTracked = checkRuns.check_runs.filter(
-                cr => !ignoredChecks.has(cr.name)
-                  && ignoredSuffixes.some(s => cr.name.endsWith(s))
-              );
-
-              const expectedChecks = ['pr-checks', 'pytest', 'validate'];
-              const missingExpected = expectedChecks.filter(
-                name => !ciChecks.some(cr => cr.name === name)
-              );
-              if (missingExpected.length > 0 && ciChecks.length > 0) {
-                core.info(`Waiting for expected checks: ${missingExpected.join(', ')} — skipping CI labels`);
-              }
-
-              const allCompleted = ciChecks.length > 0
-                && missingExpected.length === 0
-                && ciChecks.every(cr => cr.status === 'completed')
-                && ignoredButTracked.every(cr => cr.status === 'completed');
-
-              if (allCompleted) {
-                const anyFailed = ciChecks.some(cr =>
-                  cr.conclusion === 'failure' || cr.conclusion === 'timed_out'
-                  || cr.conclusion === 'cancelled' || cr.conclusion === 'action_required'
-                );
-
-                if (anyFailed) {
-                  await addLabel('fix-ci');
-                  await addLabel('blocked');
-                  await removeLabel('Ready-for-review');
-                } else {
-                  ciPassed = true;
-                  await removeLabel('fix-ci');
-                  await removeLabel('blocked');
-
-                  if (!isWip && !hasReviews) {
-                    await addLabel('Ready-for-review');
-                  }
+              const tracked = checks.filter(cr => !['label', 'resolve-pr'].includes(cr.name));
+              const gating = tracked.filter(cr => !cr.name.endsWith('atf-tests-pull-request'));
+              const expected = new Map([['pr-checks', 'github-actions'], ['validate', 'github-actions']]);
+              if (pr.base.ref === 'devel') {
+                expected.set('pytest', 'github-actions');
+                // Pytest uploads Sonar input only when PR CI can access its secret.
+                if (process.env.HAS_SONAR_TOKEN === 'true' && pr.head.repo?.id === pr.base.repo.id
+                    && pr.user.login !== 'dependabot[bot]') {
+                  expected.set('SonarCloud Code Analysis', 'sonarqubecloud');
                 }
-              } else if (ciChecks.length === 0) {
-                core.info('No CI check runs found — skipping CI labels');
-              } else {
-                core.info('CI checks still running — skipping CI labels');
               }
+              const required = cr => expected.has(cr.name) && expected.get(cr.name) === cr.app?.slug;
+              const missing = [...expected.keys()].filter(name => !gating.some(cr => required(cr) && cr.name === name));
+              const failed = gating.some(cr => cr.status === 'completed' &&
+                !(required(cr) ? ['success'] : ['success', 'neutral', 'skipped']).includes(cr.conclusion));
+              ciPassed = !failed && !missing.length && tracked.every(cr => cr.status === 'completed');
+              if (failed) {
+                await addLabel('fix-ci');
+                await addLabel('blocked');
+              } else if (ciPassed) {
+                await removeLabel('fix-ci');
+                await removeLabel('blocked');
+              } else {
+                core.info(`Waiting for CI. Missing required checks: ${missing.join(', ') || 'none'}`);
+              }
+              if (ciPassed && !isWip && !hasReviews) await addLabel('Ready-for-review');
+              else await removeLabel('Ready-for-review');
             }
 
             // --- Ready to merge ---
             const alreadyReadyToMerge = hasLabel('Ready-to-merge');
             const isBlockedByLabel = hasLabel('blocked') || hasLabel('do-not-merge');
-            if (hasApproval && !hasChangesRequested && ciPassed && !isWip && !isBlockedByLabel) {
+            let ready = hasApproval && !hasChangesRequested && ciPassed && !isWip && !isBlockedByLabel;
+            if (ready) {
+              // A submitted approval need not satisfy the base branch's review rules.
+              const { repository } = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) { pullRequest(number: $number) { reviewDecision } }
+                }`, { owner, repo, number: prNumber }
+              );
+              const decision = repository.pullRequest.reviewDecision;
+              ready = decision === null || decision === 'APPROVED';
+            }
+            if (ready) {
               await addLabel('Ready-to-merge');
               await removeLabel('Ready-for-review');
 
-              if (!alreadyReadyToMerge) {
+              if (!alreadyReadyToMerge && hasLabel('Ready-to-merge')) {
                 const normalizedMappingForSlack = Object.fromEntries(
                   Object.entries(usernameMapping).map(([k, v]) => [k.toLowerCase(), v])
                 );
@@ -445,7 +409,8 @@ jobs:
                 core.setOutput('pr_title', safeTitle);
               }
             } else {
-              await removeLabel('Ready-to-merge');
+              // An explicit merge hold wins over even a manually added readiness label.
+              await removeLabel('Ready-to-merge', { force: isBlockedByLabel });
             }
 
       - name: Notify Slack
@@ -459,14 +424,15 @@ jobs:
           PR_URL: ${{ steps.labeler.outputs.pr_url }}
           PR_TITLE: ${{ steps.labeler.outputs.pr_title }}
         run: |
+          set -eo pipefail
           if [ -n "$SLACK_WEBHOOK_URL" ]; then
             SAFE_TITLE=$(echo "$PR_TITLE" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
             MESSAGE="${SLACK_MENTION} your PR is ready to merge: <${PR_URL}|${SAFE_TITLE}>"
             PAYLOAD=$(jq -n --arg text "$MESSAGE" '{text: $text, unfurl_links: false}')
             curl -sf -X POST "$SLACK_WEBHOOK_URL" \
               -H "Content-Type: application/json" \
-              -d "$PAYLOAD" && echo "Slack webhook notification sent"
-            exit 0
+              -d "$PAYLOAD"
+            exit $?
           fi
           if [ -z "$SLACK_BOT_TOKEN" ] || [ -z "$SLACK_CHANNEL" ]; then
             echo "Slack not configured — set SLACK_WEBHOOK_URL or SLACK_BOT_TOKEN+SLACK_CHANNEL"
@@ -479,4 +445,4 @@ jobs:
           curl -sf -X POST https://slack.com/api/chat.postMessage \
             -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d "$PAYLOAD"
+            -d "$PAYLOAD" | jq -e 'if .ok then true else error(.error) end'

@@ -4,17 +4,17 @@
 # read-only for cross-fork PRs).
 name: PR Review Trigger
 
-permissions:
-  contents: read
+permissions: {}
 
 on:
   pull_request_review:
-    types: [submitted]
+    types: [submitted, dismissed]
 
 jobs:
   noop:
+    if: github.repository == 'ansible/metrics-service'
     runs-on: ubuntu-latest
     steps:
       - env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: 'echo "Review submitted on PR #${PR_NUMBER}"'
+        run: 'echo "Review updated on PR #${PR_NUMBER}"'
