@@ -46,12 +46,12 @@ def add_foo_at_the_end_of_settings_loading(settings) -> dict:
     return {"LATE_SETTING": "value"}
 ```
 
-Post-hooks run after DAB and all settings override layers. Use a settings file (or
-`DEV_INSTALLED_APPS`) to register applications so DAB can apply their conditional
-defaults; post-hooks must not add applications. Post-hooks are for deriving or
-normalizing dependent settings from the completed configuration. Direct
-`METRICS_SERVICE_*` values remain authoritative inputs, even when a hook derives a
-related setting from them.
+Post-hooks run after DAB and all settings override layers. Register applications in
+`apps/settings/defaults.py` or through `DEV_INSTALLED_APPS` so DAB can apply their
+conditional defaults; post-hooks must not add applications. Post-hooks are for deriving
+or normalizing dependent settings from the completed configuration. Direct
+`METRICS_SERVICE_*` values remain authoritative inputs, except where a documented
+post-hook intentionally derives a containing setting, such as production JSON logging.
 
 """
 
