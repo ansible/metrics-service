@@ -15381,6 +15381,7 @@ components:
           readOnly: true
           nullable: true
           description: ID of the worker that executed the task
+          maxLength: 100
         result_data:
           type: object
           additionalProperties: {}
@@ -15418,6 +15419,9 @@ components:
           format: date-time
           readOnly: true
           description: The date/time this resource was created.
+      required:
+      - status
+      - task
     TaskFunctionResponse:
       type: object
       properties:

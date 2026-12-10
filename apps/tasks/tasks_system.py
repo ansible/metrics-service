@@ -1,8 +1,9 @@
 """
 System and maintenance background tasks for metrics_service.
 
-This module provides system-level tasks including cleanup, maintenance,
-communication, and testing tasks with proper error handling and status tracking.
+This module provides task execution infrastructure, system-task registration,
+and system-level cleanup, maintenance, communication, and testing tasks with
+proper error handling and status tracking.
 """
 
 import hashlib
@@ -307,6 +308,8 @@ def submit_task_to_dispatcher(task: Any) -> None:
 
     Raises on failure so callers can decide error policy.
     The task's status is never modified here.
+    Submission is skipped when a pending or running execution already exists
+    for the task, including legacy pending execution rows.
 
     Args:
         task: The task to submit

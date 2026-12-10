@@ -2,7 +2,8 @@
 Task scheduler using APScheduler.
 
 This module provides a task scheduler that handles both task group definitions
-and database tasks without database polling, using APScheduler for optimal performance.
+and database tasks. APScheduler drives recurring work, while periodic database
+reconciliation recovers and submits persisted tasks.
 """
 
 import logging
@@ -66,8 +67,9 @@ class UnifiedTaskScheduler:
     """
     Task scheduler using APScheduler.
 
-    This scheduler handles both task group definitions and database tasks
-    without database polling, providing optimal performance for all task types.
+    This scheduler handles task group definitions and persisted database tasks.
+    APScheduler drives recurring work, while periodic reconciliation recovers
+    and submits database-backed tasks.
     """
 
     def __init__(self, check_interval: int = 30):
@@ -267,7 +269,7 @@ class UnifiedTaskScheduler:
         return new_recurring
 
     def _periodic_database_sync(self):
-        """Periodically check for new database tasks and add them to the scheduler."""
+        """Recover tasks, retry eligible failures, and reconcile scheduled work."""
         close_old_connections()
 
         # Always check for stuck tasks, regardless of AWX DB readiness.
@@ -314,7 +316,7 @@ class UnifiedTaskScheduler:
             logger.exception(f"Error in periodic database sync: {e}")
 
     def _fail_stuck_tasks(self):
-        """Recover overdue running tasks and attempts whose parent was cancelled."""
+        """Fail overdue tasks and finalize overdue executions of cancelled parents."""
         from .models import Task
         from .utils import fail_stuck_tasks
 

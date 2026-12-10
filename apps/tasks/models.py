@@ -240,7 +240,8 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
         Calculate next run time for recurring tasks.
 
         Returns:
-            datetime or None: Next run time for recurring tasks, None if not recurring
+            str or None: ISO-formatted next run time, None if not recurring, or a
+                descriptive error string when the cron expression cannot be evaluated.
         """
         if not self.cron_expression:
             return None

@@ -24,7 +24,7 @@ Operations:
     List Tasks: GET /api/v1/tasks/ with filtering by status, function, etc.
     Retry Tasks: POST /api/v1/tasks/{id}/retry/ for failed tasks
     Cancel Tasks: POST /api/v1/tasks/{id}/cancel/ for pending/running tasks
-    Cleanup Tasks: POST /api/v1/tasks/cleanup/ to remove old completed tasks
+    Cleanup Tasks: POST /api/v1/tasks/cleanup/ to remove old terminal task history
 """
 
 from datetime import timedelta

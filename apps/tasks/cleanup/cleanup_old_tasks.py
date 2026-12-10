@@ -27,7 +27,8 @@ def cleanup_old_tasks(**kwargs) -> dict[str, Any]:
     and prevents unlimited growth of task history.
 
     IMPORTANT: By default, recurring tasks are preserved and will NOT be deleted,
-    regardless of their age, to ensure scheduled tasks continue to function.
+    regardless of their age, to ensure scheduled tasks continue to function. Set
+    ``preserve_recurring=False`` to include old recurring definitions.
 
     One-shot system tasks from the task groups (e.g. initial_dashboard_collection) are never deleted:
     init-system-tasks relies on a completed one still being present (with its completed_at) to keep it
