@@ -321,8 +321,8 @@ jobs:
             }
 
             // --- Reviews (latest state per reviewer) ---
-            const { data: reviews } = await github.rest.pulls.listReviews({
-              owner, repo, pull_number: prNumber,
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner, repo, pull_number: prNumber, per_page: 100,
             });
             const latestByReviewer = new Map();
             for (const r of reviews) {
