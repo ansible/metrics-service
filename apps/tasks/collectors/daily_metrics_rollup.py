@@ -82,6 +82,19 @@ def _collect_and_group_hourly_collections(summary_date: date) -> tuple[dict[str,
     return collections_by_type, start_datetime, end_datetime
 
 
+def _build_rollup_processors(*collector_registries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Build processors for collectors that persist rollup data."""
+    processors = {}
+    for registry in collector_registries:
+        for collector_type, config in registry.items():
+            if not config.get("persist_to_hourly", True):
+                continue
+            processor_class = config.get("rollup_processor")
+            if processor_class:
+                processors[collector_type] = processor_class()
+    return processors
+
+
 def _merge_hourly_rollups(collections_by_type: dict[str, list]) -> tuple[dict, list]:
     """
     Merge hourly and daily rollups using rollup processors
@@ -96,38 +109,17 @@ def _merge_hourly_rollups(collections_by_type: dict[str, list]) -> tuple[dict, l
     Returns:
         tuple: (daily_rollup dict, missing_hours list)
     """
-    from metrics_utility.anonymized_rollups import (  # EventModulesAnonymizedRollup,
-        ControllerVersionAnonymizedRollup,
-        CredentialsAnonymizedRollup,
-        EventModulesAnonymizedRollup,
-        ExecutionEnvironmentsAnonymizedRollup,
-        FeatureFlagsAnonymizedRollup,
-        IndirectManagedNodesAnonymizedRollup,
-        JobHostSummaryAnonymizedRollup,
-        JobsAnonymizedRollup,
-        TableMetadataAnonymizedRollup,
-        TaskExecutionsAnonymizedRollup,
-    )
+    from .collect_daily_metrics import _get_daily_collectors
+    from .collect_hourly_metrics import _get_hourly_collectors
+    from .collect_snapshot_metrics import _get_snapshot_collectors
 
     # Rollup processors for each collector type
     # Hourly collectors expect 24 collections (one per hour)
-    hourly_rollup_processors = {
-        "credentials_service": CredentialsAnonymizedRollup(),
-        "job_host_summary_service": JobHostSummaryAnonymizedRollup(),
-        "main_jobevent_service": EventModulesAnonymizedRollup(),
-        "unified_jobs": JobsAnonymizedRollup(),
-    }
+    hourly_rollup_processors = _build_rollup_processors(_get_hourly_collectors())
 
     # Daily collectors expect 1 collection per day.
     # Includes both snapshot collectors and daily time-range collectors.
-    daily_rollup_processors = {
-        "execution_environments": ExecutionEnvironmentsAnonymizedRollup(),
-        "controller_version_service": ControllerVersionAnonymizedRollup(),
-        "feature_flags_service": FeatureFlagsAnonymizedRollup(),
-        "table_metadata": TableMetadataAnonymizedRollup(),
-        "task_executions_service": TaskExecutionsAnonymizedRollup(),
-        "indirect_managed_nodes": IndirectManagedNodesAnonymizedRollup(),
-    }
+    daily_rollup_processors = _build_rollup_processors(_get_snapshot_collectors(), _get_daily_collectors())
 
     # Merge hourly rollups into daily rollups
     daily_rollup = {}
@@ -184,16 +176,27 @@ def _save_daily_summary(
     """
     from apps.tasks.models import DailyMetricsSummary, HourlyMetricsCollection
 
-    # Build hourly collection IDs map
+    # Keep raw analytics collections out of the daily summary. They may share the collection
+    # table, but only collector types present in the anonymized rollup belong in this summary.
     hourly_collection_ids = {
-        collector_type: [c.id for c in collections] for collector_type, collections in collections_by_type.items()
+        collector_type: [c.id for c in collections]
+        for collector_type, collections in collections_by_type.items()
+        if collector_type in daily_rollup
     }
 
-    # Calculate count from the IDs we actually processed
+    # Mark every collected record as processed, including raw analytics records that were not
+    # included in the summary, so they are not reconsidered by a later rollup.
     all_processed_ids = []
     for ids_list in hourly_collection_ids.values():
         all_processed_ids.extend(ids_list)
-    hourly_collections_count = len(all_processed_ids)
+    raw_only_ids = [
+        c.id
+        for collector_type, collections in collections_by_type.items()
+        if collector_type not in daily_rollup
+        for c in collections
+    ]
+    all_processed_ids.extend(raw_only_ids)
+    hourly_collections_count = sum(len(ids_list) for ids_list in hourly_collection_ids.values())
 
     # Create or update DailyMetricsSummary
     daily_summary, created = DailyMetricsSummary.objects.update_or_create(
@@ -286,7 +289,7 @@ def daily_metrics_rollup(**kwargs) -> dict[str, Any]:
 
     try:
         # Query and group hourly collections by type
-        collections_by_type, start_datetime, end_datetime = _collect_and_group_hourly_collections(summary_date)
+        collections_by_type, _, _ = _collect_and_group_hourly_collections(summary_date)
 
         # Extract config snapshot from daily collections
         config_collections = collections_by_type.pop("config", [])

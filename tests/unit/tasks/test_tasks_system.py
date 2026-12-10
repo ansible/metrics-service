@@ -12,12 +12,14 @@ Organized into clear test classes:
 - TestEdgeCasesAndErrorHandling: Edge cases, error conditions, and resilience
 """
 
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.utils import timezone
 
 from apps.tasks import tasks, tasks_system
 from apps.tasks.models import Task, TaskExecution
@@ -26,7 +28,7 @@ from apps.tasks.tasks import (
     submit_task_to_dispatcher,
 )
 from apps.tasks.tasks_system import execute_db_task
-from tests.test_utils import get_test_password
+from tests.test_utils import _create_task_safely, get_test_password
 
 User = get_user_model()
 
@@ -43,13 +45,7 @@ class TestExecuteDbTask(TestCase):
     def setUp(self):
         """Set up test data."""
         self.user = User.objects.create_user(username="taskuser")
-        self.task = self._create_task_safely(name="Test Task", function_name="hello_world", task_data={})
-
-    def _create_task_safely(self, **kwargs):
-        """Create a task without triggering signals."""
-        task = Task(**kwargs)
-        task.save()
-        return task
+        self.task = _create_task_safely(name="Test Task", function_name="hello_world", task_data={})
 
     @pytest.mark.django_db(transaction=True)
     def test_execute_db_task_success(self):
@@ -365,6 +361,112 @@ class TestSystemTaskCreation(TestCase):
 
         task = Task.objects.get(name="initial_dashboard_collection", is_system_task=True)
         assert task.status == "completed"
+
+    @pytest.mark.django_db(transaction=True)
+    def test_completed_oneshot_keeps_completed_at_across_reinit(self):
+        """A completed one-shot task keeps its original completed_at after create_system_tasks()."""
+        completed_at = timezone.now() - timedelta(days=10)
+        Task.objects.create(
+            name="initial_dashboard_collection",
+            function_name="hello_world",
+            is_system_task=True,
+            cron_expression=None,
+            status="completed",
+            completed_at=completed_at,
+        )
+        one_shot_config = {
+            "initial_dashboard_collection": {
+                "function": "hello_world",
+                "description": "one-shot",
+                "cron": None,
+                "args": {},
+            }
+        }
+        with patch("apps.tasks.task_groups.get_all_tasks_for_init", return_value=one_shot_config):
+            tasks_system.create_system_tasks()
+
+        task = Task.objects.get(name="initial_dashboard_collection", is_system_task=True)
+        assert task.status == "completed"
+        assert task.completed_at == completed_at
+
+    @pytest.mark.django_db(transaction=True)
+    def test_completed_initial_resource_sync_is_preserved_for_same_build(self):
+        """A successful Gateway resource sync stays complete across restarts of the same build."""
+        Task.objects.create(
+            name="initial_resource_sync",
+            function_name="sync_resources_from_gateway",
+            is_system_task=True,
+            cron_expression=None,
+            status="completed",
+            task_data={"_resource_sync_version": "build-a"},
+        )
+        sync_config = {
+            "initial_resource_sync": {
+                "function": "sync_resources_from_gateway",
+                "description": "Gateway resource sync",
+                "cron": None,
+                "args": {},
+            }
+        }
+        with (
+            patch("apps.tasks.task_groups.get_all_tasks_for_init", return_value=sync_config),
+            patch("apps.tasks.tasks_system._get_resource_sync_version", return_value="build-a"),
+        ):
+            tasks_system.create_system_tasks()
+
+        task = Task.objects.get(name="initial_resource_sync", is_system_task=True)
+        assert task.status == "completed"
+        assert task.task_data["_resource_sync_version"] == "build-a"
+
+    @pytest.mark.django_db(transaction=True)
+    def test_completed_initial_resource_sync_is_requeued_for_new_build(self):
+        """A successful sync is pending again when the installed build changes."""
+        Task.objects.create(
+            name="initial_resource_sync",
+            function_name="sync_resources_from_gateway",
+            is_system_task=True,
+            cron_expression=None,
+            status="completed",
+            task_data={"_resource_sync_version": "build-a"},
+        )
+        sync_config = {
+            "initial_resource_sync": {
+                "function": "sync_resources_from_gateway",
+                "description": "Gateway resource sync",
+                "cron": None,
+                "args": {},
+            }
+        }
+        with (
+            patch("apps.tasks.task_groups.get_all_tasks_for_init", return_value=sync_config),
+            patch("apps.tasks.tasks_system._get_resource_sync_version", return_value="build-b"),
+        ):
+            tasks_system.create_system_tasks()
+
+        task = Task.objects.get(name="initial_resource_sync", is_system_task=True)
+        assert task.status == "pending"
+        assert task.task_data["_resource_sync_version"] == "build-b"
+
+    @pytest.mark.django_db(transaction=True)
+    def test_initial_resource_sync_records_build_fingerprint(self):
+        """A fresh sync task records the build that it must complete for."""
+        sync_config = {
+            "initial_resource_sync": {
+                "function": "sync_resources_from_gateway",
+                "description": "Gateway resource sync",
+                "cron": None,
+                "args": {},
+            }
+        }
+        with (
+            patch("apps.tasks.task_groups.get_all_tasks_for_init", return_value=sync_config),
+            patch("apps.tasks.tasks_system._get_resource_sync_version", return_value="build-a"),
+        ):
+            tasks_system.create_system_tasks()
+
+        task = Task.objects.get(name="initial_resource_sync", is_system_task=True)
+        assert task.status == "pending"
+        assert task.task_data["_resource_sync_version"] == "build-a"
 
     @pytest.mark.django_db(transaction=True)
     def test_failed_oneshot_is_reset_to_pending(self):

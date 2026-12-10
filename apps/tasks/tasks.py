@@ -13,14 +13,28 @@ Queue routing is defined per-function in TASK_METADATA ("queue" field).
 
 import logging
 
+# Note: Hourly and snapshot collectors handle all collector types via collector_type parameter
+# Import system tasks
+from ..analytics.tasks import collect_analytics_on_demand
+from ..dashboard_reports.reconcile import daily_reconcile_dashboard_data
+
 # Dashboard reports tasks
 from ..dashboard_reports.tasks import (
+    DEFAULT_BACKFILL_BATCH_SIZE,
+    JOB_TYPE_BACKFILL_BATCH_SIZE,
+    ORG_NAME_BACKFILL_BATCH_SIZE,
+    backfill_dashboard_job_types,
+    backfill_dashboard_organization_names,
     cleanup_dashboard_reports_old_data,
     cleanup_dashboard_telemetry,
     collect_dashboard_reports_data,
     collect_dashboard_reports_initial_data,
+    configured_batch_size_or_default,
+    repair_dashboard_template_metadata_links,
     sync_dashboard_host_summaries,
     sync_dashboard_job_records,
+    sync_dashboard_on_demand,
+    update_dashboard_job_definition,
 )
 
 # Import cleanup tasks
@@ -35,9 +49,6 @@ from .collectors.collect_snapshot_metrics import collect_snapshot_metrics
 from .collectors.daily_anonymize_and_prepare import daily_anonymize_and_prepare
 from .collectors.daily_metrics_rollup import daily_metrics_rollup
 from .collectors.send_anonymized_to_segment import send_anonymized_to_segment
-
-# Note: Hourly and snapshot collectors handle all collector types via collector_type parameter
-# Import system tasks
 from .simple.hello_world import hello_world
 from .simple.resource_sync import sync_resources_from_gateway
 from .tasks_system import create_system_tasks, submit_task_to_dispatcher
@@ -56,6 +67,9 @@ TASK_FUNCTIONS = {
     "collect_hourly_metrics": collect_hourly_metrics,
     "collect_snapshot_metrics": collect_snapshot_metrics,
     "collect_daily_metrics": collect_daily_metrics,
+    # On-demand analytics collection (ANSTRAT-1587 BYO-BI) — runs one enabled collector for an
+    # arbitrary window and stores raw output in AnalyticsPayload (does not touch the rollup path).
+    "collect_analytics_on_demand": collect_analytics_on_demand,
     # Daily Rollup and Anonymization Tasks
     "daily_metrics_rollup": daily_metrics_rollup,
     "daily_anonymize_and_prepare": daily_anonymize_and_prepare,
@@ -63,26 +77,38 @@ TASK_FUNCTIONS = {
     # Dashboard reports
     "collect_dashboard_reports_data": collect_dashboard_reports_data,
     "collect_dashboard_reports_initial_data": collect_dashboard_reports_initial_data,
+    "backfill_dashboard_organization_names": backfill_dashboard_organization_names,
+    "backfill_dashboard_job_types": backfill_dashboard_job_types,
+    "repair_dashboard_template_metadata_links": repair_dashboard_template_metadata_links,
+    "update_dashboard_job_definition": update_dashboard_job_definition,
     "cleanup_dashboard_reports_old_data": cleanup_dashboard_reports_old_data,
     "cleanup_dashboard_telemetry": cleanup_dashboard_telemetry,
     "sync_dashboard_job_records": sync_dashboard_job_records,
     "sync_dashboard_host_summaries": sync_dashboard_host_summaries,
+    "sync_dashboard_on_demand": sync_dashboard_on_demand,
+    "daily_reconcile_dashboard_data": daily_reconcile_dashboard_data,
 }
 
 # Tasks that require a PostgreSQL advisory lock during scheduled execution.
 # The lock key is the function name. Locking is applied in execute_db_task,
 # so direct invocations (e.g. run_task.py) run without contention.
 TASK_LOCKS = {
+    "sync_resources_from_gateway",
     "collect_hourly_metrics",
     "collect_snapshot_metrics",
     "daily_metrics_rollup",
     "daily_anonymize_and_prepare",
     "send_anonymized_to_segment",
     "collect_dashboard_reports_initial_data",
+    "backfill_dashboard_organization_names",
+    "backfill_dashboard_job_types",
+    "repair_dashboard_template_metadata_links",
+    "update_dashboard_job_definition",
     "cleanup_dashboard_reports_old_data",
     "cleanup_dashboard_telemetry",
     "sync_dashboard_job_records",
     "sync_dashboard_host_summaries",
+    "sync_dashboard_on_demand",
 }
 
 
@@ -93,6 +119,9 @@ def get_queue_for_function(function_name: str) -> str:
 
 
 _DASHBOARD_REPORTS_CATEGORY = "Dashboard Reports"
+_SMALLER_BATCHES = "Smaller batches"
+_EXAMPLE_TIMESTAMP = "2024-01-01T00:00:00Z"
+_EXAMPLE_TIMESTAMP_WITH_OFFSET = "2024-01-01T00:00:00+00:00"
 
 # Enhanced task metadata for dashboard display
 TASK_METADATA = {
@@ -198,6 +227,13 @@ TASK_METADATA = {
                 "min": 1,
                 "max": 90,
             },
+            "analytics_retention_days": {
+                "type": "integer",
+                "default": None,
+                "description": "Explicit override; otherwise use the Controller cleanup_jobs schedule or 90 days",
+                "min": 1,
+                "max": 3650,
+            },
             "dry_run": {
                 "type": "boolean",
                 "default": False,
@@ -208,7 +244,12 @@ TASK_METADATA = {
             {"name": "Default retention", "data": {}},
             {
                 "name": "Custom retention",
-                "data": {"hourly_retention_days": 14, "daily_retention_days": 60, "payload_retention_days": 14},
+                "data": {
+                    "hourly_retention_days": 14,
+                    "daily_retention_days": 60,
+                    "payload_retention_days": 14,
+                    "analytics_retention_days": 180,
+                },
             },
             {"name": "Dry run", "data": {"dry_run": True}},
         ],
@@ -234,10 +275,18 @@ TASK_METADATA = {
             {"name": "Unified jobs", "data": {"collector_type": "unified_jobs"}},
             {"name": "Credentials", "data": {"collector_type": "credentials_service"}},
             {"name": "Job events", "data": {"collector_type": "main_jobevent_service"}},
+            {"name": "Raw job host summary records", "data": {"collector_type": "job_host_summary"}},
+            {"name": "Base unified job records", "data": {"collector_type": "unified_jobs_base"}},
+            {"name": "Legacy job events", "data": {"collector_type": "main_jobevent_legacy"}},
+            {"name": "Organization unified jobs", "data": {"collector_type": "unified_jobs_org"}},
+            {"name": "Organization credentials", "data": {"collector_type": "credentials_service_org"}},
             {
                 "name": "Specific hour",
-                "data": {"collector_type": "job_host_summary_service", "hour_timestamp": "2024-01-01T00:00:00Z"},
+                "data": {"collector_type": "job_host_summary_service", "hour_timestamp": _EXAMPLE_TIMESTAMP},
             },
+            {"name": "Raw automation events", "data": {"collector_type": "events_table"}},
+            {"name": "Workflow job nodes", "data": {"collector_type": "workflow_job_node_table"}},
+            {"name": "Query metadata", "data": {"collector_type": "query_info"}},
         ],
     },
     "collect_daily_metrics": {
@@ -266,10 +315,12 @@ TASK_METADATA = {
                 "name": "Task executions (specific day)",
                 "data": {
                     "collector_type": "task_executions_service",
-                    "since": "2024-01-01T00:00:00Z",
+                    "since": _EXAMPLE_TIMESTAMP,
                     "until": "2024-01-02T00:00:00Z",
                 },
             },
+            {"name": "Changed host inventory", "data": {"collector_type": "main_host_daily"}},
+            {"name": "Host metrics", "data": {"collector_type": "main_hostmetric"}},
         ],
     },
     "collect_snapshot_metrics": {
@@ -289,6 +340,62 @@ TASK_METADATA = {
             {"name": "Controller version", "data": {"collector_type": "controller_version_service"}},
             {"name": "Table metadata", "data": {"collector_type": "table_metadata"}},
             {"name": "Feature flags", "data": {"collector_type": "feature_flags_service"}},
+            {"name": "Host inventory", "data": {"collector_type": "main_host"}},
+            {"name": "Controller counts", "data": {"collector_type": "counts"}},
+            {"name": "Credential type counts", "data": {"collector_type": "cred_type_counts"}},
+            {
+                "name": "Organization credential type counts",
+                "data": {"collector_type": "cred_type_counts_org"},
+            },
+            {
+                "name": "Monthly host metric summary",
+                "data": {"collector_type": "host_metric_summary_monthly_table"},
+            },
+            {"name": "Controller instance information", "data": {"collector_type": "instance_info"}},
+            {"name": "Inventory counts", "data": {"collector_type": "inventory_counts"}},
+            {"name": "Organization inventory counts", "data": {"collector_type": "inventory_counts_org"}},
+            {"name": "Organization counts", "data": {"collector_type": "org_counts"}},
+            {"name": "Projects by SCM type", "data": {"collector_type": "projects_by_scm_type"}},
+            {
+                "name": "Organization projects by SCM type",
+                "data": {"collector_type": "projects_by_scm_type_org"},
+            },
+            {"name": "Unified job templates", "data": {"collector_type": "unified_job_template_table"}},
+            {
+                "name": "Workflow job template nodes",
+                "data": {"collector_type": "workflow_job_template_node_table"},
+            },
+        ],
+    },
+    "collect_analytics_on_demand": {
+        "queue": "metrics",
+        "category": "Metrics Collection",
+        "description": "Run one enabled analytics collector on demand for an arbitrary window (BYO-BI)",
+        "parameters": {
+            "collector": {
+                "type": "string",
+                "required": True,
+                "description": "Public collector name (group.function, e.g. controller.unified_jobs_dashboard)",
+            },
+            "since": {
+                "type": "string",
+                "description": "ISO start of window, inclusive (windowed collectors only)",
+            },
+            "until": {
+                "type": "string",
+                "description": "ISO end of window, exclusive (windowed collectors only)",
+            },
+        },
+        "examples": [
+            {
+                "name": "Unified jobs (last hour)",
+                "data": {
+                    "collector": "controller.unified_jobs_dashboard",
+                    "since": "2026-08-17T10:00:00Z",
+                    "until": "2026-08-17T11:00:00Z",
+                },
+            },
+            {"name": "Config snapshot", "data": {"collector": "controller.config"}},
         ],
     },
     # Daily Rollup and Anonymization
@@ -398,9 +505,68 @@ TASK_METADATA = {
             {"name": "Default (Controller retention period)", "data": {}},
             {
                 "name": "Custom date range",
-                "data": {"since": "2024-01-01T00:00:00Z", "until": "2024-03-31T23:59:59Z"},
+                "data": {"since": _EXAMPLE_TIMESTAMP, "until": "2024-03-31T23:59:59Z"},
             },
         ],
+    },
+    "backfill_dashboard_organization_names": {
+        "queue": "dashboard",
+        "category": _DASHBOARD_REPORTS_CATEGORY,
+        "description": "One-time fix: set organization_name on JobData rows where it is NULL but organization_id is set (organizations no longer in AWX are left unchanged)",
+        "parameters": {
+            "batch_size": {
+                "type": "integer",
+                "default": ORG_NAME_BACKFILL_BATCH_SIZE,
+                "description": "Number of JobData rows updated per batch (each batch is a separate UPDATE)",
+                "min": 1,
+            },
+        },
+        "examples": [{"name": "Default", "data": {}}, {"name": _SMALLER_BATCHES, "data": {"batch_size": 1000}}],
+    },
+    "backfill_dashboard_job_types": {
+        "queue": "dashboard",
+        "category": _DASHBOARD_REPORTS_CATEGORY,
+        "description": "One-time reconciliation: store Controller model names on existing dashboard JobData rows without deleting data",
+        "parameters": {
+            "batch_size": {
+                "type": "integer",
+                "default": JOB_TYPE_BACKFILL_BATCH_SIZE,
+                "description": "Number of stored job IDs queried per Controller lookup",
+                "min": 1,
+            },
+        },
+        "examples": [
+            {"name": "Default", "data": {}},
+            {"name": _SMALLER_BATCHES, "data": {"batch_size": 500}},
+        ],
+    },
+    "repair_dashboard_template_metadata_links": {
+        "queue": "dashboard",
+        "category": _DASHBOARD_REPORTS_CATEGORY,
+        "description": "One-time fix: re-link JobData rows to the TemplateMetadata of their own Controller template where same-named templates had been merged",
+        "parameters": {
+            "batch_size": {
+                "type": "integer",
+                "default": DEFAULT_BACKFILL_BATCH_SIZE,
+                "description": "Number of JobData rows re-linked per batch",
+                "min": 1,
+            },
+        },
+        "examples": [{"name": "Default", "data": {}}, {"name": _SMALLER_BATCHES, "data": {"batch_size": 1000}}],
+    },
+    "update_dashboard_job_definition": {
+        "queue": "dashboard",
+        "category": _DASHBOARD_REPORTS_CATEGORY,
+        "description": "One-time update of the retention window to the unified dashboard job definition: fills launch_type and adds missing jobs",
+        "parameters": {
+            "batch_size": {
+                "type": "integer",
+                "default": configured_batch_size_or_default,  # callable: resolved per request, see available_functions
+                "description": "Number of Controller jobs processed per batch",
+                "min": 1,
+            },
+        },
+        "examples": [{"name": "Default", "data": {}}, {"name": _SMALLER_BATCHES, "data": {"batch_size": 1000}}],
     },
     "sync_dashboard_job_records": {
         "queue": "dashboard",
@@ -420,7 +586,7 @@ TASK_METADATA = {
             {
                 "name": "Sync one hour of job records",
                 "data": {
-                    "hour_timestamp": "2024-01-01T00:00:00+00:00",
+                    "hour_timestamp": _EXAMPLE_TIMESTAMP_WITH_OFFSET,
                     "raw_jobs": [
                         {
                             "id": 1,
@@ -464,7 +630,7 @@ TASK_METADATA = {
             {
                 "name": "Sync one hour of host summary records",
                 "data": {
-                    "hour_timestamp": "2024-01-01T00:00:00+00:00",
+                    "hour_timestamp": _EXAMPLE_TIMESTAMP_WITH_OFFSET,
                     "raw_host_summaries": [
                         {
                             "id": 1,
@@ -475,6 +641,43 @@ TASK_METADATA = {
                     ],
                 },
             },
+        ],
+    },
+    "sync_dashboard_on_demand": {
+        "queue": "dashboard",
+        "category": _DASHBOARD_REPORTS_CATEGORY,
+        "description": "Manually sync dashboard job records and host summaries for a time window (max 7 days; defaults to the last JobData watermark until now, so pass since if JobData is empty or the watermark is older than 7 days)",
+        "parameters": {
+            "since": {
+                "type": "string",
+                "description": "ISO start of window, inclusive. Defaults to the latest synced job finish time; required if that is more than 7 days ago or no jobs are synced yet.",
+            },
+            "until": {
+                "type": "string",
+                "description": "ISO end of window, exclusive. Defaults to now.",
+            },
+        },
+        "examples": [
+            {"name": "Incremental (since last sync)", "data": {}},
+            {
+                "name": "Backfill a specific range",
+                "data": {"since": _EXAMPLE_TIMESTAMP_WITH_OFFSET, "until": "2024-01-02T00:00:00+00:00"},
+            },
+        ],
+    },
+    "daily_reconcile_dashboard_data": {
+        "queue": "dashboard",
+        "category": _DASHBOARD_REPORTS_CATEGORY,
+        "description": "Check one UTC day of dashboard data against the Controller and repair missing jobs, host summaries and labels",
+        "parameters": {
+            "date": {
+                "type": "string",
+                "description": "UTC day to reconcile (YYYY-MM-DD), before the current UTC day. Defaults to the previous UTC day.",
+            },
+        },
+        "examples": [
+            {"name": "Previous UTC day", "data": {}},
+            {"name": "Re-check a specific day", "data": {"date": "2024-01-01"}},
         ],
     },
     "cleanup_dashboard_reports_old_data": {
@@ -528,6 +731,7 @@ __all__ = [
     "collect_hourly_metrics",
     "collect_snapshot_metrics",
     "collect_daily_metrics",
+    "collect_analytics_on_demand",
     # Daily rollup and anonymization tasks
     "daily_metrics_rollup",
     "daily_anonymize_and_prepare",
@@ -540,8 +744,13 @@ __all__ = [
     # Dashboard reports
     "collect_dashboard_reports_data",
     "collect_dashboard_reports_initial_data",
+    "backfill_dashboard_organization_names",
+    "backfill_dashboard_job_types",
+    "repair_dashboard_template_metadata_links",
+    "update_dashboard_job_definition",
     "cleanup_dashboard_reports_old_data",
     "cleanup_dashboard_telemetry",
     "sync_dashboard_job_records",
     "sync_dashboard_host_summaries",
+    "sync_dashboard_on_demand",
 ]

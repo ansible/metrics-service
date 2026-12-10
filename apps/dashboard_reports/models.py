@@ -9,15 +9,17 @@ with related JobLabel and JobHostSummary for storing AWX job execution records.
 import calendar
 import decimal
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Self
 
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import IntegrityError, models, transaction
-from django.db.models import Case, F, Sum, When
-from django.db.models.functions import Cast
+from django.db.models import Exists, F, Lookup, OuterRef, Q, Sum
 from metrics_utility.library.collectors.dashboard import AWXJobType
+
+from apps.dashboard_reports.job_definition import dashboard_visibility_filter
 
 # Import base classes, handling both DAB and simple fallbacks
 try:
@@ -42,6 +44,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 DEFAULT_TIME_TAKEN_TO_CREATE_AUTOMATION_MINUTES = 60
+DEFAULT_TIME_TAKEN_TO_MANUALLY_EXECUTE_MINUTES = 30
 
 
 def _month_range_iter(start_date, end_date):
@@ -139,20 +142,32 @@ class SubscriptionCost(CommonModel):
         cost calculations.
         """
 
-        instance, created = cls.objects.get_or_create(
-            pk=1,
-            defaults={
-                "monthly_subscription_cost": decimal.Decimal("5000.00"),
-                "engineer_avg_hourly_rate": decimal.Decimal("60.00"),
-                "include_template_creation_time_in_costs": True,
-            },
-        )
+        instance, created = cls.objects.get_or_create(pk=1, defaults=cls._default_values())
         if created:
             logger.info(
                 "Created SubscriptionCost with default placeholder values ($5,000/month, $60/hr). "
                 "Update via the subscription-cost API to reflect actual costs."
             )
         return instance
+
+    @classmethod
+    def get_or_default(cls) -> Self:
+        """
+        Return the single SubscriptionCost instance, or an unsaved one with the default values.
+
+        Same values as get(), but never writes: for read-only actions that must have no side effects.
+        """
+        instance = cls.objects.filter(pk=1).first()
+        return instance if instance is not None else cls(pk=1, **cls._default_values())
+
+    @staticmethod
+    def _default_values() -> dict[str, Any]:
+        """Return the default placeholder values used when no SubscriptionCost has been configured."""
+        return {
+            "monthly_subscription_cost": decimal.Decimal("5000.00"),
+            "engineer_avg_hourly_rate": decimal.Decimal("60.00"),
+            "include_template_creation_time_in_costs": True,
+        }
 
     @property
     def cost_employee_per_minute(self) -> decimal.Decimal:
@@ -161,40 +176,6 @@ class SubscriptionCost(CommonModel):
         Ensures engineer_avg_hourly_rate is always a decimal.Decimal.
         """
         return decimal.Decimal(str(self.engineer_avg_hourly_rate)) / decimal.Decimal(60)
-
-    def daily_subscription_cost(self, start: datetime | None = None, end: datetime | None = None) -> decimal.Decimal:
-        """
-        Calculate and return the daily subscription cost based on the monthly subscription cost.
-        Assumes 30 days in a month for calculation.
-        """
-        now = datetime.now(UTC)
-        default_days_in_month = calendar.monthrange(now.year, now.month)[1]
-        monthly_cost = decimal.Decimal(str(self.monthly_subscription_cost))
-        default_daily_cost = monthly_cost / decimal.Decimal(default_days_in_month)
-
-        if start is None or end is None:
-            return default_daily_cost
-
-        if start > end:
-            start, end = end, start
-
-        if start.year == end.year and start.month == end.month:
-            days_in_month = calendar.monthrange(start.year, start.month)[1]
-            return monthly_cost / decimal.Decimal(days_in_month)
-
-        total_days = 0
-        total_cost = decimal.Decimal(0)
-        for current_year, current_month in _month_range_iter(start, end):
-            month_days, month_start_day, month_end_day = _get_month_overlap_days(
-                current_year, current_month, start, end
-            )
-            overlap_days = month_end_day - month_start_day + 1
-            if overlap_days <= 0:
-                continue
-            proportional_cost = monthly_cost * decimal.Decimal(overlap_days) / decimal.Decimal(month_days)
-            total_days += overlap_days
-            total_cost += proportional_cost
-        return total_cost / decimal.Decimal(total_days) if total_days > 0 else default_daily_cost
 
     def per_second_subscription_cost(
         self, start: datetime | None = None, end: datetime | None = None
@@ -224,7 +205,10 @@ class SubscriptionCost(CommonModel):
         # Normalize end to end-of-day to ensure the filter matches the day-count formula
         end = end.replace(hour=23, minute=59, second=59, microsecond=999999)
 
+        # Only jobs the reports show count: hidden launch types and non-job models (workflow jobs
+        # double-count their children) must not dilute the rate.
         elapsed_result = JobData.objects.filter(
+            dashboard_visibility_filter(),
             status__in=[JobStatusChoices.SUCCESSFUL, JobStatusChoices.FAILED],
             finished__gte=start,
             finished__lte=end,
@@ -392,25 +376,40 @@ class TemplateMetadata(CommonModel):
 
     @classmethod
     def _lookup_or_create_by_name(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
-        """Return the TemplateMetadata row matching ``name``, creating one if needed."""
+        """
+        Return the TemplateMetadata row matching ``name``, creating one if needed.
+
+        With a Controller template ``awx_id`` only rows with a synthetic (negative) placeholder ID are
+        candidates: a row with another real template ID belongs to a different template that happens to
+        share the name. Without an ``awx_id`` the name is the only key.
+        """
+        candidates = cls.objects.filter(template_name=name)
+        if awx_id is not None:
+            candidates = candidates.filter(template_id__lt=0)
         try:
-            instance = cls.objects.get(template_name=name)
-            # If the record was created with a synthetic negative placeholder ID and we
-            # now have the real AWX ID, promote it so later ID-based lookups work correctly.
-            if awx_id is not None and instance.template_id < 0:
-                instance.template_id = awx_id
-                instance.save(update_fields=["template_id"])
-            return instance
+            instance = candidates.get()
         except cls.DoesNotExist:
             return cls._create_with_race_handling(name, awx_id)
         except cls.MultipleObjectsReturned:
-            # template_name is not unique; pick the best candidate — prefer records with a
-            # real (positive) AWX ID so that subsequent ID-based lookups will match.
+            # template_name is not unique. Without an awx_id prefer a real (positive) ID so that later
+            # ID-based lookups match; with one, every candidate is a placeholder and any of them will do.
             logger.warning(
                 f"Multiple TemplateMetadata records found for name '{name}'; "
                 "selecting the one with the highest template_id."
             )
-            return cls.objects.filter(template_name=name).order_by("-template_id").first()
+            instance = candidates.order_by("-template_id").first()
+        # If the record was created with a synthetic negative placeholder ID and we
+        # now have the real AWX ID, promote it so later ID-based lookups work correctly.
+        if awx_id is not None:
+            try:
+                # Savepoint: a unique violation must not abort the outer transaction.
+                with transaction.atomic():
+                    instance.template_id = awx_id
+                    instance.save(update_fields=["template_id"])
+            except IntegrityError:
+                # A concurrent transaction already created the row for this Controller template.
+                return cls.objects.get(template_id=awx_id)
+        return instance
 
     @classmethod
     def _create_with_race_handling(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
@@ -431,7 +430,12 @@ class TemplateMetadata(CommonModel):
             # A concurrent transaction created the same record between our get() and
             # create() calls. Fetch whichever row won the race.
             logger.warning(f"Race condition creating TemplateMetadata for '{name}'; fetching existing record.")
-            instance = cls.objects.filter(template_name=name).order_by("-template_id").first()
+            if awx_id is not None:
+                # template_id is unique: the row that won the race is the one for this Controller template
+                instance = cls.objects.filter(template_id=awx_id).first()
+            else:
+                # no Controller ID: the name is the only key
+                instance = cls.objects.filter(template_name=name).order_by("-template_id").first()
             if instance is None:
                 raise
             return instance
@@ -467,13 +471,39 @@ class JobStatusChoices(models.TextChoices):
     CANCELED = "canceled", "Canceled"
 
 
-def label_ids_to_job_data_ids(label_ids: list[int]):
+class AnyArray(Lookup):
+    """
+    ``<column> = ANY(%s)`` with the IDs passed as one Postgres array parameter.
+
+    Used instead of ``__in`` for ID filters, which can hold thousands of IDs (large report filter
+    selections): the IDs are bound as one array parameter instead of one placeholder per ID.
+    Used directly as a filter expression, e.g. ``qs.filter(AnyArray(F("template_id"), ids))``;
+    it is not registered as a field lookup.
+    """
+
+    prepare_rhs = False
+
+    def as_sql(self, compiler: Any, connection: Any) -> tuple[str, list[Any]]:
+        """Render ``lhs = ANY(%s)`` with the right-hand side as a single list parameter."""
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+        return f"{lhs} = ANY(%s)", [*lhs_params, list(self.rhs)]
+
+
+# Report filter field -> JobData ID column (labels are matched through JobLabel instead).
+JOB_DATA_ID_COLUMNS: dict[str, str] = {
+    "organization": "organization_id",
+    "template": "template_id",
+    "project": "project_id",
+}
+
+
+def label_ids_to_job_data_ids(label_ids: Sequence[int]):
     """Return a queryset of JobData IDs that have any of the given AWX label IDs.
 
     Shared by JobDataFilterMethods.labels() and filters.apply_or_filters() to avoid
     duplicating the subquery pattern.
     """
-    return JobLabel.objects.filter(label_id__in=label_ids).values_list("job_data_id", flat=True)
+    return JobLabel.objects.filter(AnyArray(F("label_id"), label_ids)).values_list("job_data_id", flat=True)
 
 
 class JobDataFilterMethods:
@@ -499,19 +529,19 @@ class JobDataFilterMethods:
     def organizations(self, ids: list[int] | None) -> Self:
         """Filter jobs belonging to the given organization IDs (no-op if ids is empty)."""
         if ids:
-            return self.filter(organization_id__in=ids)
+            return self.filter(AnyArray(F("organization_id"), ids))
         return self
 
     def templates(self, ids: list[int] | None) -> Self:
         """Filter jobs for the given template IDs (no-op if ids is empty)."""
         if ids:
-            return self.filter(template_id__in=ids)
+            return self.filter(AnyArray(F("template_id"), ids))
         return self
 
     def projects(self, ids: list[int] | None) -> Self:
         """Filter jobs for the given project IDs (no-op if ids is empty)."""
         if ids:
-            return self.filter(project_id__in=ids)
+            return self.filter(AnyArray(F("project_id"), ids))
         return self
 
     def labels(self, ids: list[int] | None) -> Self:
@@ -519,6 +549,23 @@ class JobDataFilterMethods:
         if ids:
             return self.filter(id__in=label_ids_to_job_data_ids(ids))
         return self
+
+    def exclude_ids(self, field: str, ids: Sequence[int]) -> Self:
+        """
+        Exclude jobs whose organization/template/project/label is one of ids (no-op if ids is empty).
+
+        Jobs with a NULL ID are kept, the same as without the filter. For labels, every job that
+        has any of the labels is excluded, even if it also has another label.
+        """
+        if not ids:
+            return self
+        if field == "label":
+            # NOT EXISTS plans as an anti-join; NOT IN (subquery) over all labelled jobs may not.
+            labelled = JobLabel.objects.filter(job_data_id=OuterRef("pk")).filter(AnyArray(F("label_id"), ids))
+            return self.filter(~Exists(labelled))
+        column = JOB_DATA_ID_COLUMNS[field]
+        # Spelled out instead of exclude(): NOT (col = ANY(...)) is NULL for a NULL column, which would drop the row.
+        return self.filter(Q(**{f"{column}__isnull": True}) | ~Q(AnyArray(F(column), ids)))
 
 
 class JobDataQuerySet(JobDataFilterMethods, models.QuerySet):
@@ -597,6 +644,20 @@ class JobData(CommonModel):
         default=0, help_text="Number of hosts involved in the job (calculated from AWX job host summaries)"
     )
 
+    job_type = models.CharField(
+        max_length=50,
+        null=True,
+        blank=True,
+        help_text="Controller unified-job model name (for example, job or systemjob)",
+    )
+
+    launch_type = models.CharField(
+        max_length=50,
+        null=True,
+        blank=True,
+        help_text="Controller launch type (for example, manual, scheduled, sync, or workflow)",
+    )
+
     launched_by_id = models.IntegerField(
         null=True,
         blank=True,
@@ -634,6 +695,7 @@ class JobData(CommonModel):
             models.Index(fields=["template_id"], name="dashboard_jd_template_idx"),
             models.Index(fields=["project_id"], name="dashboard_jd_project_idx"),
             models.Index(fields=["organization_id"], name="dashboard_jd_organization_idx"),
+            models.Index(fields=["job_type", "finished"], name="dashboard_jd_type_finished_idx"),
         ]
 
     objects = JobDataManager()
@@ -641,14 +703,6 @@ class JobData(CommonModel):
     def __str__(self) -> str:
         """Return a string representation showing job ID, template name, and status."""
         return f"Job {self.job_id} - Template: {self.template_name} - Status: {self.status}"
-
-    @classmethod
-    def last_timestamp(cls) -> datetime | None:
-        """Returns the latest 'awx_modified' timestamp from JobData, or None if no records exist."""
-        latest_awx_modified = cls.objects.filter(awx_modified__isnull=False).aggregate(models.Max("awx_modified"))[
-            "awx_modified__max"
-        ]
-        return latest_awx_modified
 
     @classmethod
     def last_finished_timestamp(cls) -> datetime | None:
@@ -685,26 +739,34 @@ class JobData(CommonModel):
         labels = awx_job.get("labels")
         host_summaries = awx_job.get("host_summaries", [])
 
+        defaults = {
+            "template_name": awx_job["name"],
+            "template_id": awx_job["unified_job_template_id"],
+            "project_id": awx_job["project_id"],
+            "project_name": awx_job["project_name"],
+            "organization_id": awx_job["organization_id"],
+            "organization_name": awx_job.get("organization_name"),
+            "status": awx_job["status"],
+            "started": awx_job["started"],
+            "finished": awx_job["finished"],
+            "elapsed": awx_job["elapsed"],
+            "launched_by_id": awx_job["launched_by_id"],
+            "launched_by_username": awx_job["launched_by_username"],
+            "template_metadata": template_metadata,
+            "awx_created": awx_job["created"],
+            "awx_modified": awx_job["modified"],
+            "num_hosts": awx_job["num_hosts"],
+        }
+        # Missing optional fields mean the collector cannot provide them; preserve an existing
+        # value. Explicit None means the collector returned a null value and should clear it.
+        if "job_type" in awx_job:
+            defaults["job_type"] = awx_job["job_type"]
+        if "launch_type" in awx_job:
+            defaults["launch_type"] = awx_job["launch_type"]
+
         job_data, created = cls.objects.update_or_create(
             job_id=awx_job["id"],
-            defaults={
-                "template_name": awx_job["name"],
-                "template_id": awx_job["unified_job_template_id"],
-                "project_id": awx_job["project_id"],
-                "project_name": awx_job["project_name"],
-                "organization_id": awx_job["organization_id"],
-                "organization_name": awx_job.get("organization_name"),
-                "status": awx_job["status"],
-                "started": awx_job["started"],
-                "finished": awx_job["finished"],
-                "elapsed": awx_job["elapsed"],
-                "launched_by_id": awx_job["launched_by_id"],
-                "launched_by_username": awx_job["launched_by_username"],
-                "template_metadata": template_metadata,
-                "awx_created": awx_job["created"],
-                "awx_modified": awx_job["modified"],
-                "num_hosts": awx_job["num_hosts"],
-            },
+            defaults=defaults,
         )
         logger.info(f"{'Created' if created else 'Updated'} JobData {job_data}")
 
@@ -826,54 +888,6 @@ class JobHostSummary(CommonModel):
     def __str__(self) -> str:
         """Return a string showing the host name and parent job template name."""
         return f"{self.host_name}: {self.job_data.template_name}"
-
-    @classmethod
-    def unique_count(
-        cls, start: datetime | None = None, end: datetime | None = None, options: dict[str, Any] | None = None
-    ) -> int:
-        """
-        Returns the count of unique hosts across all JobData records.
-        Filters by finished date range and additional options
-        (organization, project, template, label) if provided in the options dict.
-        """
-        options = options or {}
-        queryset = cls.objects
-
-        # Apply date range filters
-        if start is not None:
-            queryset = queryset.filter(job_data__finished__gte=start)
-        if end is not None:
-            queryset = queryset.filter(job_data__finished__lte=end)
-
-        # Mapping of option keys to their corresponding filter field
-        filter_mapping = {
-            "organization": "job_data__organization_id__in",
-            "project": "job_data__project_id__in",
-            "template": "job_data__template_id__in",
-        }
-
-        # Apply filters from options using the mapping
-        for option_key, filter_field in filter_mapping.items():
-            values = options.get(option_key)
-            if values:
-                queryset = queryset.filter(**{filter_field: values})
-
-        # Handle labels separately (requires subquery)
-        labels = options.get("label")
-        if labels:
-            labels_qs = JobLabel.objects.filter(label_id__in=labels).values_list("job_data_id", flat=True)
-            queryset = queryset.filter(job_data_id__in=labels_qs)
-
-        # Annotate a stable surrogate identifier: prefer host_id (cast to text) when
-        # present, fall back to host_name for hosts without a stable AWX ID.
-        queryset = queryset.annotate(
-            stable_host=Case(
-                When(host_id__isnull=False, then=Cast(F("host_id"), output_field=models.TextField())),
-                default=F("host_name"),
-                output_field=models.TextField(),
-            )
-        )
-        return queryset.values("stable_host").distinct().count()
 
 
 class DashboardTelemetry(CommonModel):

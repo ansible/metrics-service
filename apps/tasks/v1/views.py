@@ -31,6 +31,7 @@ from datetime import timedelta
 from typing import Any
 
 from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
+from django.db.models import Count
 from django.http import HttpRequest
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
@@ -41,6 +42,7 @@ from rest_framework.response import Response
 
 from apps.tasks.api_utils import ErrorResponseSerializer, build_error_response
 from apps.tasks.models import Task, TaskExecution
+from apps.tasks.task_groups import get_oneshot_task_ids
 
 from .base_views import BaseViewSet
 from .serializers import (
@@ -94,6 +96,8 @@ class TaskViewSet(BaseViewSet):
     ordering_fields = ["id", "name", "status", "scheduled_time", "created", "started_at", "completed_at"]
     ordering = ["-id"]
 
+    _executions_annotated_actions = frozenset({"list", "retrieve", "running", "pending", "update", "partial_update"})
+
     @property
     def search_fields(self) -> list[str]:
         return self.get_named_model_search_fields(["function_name", "status", "created_by__username"])
@@ -110,6 +114,14 @@ class TaskViewSet(BaseViewSet):
             "completed_at": self.get_datetime_field_filters(),
         }
         return self.build_filterset_fields(self.get_named_model_filterset_fields(extra_fields))
+
+    def get_queryset(self):
+        """Annotate execution counts for actions serialized by TaskSerializer."""
+        queryset = super().get_queryset()
+        if self.action in self._executions_annotated_actions:
+            # annotate() clears Meta.ordering
+            queryset = queryset.annotate(_executions_count=Count("executions", distinct=True)).order_by("id")
+        return queryset
 
     def get_serializer_class(self):
         """Use appropriate serializer based on action."""
@@ -310,14 +322,18 @@ class TaskViewSet(BaseViewSet):
         dry_run = serializer.validated_data["dry_run"]
 
         cutoff_date = timezone.now() - timedelta(days=days)
-        old_tasks = Task.objects.filter(status__in=["completed", "failed", "cancelled"], completed_at__lt=cutoff_date)
+        # Task-group one-shot system tasks are kept, as in cleanup_old_tasks: init-system-tasks relies on them
+        # (and their completed_at) to keep completed one-shot work from running again.
+        old_tasks = Task.objects.filter(
+            status__in=["completed", "failed", "cancelled"], completed_at__lt=cutoff_date
+        ).exclude(is_system_task=True, name__in=get_oneshot_task_ids())
 
         count = old_tasks.count()
 
         if dry_run:
             # Return preview of what would be deleted
             preview = []
-            for task in old_tasks[:10]:
+            for task in old_tasks.only("id", "name", "status", "completed_at")[:10]:
                 preview.append(
                     {
                         "id": task.id,
@@ -381,7 +397,10 @@ class TaskViewSet(BaseViewSet):
                 "description": metadata.get("description")
                 or (func.__doc__.split("\n")[1].strip() if func.__doc__ else "No description available"),
                 "category": metadata.get("category", "General"),
-                "parameters": metadata.get("parameters", {}),
+                "parameters": {
+                    name: {**spec, "default": spec["default"]()} if callable(spec.get("default")) else spec
+                    for name, spec in metadata.get("parameters", {}).items()
+                },
                 "examples": metadata.get("examples", []),
             }
 

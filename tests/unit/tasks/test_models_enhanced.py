@@ -6,13 +6,15 @@ Tests cover:
 - Task.get_next_run_time() with croniter import and exceptions (lines 218-229)
 - Task classmethod queries (lines 233, 237, 241)
 - HourlyMetricsCollection.__str__() and save() (lines 378, 391-394)
-- DailyMetricsSummary.__str__() and get_hourly_collections() (lines 468, 477-487)
+- DailyMetricsSummary.__str__() (line 468)
 - AnonymizedMetricsPayload.__str__(), can_retry(), save() (lines 575, 584, 597-600)
 """
 
 from datetime import date, timedelta
+from decimal import Decimal
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 from django.utils import timezone
 
@@ -348,6 +350,18 @@ class TestHourlyMetricsCollection:
         expected_size = len(json.dumps(raw_data).encode("utf-8"))
         assert collection.data_size_bytes == expected_size
 
+    def test_save_normalizes_json_values(self):
+        collection = HourlyMetricsCollection(
+            collector_type="job_host_summary_service",
+            collection_timestamp=timezone.now(),
+            raw_data={"cpu": Decimal("1.0"), "count": np.int64(2), "missing": float("nan")},
+        )
+
+        collection.save()
+        collection.refresh_from_db()
+
+        assert collection.raw_data == {"cpu": "1.0", "count": 2, "missing": None}
+
 
 @pytest.mark.unit
 @pytest.mark.django_db
@@ -370,63 +384,6 @@ class TestDailyMetricsSummary:
         assert "Daily Summary" in str_repr
         assert "2024-01-15" in str_repr
         assert "Aggregated" in str_repr  # Display name
-
-    def test_get_hourly_collections_returns_empty_when_none(self):
-        """Test get_hourly_collections with no collections (lines 480-481)."""
-        # Arrange
-        summary = DailyMetricsSummary.objects.create(
-            summary_date=date(2024, 1, 15),
-            aggregated_metrics={},
-            hourly_collection_ids={},
-        )
-
-        # Act
-        collections = summary.get_hourly_collections()
-
-        # Assert
-        assert collections.count() == 0
-
-    def test_get_hourly_collections_returns_associated_collections(self):
-        """Test get_hourly_collections returns related collections (lines 477-487)."""
-        # Arrange
-        collection_time = timezone.make_aware(timezone.datetime(2024, 1, 15, 10, 0))
-
-        # Create hourly collections
-        coll1 = HourlyMetricsCollection.objects.create(
-            collector_type="job_host_summary_service",
-            collection_timestamp=collection_time,
-            raw_data={"data": 1},
-        )
-        coll2 = HourlyMetricsCollection.objects.create(
-            collector_type="credentials_service",
-            collection_timestamp=collection_time,
-            raw_data={"data": 2},
-        )
-        # Create unrelated collection
-        HourlyMetricsCollection.objects.create(
-            collector_type="main_jobevent_service",
-            collection_timestamp=collection_time,
-            raw_data={"data": 3},
-        )
-
-        # Create summary with references
-        summary = DailyMetricsSummary.objects.create(
-            summary_date=date(2024, 1, 15),
-            aggregated_metrics={},
-            hourly_collection_ids={
-                "job_host_summary_service": [coll1.id],
-                "credentials_service": [coll2.id],
-            },
-        )
-
-        # Act
-        collections = summary.get_hourly_collections()
-
-        # Assert
-        assert collections.count() == 2
-        collection_ids = {c.id for c in collections}
-        assert coll1.id in collection_ids
-        assert coll2.id in collection_ids
 
 
 @pytest.mark.unit
@@ -569,3 +526,19 @@ class TestAnonymizedMetricsPayload:
 
         expected_size = len(json.dumps(anonymized_data).encode("utf-8"))
         assert payload.payload_size_bytes == expected_size
+
+    def test_save_normalizes_json_values(self):
+        summary = DailyMetricsSummary.objects.create(
+            summary_date=date(2024, 1, 15),
+            aggregated_metrics={},
+        )
+        payload = AnonymizedMetricsPayload(
+            summary_date=date(2024, 1, 15),
+            anonymized_data={"cpu": Decimal("1.0"), "count": np.int64(2), "missing": float("nan")},
+            daily_summary=summary,
+        )
+
+        payload.save()
+        payload.refresh_from_db()
+
+        assert payload.anonymized_data == {"cpu": "1.0", "count": 2, "missing": None}

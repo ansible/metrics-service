@@ -8,8 +8,8 @@
 # Usage (from repo root): bash tools/generate-openapi.sh
 set -euo pipefail
 
-YAML_OUT="tools/openapi-schema/metrics-service.yaml"
-JSON_OUT="tools/openapi-schema/metrics-service.json"
+YAML_OUT="tools/openapi-schema/openapi.yaml"
+JSON_OUT="tools/openapi-schema/openapi.json"
 
 mkdir -p tools/openapi-schema
 
@@ -26,7 +26,7 @@ import json, re, pathlib
 # ── JSON patches ──────────────────────────────────────────────────────────────
 # spectacular generates JSON with indent=4, no trailing newline.
 # Patches are applied by loading, mutating, and writing back with the same format.
-p = pathlib.Path("tools/openapi-schema/metrics-service.json")
+p = pathlib.Path("tools/openapi-schema/openapi.json")
 data = json.loads(p.read_text())
 paths = data["paths"]
 
@@ -94,7 +94,7 @@ p.write_text(json.dumps(data, indent=4))
 print("JSON patches done.")
 
 # ── YAML patches ──────────────────────────────────────────────────────────────
-yp = pathlib.Path("tools/openapi-schema/metrics-service.yaml")
+yp = pathlib.Path("tools/openapi-schema/openapi.yaml")
 content = yp.read_text()
 
 # 1. Path param type: integer → string for the specific operationIds where
@@ -106,17 +106,21 @@ op_id_fixes = {
     "dashboard_reports_subscription_costs_partial_update": "A unique integer value identifying this Subscription Cost.",
 }
 for op_id, desc in op_id_fixes.items():
-    # Find the operationId, then patch the type: integer block after it
+    # Find the operation block and keep the search inside its path so an identical
+    # parameter block on a later endpoint cannot be patched accidentally.
     idx = content.find(f"operationId: {op_id}")
     if idx == -1:
         continue
+    end = content.find("\n  /api/", idx)
+    if end == -1:
+        end = len(content)
     old_block = (
         "        schema:\n          type: integer\n"
         f"        description: {desc}\n"
         "        required: true"
     )
     new_block = "        schema:\n          type: string\n        required: true"
-    patch_idx = content.find(old_block, idx)
+    patch_idx = content.find(old_block, idx, end)
     if patch_idx != -1:
         content = content[:patch_idx] + new_block + content[patch_idx + len(old_block):]
         print(f"  [YAML] fixed path param type: {op_id}")

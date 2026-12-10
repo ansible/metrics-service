@@ -49,6 +49,33 @@ def test_subscription_cost_get_creates_default():
 
 @pytest.mark.unit
 @pytest.mark.django_db
+def test_subscription_cost_get_or_default_does_not_create():
+    from apps.dashboard_reports.models import SubscriptionCost
+
+    SubscriptionCost.objects.all().delete()
+    cost = SubscriptionCost.get_or_default()
+
+    assert not SubscriptionCost.objects.exists()
+    assert cost.pk == 1
+    assert cost.monthly_subscription_cost == decimal.Decimal("5000.00")
+    assert cost.engineer_avg_hourly_rate == decimal.Decimal("60.00")
+    assert cost.include_template_creation_time_in_costs is True
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_subscription_cost_get_or_default_returns_existing():
+    from apps.dashboard_reports.models import SubscriptionCost
+
+    SubscriptionCost.objects.create(monthly_subscription_cost="10.00", engineer_avg_hourly_rate="20.00")
+    cost = SubscriptionCost.get_or_default()
+
+    assert cost.monthly_subscription_cost == decimal.Decimal("10.00")
+    assert SubscriptionCost.objects.count() == 1
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
 def test_subscription_cost_per_minute():
     from apps.dashboard_reports.models import SubscriptionCost
 
@@ -57,21 +84,6 @@ def test_subscription_cost_per_minute():
     per_min = cost.cost_employee_per_minute
     assert isinstance(per_min, decimal.Decimal)
     assert per_min >= 0
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_subscription_cost_daily():
-    from datetime import date
-
-    from apps.dashboard_reports.models import SubscriptionCost
-
-    SubscriptionCost.objects.all().delete()
-    cost = SubscriptionCost.get()
-    start = date(2024, 1, 1)
-    end = date(2024, 1, 31)
-    daily_cost = cost.daily_subscription_cost(start=start, end=end)
-    assert isinstance(daily_cost, decimal.Decimal)
 
 
 # ---------------------------------------------------------------------------
@@ -145,16 +157,6 @@ def test_template_metadata_get_by_awx_id_or_name_creates():
 # ---------------------------------------------------------------------------
 # JobData model
 # ---------------------------------------------------------------------------
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_job_data_last_timestamp_empty():
-    from apps.dashboard_reports.models import JobData
-
-    JobData.objects.all().delete()
-    result = JobData.last_timestamp()
-    assert result is None
-
-
 @pytest.mark.unit
 @pytest.mark.django_db
 def test_job_data_queryset_methods():

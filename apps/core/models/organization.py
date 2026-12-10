@@ -1,4 +1,5 @@
 from ansible_base.lib.abstract_models.organization import AbstractOrganization
+from ansible_base.resource_registry.fields import AnsibleResourceField
 from django.db import models
 
 
@@ -11,5 +12,13 @@ class Organization(AbstractOrganization):
 
     objects = models.Manager()
 
+    # Exposes the organization's Resource Registry row as `.resource`, which
+    # DAB's RBAC API and ansible_id filters join against.
+    resource = AnsibleResourceField(primary_key_field="id")
+
     class Meta:
-        permissions = [("member_organization", "User is member of this organization")]
+        permissions = [
+            ("member_organization", "User is member of this organization"),
+            ("view_automation_dashboard", "User can view the automation dashboard for this organization"),
+            ("change_automation_dashboard", "User can edit the automation dashboard for this organization"),
+        ]

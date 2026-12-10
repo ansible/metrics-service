@@ -12,6 +12,23 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 
+def ignore_database_override(task_name: str, kwargs: dict[str, Any]) -> None:
+    """Log and ignore obsolete task database-alias overrides.
+
+    Some persisted task definitions still contain the historical ``awx_database``
+    or ``database`` arguments. Controller-backed tasks always use the configured
+    ``awx`` Django alias, so those arguments must not redirect a task to another
+    database.
+    """
+    ignored = [name for name in ("awx_database", "database") if name in kwargs]
+    if ignored:
+        logger.warning(
+            "%s: ignoring unsupported database override(s) %s; using the configured 'awx' alias",
+            task_name,
+            ", ".join(ignored),
+        )
+
+
 def ensure_django_setup():
     """
     Ensure Django is properly configured for dispatcherd workers.
@@ -558,12 +575,48 @@ def generic_collect_metrics(
             actual_collector_kwargs.pop("collection_time")
 
         collector = config["collector_func"](db=db_connection, **actual_collector_kwargs)
+        gather_started = timezone.now()
         raw_data = collector.gather()
+        gather_finished = timezone.now()
+
+        # Persist the raw pre-prepare() output for the analytics API (enabled collectors only).
+        # Best-effort and non-invasive: failures are swallowed inside the helper so the existing
+        # rollup path below is never affected. Lazy import avoids a tasks<->analytics import cycle.
+        from apps.analytics.exclusions import apply_exclusions
+        from apps.analytics.persist import persist_analytics_payload
+        from apps.analytics.registry import get_entry_by_type
+
+        persist_analytics_payload(
+            collector_type,
+            raw_data,
+            since=actual_collector_kwargs.get("since"),
+            until=actual_collector_kwargs.get("until"),
+            started_at=gather_started,
+            finished_at=gather_finished,
+            raise_on_error=not config.get("persist_to_hourly", True),
+            db_connection=db_connection,
+        )
 
         if post_collect_hook is not None:
+            # Hooks get the unfiltered output on purpose: exclude_columns guards data leaving the
+            # service, and the dashboard JobData sync is an in-service consumer that needs the
+            # excluded columns (see apps.analytics.exclusions).
             _run_post_collect_hook(post_collect_hook, raw_data, collector_type, task_execution_instance)
 
-        rollup_data = config["rollup_processor"]().prepare(raw_data) if config["rollup_processor"] else raw_data
+        if not config.get("persist_to_hourly", True):
+            return create_task_result(
+                "success",
+                {
+                    "message": f"Persisted analytics-only collection for {collector_type}",
+                    "task_type": f"collect_{collector_type}",
+                    "collector_type": collector_type,
+                },
+            )
+
+        entry = get_entry_by_type(collector_type)
+        collected = apply_exclusions(raw_data, entry.exclude_columns, entry.key_field) if entry else raw_data
+
+        rollup_data = config["rollup_processor"]().prepare(collected) if config["rollup_processor"] else collected
 
         return _persist_collection(
             HourlyMetricsCollection,
@@ -578,19 +631,21 @@ def generic_collect_metrics(
     except Exception as e:
         logger.exception(f"Failed to collect {collector_type} {collection_mode} metrics: {str(e)}")
 
-        # Store failed collection for audit trail (critical for diagnosing missing rollup data)
-        with contextlib.suppress(Exception):
-            HourlyMetricsCollection.objects.update_or_create(
-                collector_type=collector_type,
-                collection_timestamp=timestamp,
-                defaults={
-                    "raw_data": {},
-                    "status": "failed",
-                    "error_message": str(e),
-                    "collection_parameters": collection_params,
-                    "task_execution": task_execution_instance,
-                },
-            )
+        # Store failed collection for audit trail (critical for diagnosing missing rollup data).
+        # Analytics-only collectors deliberately do not use the hourly collection table.
+        if config.get("persist_to_hourly", True):
+            with contextlib.suppress(Exception):
+                HourlyMetricsCollection.objects.update_or_create(
+                    collector_type=collector_type,
+                    collection_timestamp=timestamp,
+                    defaults={
+                        "raw_data": {},
+                        "status": "failed",
+                        "error_message": str(e),
+                        "collection_parameters": collection_params,
+                        "task_execution": task_execution_instance,
+                    },
+                )
 
         return create_task_result(
             "error",

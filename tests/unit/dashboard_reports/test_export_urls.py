@@ -4,6 +4,7 @@ import csv
 import datetime
 import decimal
 import io
+import unittest.mock
 from unittest.mock import patch
 
 import pytest
@@ -53,6 +54,7 @@ def currency_to_decimal(value: str) -> decimal.Decimal:
 
 @pytest.fixture
 def template_metadata():
+    """Create Template A and Template B metadata used by the export job fixtures."""
     templates = [
         TemplateMetadata(
             template_id=1,
@@ -71,12 +73,46 @@ def template_metadata():
 
 
 @pytest.fixture
+def period_window_jobs(template_metadata):
+    """
+    Jobs that pin the default report window to exactly last_30_days.
+
+    job_id 5: Template A, finished 20 days ago (inside last_30_days, outside last_14_days)
+    job_id 6: Template A, finished 45 days ago (outside last_30_days, inside last_60_days)
+    """
+    now = get_now()
+    tmpl = template_metadata[0]
+    jobs = [
+        JobData(
+            job_id=job_id,
+            template_name=tmpl.template_name,
+            template_id=tmpl.template_id,
+            project_id=10,
+            project_name="Project A",
+            organization_id=1,
+            status=JobStatusChoices.SUCCESSFUL,
+            started=now - datetime.timedelta(days=days_ago, minutes=10),
+            finished=now - datetime.timedelta(days=days_ago),
+            elapsed=60,
+            num_hosts=1,
+            launched_by_id=1,
+            launched_by_username="test_user",
+            template_metadata=tmpl,
+        )
+        for job_id, days_ago in ((5, 20), (6, 45))
+    ]
+    return JobData.objects.bulk_create(jobs)
+
+
+@pytest.fixture
 def job_data(template_metadata):
     """
     Two jobs for Template A (finished recently) and two for Template B (finished ~7 days ago).
     Mirrors the fixture in test_report_view_data.py for consistency.
     """
-    now = get_now()
+    # Use UTC midnight as the offset anchor so paired jobs stay on the same day
+    # regardless of the time at which the test runs.
+    now = get_now().replace(hour=0, minute=0, second=0, microsecond=0)
     job_configs = [
         (1, 0, 1, 10, "Project A", JobStatusChoices.SUCCESSFUL, datetime.timedelta(hours=3), 60, 10, 1, "test_user"),
         (2, 0, 1, 10, "Project A", JobStatusChoices.FAILED, datetime.timedelta(hours=2), 5, 10, 1, "test_user"),
@@ -119,6 +155,7 @@ def job_data(template_metadata):
                 project_id=proj_id,
                 project_name=proj_name,
                 organization_id=org_id,
+                job_type="job",
                 status=status,
                 started=now - offset - datetime.timedelta(minutes=10),
                 finished=now - offset,
@@ -185,17 +222,28 @@ class TestExportEndpointGeneral:
             yield
 
     def test_export_endpoint_resolves(self):
+        """The export URL resolves to a view."""
         from django.urls import resolve
 
         match = resolve("/api/v1/dashboard_reports/report/export/")
         assert match is not None
 
-    def test_export_missing_period_returns_400(self, admin_client):
+    def test_export_missing_period_defaults_to_last_30_days(self, job_data, period_window_jobs, admin_client):
+        """Export without period returns the same CSV as last_30_days, not last_14_days or last_60_days."""
         url = reverse("dashboard_reports:report-export")
-        response = admin_client.get(url)
-        assert response.status_code == 400
+        response = admin_client.get(url, {"report_type": "summary"})
+        responses = {
+            period: admin_client.get(url, {"period": period, "report_type": "summary"})
+            for period in ("last_14_days", "last_30_days", "last_60_days")
+        }
+
+        assert response.status_code == 200
+        assert parse_csv(response.content) == parse_csv(responses["last_30_days"].content)
+        assert parse_csv(response.content) != parse_csv(responses["last_14_days"].content)
+        assert parse_csv(response.content) != parse_csv(responses["last_60_days"].content)
 
     def test_export_invalid_period_returns_400(self, admin_client):
+        """Export with an unknown period returns 400."""
         url = reverse("dashboard_reports:report-export")
         response = admin_client.get(url, data={"period": "last_999_days", "tz": "UTC", "report_type": "summary"})
         assert response.status_code == 400
@@ -204,6 +252,40 @@ class TestExportEndpointGeneral:
         url = reverse("dashboard_reports:report-export")
         response = admin_client.get(url, data=build_export_query("summary"))
         assert response.status_code == 200
+
+    def test_export_job_type_filter_can_include_stored_management_jobs(self, job_data, admin_client):
+        """Allows CSV exports to include stored management jobs when explicitly requested."""
+        management_template = TemplateMetadata.objects.create(
+            template_id=900,
+            template_name="Cleanup Activity Stream",
+            time_taken_manually_execute_minutes=30,
+            time_taken_create_automation_minutes=10,
+        )
+        now = get_now()
+        JobData.objects.create(
+            job_id=900,
+            template_id=management_template.template_id,
+            template_name=management_template.template_name,
+            job_type="systemjob",
+            status=JobStatusChoices.SUCCESSFUL,
+            started=now - datetime.timedelta(hours=2),
+            finished=now - datetime.timedelta(hours=1),
+            elapsed=120,
+            num_hosts=0,
+            template_metadata=management_template,
+        )
+        url = reverse("dashboard_reports:report-export")
+
+        default_response = admin_client.get(url, data=build_export_query("summary"))
+        assert default_response.status_code == 200
+        assert b"Cleanup Activity Stream" not in default_response.content
+
+        system_response = admin_client.get(
+            url,
+            data=build_export_query("summary", job_type="systemjob"),
+        )
+        assert system_response.status_code == 200
+        assert b"Cleanup Activity Stream" in system_response.content
 
     def test_export_content_type_is_csv(self, job_data, admin_client):
         url = reverse("dashboard_reports:report-export")
@@ -504,6 +586,21 @@ class TestExportROICSV:
 class TestExportTrendsCSV:
     """Tests for report_type=trends CSV output."""
 
+    FIXED_NOW = datetime.datetime(2026, 6, 15, 12, 0, 0, tzinfo=datetime.UTC)
+
+    @pytest.fixture(autouse=True)
+    def fixed_now(self, request):
+        """Pin time for trend tests, allowing the granularity test to cover boundary hours."""
+        callspec = getattr(request.node, "callspec", None)
+        now = callspec.params.get("simulated_now", self.FIXED_NOW) if callspec else self.FIXED_NOW
+        mock_dt = unittest.mock.MagicMock(wraps=datetime)
+        mock_dt.datetime.now = unittest.mock.Mock(return_value=now)
+        with (
+            patch(f"{__name__}.get_now", return_value=now),
+            patch("apps.dashboard_reports.filters.datetime", mock_dt),
+        ):
+            yield
+
     @pytest.fixture(autouse=True)
     def fixed_subscription_cost(self):
         with patch(
@@ -584,11 +681,21 @@ class TestExportTrendsCSV:
         dates = [datetime.datetime.strptime(row[0], "%Y-%m-%d") for row in rows[1:]]
         assert dates == sorted(dates)
 
-    def test_trends_granularity_matches_period(self, job_data, admin_client):
+    @pytest.mark.parametrize(
+        "simulated_now",
+        [
+            datetime.datetime(2026, 10, 10, 1, 0, tzinfo=datetime.UTC),
+            datetime.datetime(2026, 10, 10, 2, 0, tzinfo=datetime.UTC),
+            datetime.datetime(2026, 10, 10, 2, 59, tzinfo=datetime.UTC),
+        ],
+        ids=["01:00-UTC", "02:00-UTC", "02:59-UTC"],
+    )
+    def test_trends_granularity_matches_period(self, job_data, admin_client, simulated_now):
         """
         Granularity is derived from the period, not a separate query param.
-        last_14_days → kind=day → two distinct date buckets (jobs today and ~7 days ago).
+        last_14_days → kind=day → two distinct date buckets at every time of day.
         """
+        assert get_now() == simulated_now
         url = reverse("dashboard_reports:report-export")
         response = admin_client.get(url, data=build_export_query("trends", days_back=14))
         assert response.status_code == 200

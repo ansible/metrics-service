@@ -6,18 +6,22 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from django.db import models
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.db.models.functions import TruncDate
 from drf_spectacular.helpers import forced_singular_serializer
-from drf_spectacular.utils import extend_schema
-from rest_framework import status
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.viewsets import ReadOnlyModelViewSet
 
+from apps.core.models import User
+from apps.dashboard_reports.filters import get_job_type_filter
 from apps.dashboard_reports.models import JobData, JobStatusChoices
 from apps.dashboard_reports.serializers import DashboardLeaderboardsSerializer
+from apps.tasks.task_groups import get_feature_enabled_from_db
 
 logger = logging.getLogger(__name__)
 
@@ -40,16 +44,15 @@ def _user_achievements(
     today: date,
     window_start: date,
     now_utc: datetime,
+    job_type_filter: Q,
 ) -> list[str]:
     """Return the achievement ids the current user has earned in the window.
 
     Counts and distinct tallies are aggregated in the database rather than
     materializing the user's (potentially large) run history in Python. The
     "reliable" streak is the one exception - it needs run order, so it scans the
-    ordered, single-column status list of the user's finished runs (see
-    ``_longest_successful_run_streak``). ``successful_runs`` is already bounded to
-    the shared ``window_start``...now window (the leaderboard only ever considers
-    successful runs).
+    ordered, single-column status list of the user's finished runs.
+    successful_runs is already bounded to the shared window and selected job types.
     """
     if current_user_id is None:
         return []
@@ -67,8 +70,9 @@ def _user_achievements(
     active_days = set(
         user_runs.annotate(day=TruncDate("finished", tzinfo=UTC)).order_by().values_list("day", flat=True).distinct()
     )
-    distinct_templates = user_runs.filter(template_id__isnull=False).values("template_id").distinct().count()
+    distinct_templates = user_runs.values("template_id").distinct().count()
     first_half = user_runs.filter(finished__lt=midpoint).count()
+    longest_streak = _longest_successful_run_streak(current_user_id, window_start_dt, now_utc, job_type_filter)
 
     earned = {
         "ignition": True,
@@ -78,7 +82,7 @@ def _user_achievements(
         "centurion": total_runs >= 100,
         # 20+ successful runs back-to-back with no failed/errored/canceled run
         # between them, anywhere in the window.
-        "reliable": _longest_successful_run_streak(current_user_id, window_start_dt, now_utc) >= _RELIABLE_STREAK,
+        "reliable": longest_streak >= _RELIABLE_STREAK,
         "accelerator": (total_runs - first_half) > first_half,
     }
     return [achievement for achievement in _ACHIEVEMENTS if earned[achievement]]
@@ -88,29 +92,30 @@ def _user_achievements(
 _ORG_ACHIEVEMENTS: tuple[str, ...] = ("sustained", "rising", "top_tier")
 
 
-def _org_achievements(org_streak: dict[str, Any] | None, org_rank: int | None) -> list[str]:
-    """Return the achievement ids the org_streak organization has earned.
+def _org_achievements(member_dailies: list[list[dict[str, Any]]], org_rank: int | None) -> list[str]:
+    """Return the achievement ids earned by any of the user's member organizations.
 
-    Derived from the org's ``daily`` successful-run series (already computed
-    for ``org_streak``) plus its current leaderboard rank.
+    ``member_dailies`` holds one zero-filled ``daily`` successful-run series per
+    member organization. Every member org is evaluated, not only the busiest one,
+    so a quieter org's badges still show up — and users with the same memberships
+    always get the same list. ``org_rank`` is the busiest member org's rank, which
+    is also the best rank among the user's orgs.
     """
-    if not org_streak:
-        return []
-
-    daily = org_streak["daily"]
-    half = len(daily) // 2
-
-    active_days = {entry["date"] for entry in daily if entry["successful_runs"] > 0}
-    earned = {
+    earned: set[str] = set()
+    for daily in member_dailies:
+        half = len(daily) // 2
+        active_days = {entry["date"] for entry in daily if entry["successful_runs"] > 0}
         # 14+ consecutive UTC calendar days with a successful run in the window.
-        "sustained": _max_consecutive_days(active_days) >= 14,
+        if _max_consecutive_days(active_days) >= 14:
+            earned.add("sustained")
         # More successful runs in the second half of the window than the first.
-        "rising": sum(e["successful_runs"] for e in daily[half:]) > sum(e["successful_runs"] for e in daily[:half]),
-        # Sync-point rank history is not stored, so use the current standing:
-        # ranked in the top 3 of the org leaderboard.
-        "top_tier": org_rank is not None and org_rank <= 3,
-    }
-    return [achievement for achievement in _ORG_ACHIEVEMENTS if earned[achievement]]
+        if sum(e["successful_runs"] for e in daily[half:]) > sum(e["successful_runs"] for e in daily[:half]):
+            earned.add("rising")
+    # Sync-point rank history is not stored, so use the current standing:
+    # ranked in the top 3 of the org leaderboard.
+    if org_rank is not None and org_rank <= 3:
+        earned.add("top_tier")
+    return [achievement for achievement in _ORG_ACHIEVEMENTS if achievement in earned]
 
 
 # Job statuses that represent a finished run with a definitive outcome. Anything
@@ -127,7 +132,7 @@ _OUTCOME_STATUSES: tuple[str, ...] = (
 _RELIABLE_STREAK = 20
 
 
-def _longest_successful_run_streak(current_user_id: int, since: datetime, until: datetime) -> int:
+def _longest_successful_run_streak(current_user_id: int, since: datetime, until: datetime, job_type_filter: Q) -> int:
     """Length of the longest unbroken run of successful jobs for the user.
 
     Consecutiveness is judged over the user's finished runs in the window ordered
@@ -135,10 +140,11 @@ def _longest_successful_run_streak(current_user_id: int, since: datetime, until:
     between two successes resets the count, so 10 successes, a failure, then 10
     successes is a streak of 10, not 20. Only the ordered status column is
     fetched - one short row per finished run for this single user - and the tally
-    is one linear pass.
+    is one linear pass. job_type_filter keeps the streak within the selected models.
     """
     statuses = (
         JobData.objects.filter(
+            job_type_filter,
             launched_by_id=current_user_id,
             finished__gte=since,
             finished__lte=until,
@@ -174,17 +180,20 @@ def _activity_level(
     """Build a per-user leaderboard for one activity level.
 
     ``ranked`` is the shared per-user aggregate (keyed by ``launched_by_id``)
-    already sorted by this activity level's metric descending, ties broken by id.
+    already sorted by this activity level's metric descending, ties broken by
+    display name, then id.
     Returns the top 10, the current user's rank (``None`` when they have no
-    successful runs in the window) and ``total_users`` (the pool the rank is
-    out of, i.e. "rank N of X").
+    successful runs in the window), their metric value (``0`` in that case) and
+    ``total_users`` (the pool the rank is out of, i.e. "rank N of X").
     """
     leaderboard: list[dict[str, Any]] = []
     current_user_rank: int | None = None
+    current_user_runs = 0
     for rank, row in enumerate(ranked, start=1):
         is_current_user = row["launched_by_id"] == current_user_id
         if is_current_user:
             current_user_rank = rank
+            current_user_runs = row[metric]
         if rank <= 10:
             display_name = usernames_by_id.get(row["launched_by_id"]) or ""
             entry: dict[str, Any] = {
@@ -201,6 +210,7 @@ def _activity_level(
     return {
         "id": metric,
         "current_user_rank": current_user_rank,
+        "current_user_runs": current_user_runs,
         "total_users": len(ranked),
         "leaderboard": leaderboard,
     }
@@ -226,12 +236,12 @@ def _streak_series(counts_by_day: dict[date, int], window_dates: list[date]) -> 
 
 def _featured_template_stats(successful_runs: models.QuerySet[JobData]) -> dict[str, Any] | None:
     """Return the most-used successful template and its latest display name."""
-    # Exclude ad-hoc runs and group only by template_id so renames stay one row.
+    # successful_runs is already scoped to the selected Controller job types.
+    # Group only by template_id so renames stay one row.
     # Break ties by id for a deterministic pick. Keep this query separate from
     # the day/organization rollup: grouping that by template would multiply rows.
     featured_template = (
-        successful_runs.filter(template_id__isnull=False)
-        .values("template_id")
+        successful_runs.values("template_id")
         .annotate(run_count=Count("id"))
         .order_by("-run_count", "template_id")
         .first()
@@ -253,69 +263,116 @@ def _featured_template_stats(successful_runs: models.QuerySet[JobData]) -> dict[
     }
 
 
+def _member_org_names(user: User) -> set[str]:
+    """Return the names of the user's member organizations; empty if they cannot be read."""
+    try:
+        return {org["name"] for org in user.get_member_organizations()}
+    except Exception:
+        logger.exception("Failed to read local organization memberships for user %s", user.username)
+        return set()
+
+
 def _build_organization_stats(
-    day_org_rows: list[dict[str, Any]], window_dates: list[date]
-) -> tuple[dict[str, Any] | None, dict[str, Any], int | None]:
-    """Build the organization streak, leaderboard, and current-organization rank."""
+    day_org_rows: list[dict[str, Any]], window_dates: list[date], member_org_names: set[str]
+) -> tuple[dict[str, Any], dict[str, Any], int | None, list[list[dict[str, Any]]]]:
+    """Build the organization streak, leaderboard, current-organization rank and member-org series.
+
+    ``org_streak`` is scoped to the user's busiest organization (most successful
+    runs in the window) among ``member_org_names``. When the user has no
+    organizations — or none of them ran anything in the window — the streak has
+    no organization and every day is zero.
+
+    The last value holds a zero-filled ``daily`` series for every member
+    organization with a known name, regardless of rank (not only the visible
+    top 10), for ``_org_achievements``.
+    """
     # Per-organization successful-run totals for the leaderboard and the
-    # busiest org's streak — an in-memory rollup of day_org_rows by org id.
-    # TODO: derive the user's own organization once membership data is
-    # ingested; for now everything org-scoped uses the busiest org.
+    # user's org streak — an in-memory rollup of day_org_rows by org id.
     org_totals: dict[int, dict[str, Any]] = {}
     for row in day_org_rows:
         org_id = row["organization_id"]
         if org_id is None:
             continue
         agg = org_totals.setdefault(
-            org_id, {"organization_id": org_id, "organization_name": row["organization_name"], "runs": 0}
+            org_id,
+            {
+                "organization_id": org_id,
+                "runs": 0,
+                "by_day": defaultdict(int),
+                "names": set(),
+                "latest": None,
+                "organization_name": None,
+            },
         )
         agg["runs"] += row["runs"]
+        agg["by_day"][row["day"]] += row["runs"]
+        if row["organization_name"] is None:
+            continue  # name not synced (e.g. org deleted in AWX); runs still count toward the org's total
+        agg["names"].add(row["organization_name"])
+        # An org renamed mid-window has a row per name; display the latest one
+        # (alphabetical breaks a same-day tie deterministically).
+        name_key = (row["day"], row["organization_name"])
+        if agg["latest"] is None or name_key > agg["latest"]:
+            agg["latest"] = name_key
+            agg["organization_name"] = row["organization_name"]
 
-    # -runs, then name (NULL last), then id — a deterministic total order.
+    # Local Organization pks are not AWX organization ids, so memberships are
+    # matched to JobData by name — any name the org ran under in the window, so
+    # a mid-window rename still matches the (current) local organization name.
+    for agg in org_totals.values():
+        agg["user_organization"] = not agg["names"].isdisjoint(member_org_names)
+
+    # Organizations without any known name are left off the leaderboard: the UI
+    # cannot display a row without a name. -runs, then name, then id — a
+    # deterministic total order.
     org_rows = sorted(
-        org_totals.values(),
-        key=lambda row: (
-            -row["runs"],
-            row["organization_name"] is None,
-            row["organization_name"] or "",
-            row["organization_id"],
-        ),
+        (row for row in org_totals.values() if row["organization_name"] is not None),
+        key=lambda row: (-row["runs"], row["organization_name"], row["organization_id"]),
     )
-    top_org = org_rows[0] if org_rows else None
+    # org_rows is already sorted, so the first member org is the user's busiest.
+    user_org = next((row for row in org_rows if row["user_organization"]), None)
 
-    if top_org:
-        top_org_by_day: dict[date, int] = defaultdict(int)
-        for row in day_org_rows:
-            if row["organization_id"] == top_org["organization_id"]:
-                top_org_by_day[row["day"]] += row["runs"]
-        org_streak: dict[str, Any] | None = {
-            "organization": {
-                "id": top_org["organization_id"],
-                "name": top_org["organization_name"],
-                "run_count": top_org["runs"],
-            },
-            **_streak_series(top_org_by_day, window_dates),
-        }
-    else:
-        org_streak = None
+    user_org_by_day: dict[date, int] = user_org["by_day"] if user_org else {}
+    org_streak: dict[str, Any] = {
+        "organization": (
+            {
+                "id": user_org["organization_id"],
+                "name": user_org["organization_name"],
+                "run_count": user_org["runs"],
+            }
+            if user_org
+            else None
+        ),
+        **_streak_series(user_org_by_day, window_dates),
+    }
 
-    # Rank of the user's org in the leaderboard. While ``top_org`` is the
-    # busiest org this is always 1; the lookup stays generic so it keeps
-    # working once ``top_org`` becomes the user's actual (owned) org.
+    # Rank of the user's busiest organization; None when none of them ran anything.
     user_organization_rank = (
-        next(rank for rank, row in enumerate(org_rows, start=1) if row["organization_id"] == top_org["organization_id"])
-        if top_org
-        else None
+        next(rank for rank, row in enumerate(org_rows, start=1) if row is user_org) if user_org else None
     )
     organization_leaderboard = {
         "user_organization_rank": user_organization_rank,
         "total_organizations": len(org_rows),
         "leaderboard": [
-            {"rank": rank, "name": row["organization_name"], "runs": row["runs"]}
+            {
+                "rank": rank,
+                "name": row["organization_name"],
+                "runs": row["runs"],
+                "user_organization": row["user_organization"],
+            }
             for rank, row in enumerate(org_rows[:10], start=1)
         ],
     }
-    return org_streak, organization_leaderboard, user_organization_rank
+    # Achievements look at every member org; org_streak only at the busiest one,
+    # whose series is reused as-is.
+    member_dailies = [
+        org_streak["daily"]
+        if row is user_org
+        else [{"date": day, "successful_runs": row["by_day"].get(day, 0)} for day in window_dates]
+        for row in org_rows
+        if row["user_organization"]
+    ]
+    return org_streak, organization_leaderboard, user_organization_rank, member_dailies
 
 
 def _build_activity_levels(
@@ -332,20 +389,29 @@ def _build_activity_levels(
             consistency=Count(TruncDate("finished", tzinfo=UTC), distinct=True),  # active days
         )
     )
-    ranked_by_metric = {
-        metric: sorted(per_user_rows, key=lambda row, metric=metric: (-row[metric], row["launched_by_id"]))
-        for metric in ("volume", "breadth", "consistency")
-    }
-    # Latest known username, fetched only for the ids that actually surface in
-    # a top 10 (<= 30) — identity and ranking are by id, this is display only.
-    # An empty ``visible_ids`` makes ``__in`` a no-op (no query).
-    visible_ids = {row["launched_by_id"] for ranked in ranked_by_metric.values() for row in ranked[:10]}
+    # Latest known username per user. Identity is by id; the name only breaks
+    # ties, so it is needed for every ranked user, not just the visible top 10.
     usernames_by_id: dict[int, str | None] = dict(
-        successful_runs.filter(launched_by_id__in=visible_ids)
+        successful_runs.filter(launched_by_id__isnull=False)
         .order_by("launched_by_id", "-finished")
         .distinct("launched_by_id")
         .values_list("launched_by_id", "launched_by_username")
     )
+
+    def _rank_key(row: dict[str, Any], metric: str) -> tuple[int, bool, str, str, int]:
+        """Sort key: ``metric`` descending, then username, then id.
+
+        The username is compared upper-cased so ties read alphabetically as the
+        masked initials; users without a name come last. Id makes it a
+        deterministic total order that does not depend on who is viewing.
+        """
+        name = usernames_by_id.get(row["launched_by_id"]) or ""
+        return (-row[metric], not name, name.upper(), name, row["launched_by_id"])
+
+    ranked_by_metric = {
+        metric: sorted(per_user_rows, key=lambda row, metric=metric: _rank_key(row, metric))
+        for metric in ("volume", "breadth", "consistency")
+    }
     return [
         _activity_level(metric, ranked_by_metric[metric], usernames_by_id, current_user_id)
         for metric in ("volume", "breadth", "consistency")
@@ -365,7 +431,7 @@ class DashboardLeaderboardsViewSet(ReadOnlyModelViewSet):
     serializer_class = DashboardLeaderboardsSerializer
     # Never used (list/retrieve are overridden) — satisfies schema tooling only.
     queryset = JobData.objects.none()
-    # list() is fully overridden and ignores query params; drop the default
+    # list() handles the job_type query parameter directly; drop the default
     # (DAB) filter/ordering/search backends so schema generation does not expose
     # unsupported JobData filter parameters on this endpoint.
     filter_backends = []
@@ -377,10 +443,38 @@ class DashboardLeaderboardsViewSet(ReadOnlyModelViewSet):
             "featured template, enterprise/org automation streaks, the organization leaderboard, "
             "per-user activity levels (volume/breadth/consistency) and earned achievements."
         ),
-        responses={200: forced_singular_serializer(DashboardLeaderboardsSerializer)},
+        parameters=[
+            OpenApiParameter(
+                name="job_type",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                many=True,
+                description=(
+                    "Controller unified-job model name (for example, job, systemjob, or workflowjob; multiple allowed). "
+                    "Defaults to job and includes unclassified legacy rows; blank values are ignored."
+                ),
+            )
+        ],
+        responses={
+            200: forced_singular_serializer(DashboardLeaderboardsSerializer),
+            404: inline_serializer(
+                name="DashboardLeaderboardDisabledResponse",
+                fields={"detail": serializers.CharField()},
+            ),
+        },
     )
     def list(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         """Return leaderboard metrics for the trailing 30 days."""
+
+        # Check if leaderboard is enabled at all
+        is_leaderboard_enabled = get_feature_enabled_from_db("SHOW_LEADERBOARD", default=True)
+        if not is_leaderboard_enabled:
+            return Response(
+                data={"detail": "Leaderboard not enabled"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
         now_utc = datetime.now(UTC)
         today = now_utc.date()
         # 30 calendar days (UTC): from window_start 00:00 up to "now". Runs with a
@@ -393,7 +487,9 @@ class DashboardLeaderboardsViewSet(ReadOnlyModelViewSet):
         since = datetime.combine(window_start, datetime.min.time(), tzinfo=UTC)
         window_dates = [window_start + timedelta(days=offset) for offset in range((today - window_start).days + 1)]
 
+        job_type_filter = get_job_type_filter(request)
         successful_runs = JobData.objects.filter(
+            job_type_filter,
             status=JobStatusChoices.SUCCESSFUL,
             finished__gte=since,
             finished__lte=now_utc,
@@ -413,9 +509,14 @@ class DashboardLeaderboardsViewSet(ReadOnlyModelViewSet):
 
         stats: dict[str, Any] = {
             "job_runs": sum(row["runs"] for row in day_org_rows),
-            # Organizations with at least one successful job run in the window.
+            # Organizations with at least one successful job run in the window. Like the
+            # leaderboard, organizations without any known name are not counted.
             "active_organizations": len(
-                {row["organization_id"] for row in day_org_rows if row["organization_id"] is not None}
+                {
+                    row["organization_id"]
+                    for row in day_org_rows
+                    if row["organization_id"] is not None and row["organization_name"] is not None
+                }
             ),
         }
 
@@ -428,20 +529,20 @@ class DashboardLeaderboardsViewSet(ReadOnlyModelViewSet):
             enterprise_by_day[row["day"]] += row["runs"]
         stats["enterprise_streak"] = _streak_series(enterprise_by_day, window_dates)
 
-        org_streak, organization_leaderboard, user_organization_rank = _build_organization_stats(
-            day_org_rows, window_dates
+        org_streak, organization_leaderboard, user_organization_rank, member_dailies = _build_organization_stats(
+            day_org_rows, window_dates, _member_org_names(request.user)
         )
         stats["org_streak"] = org_streak
         stats["organization_leaderboard"] = organization_leaderboard
-        stats["org_achievements"] = _org_achievements(org_streak, user_organization_rank)
+        stats["org_achievements"] = _org_achievements(member_dailies, user_organization_rank)
 
         # The local User pk is not the AWX user id (this deployment uses DAB's
         # resource registry, i.e. a separate User table per service), so it
         # cannot be compared to ``launched_by_id`` directly. Resolve the AWX id
         # from the authenticated user's most recent successful run in the
         # window instead - the only link ``JobData`` offers back to a platform
-        # identity. ``usernames_by_id`` below is unrelated: display-only (other
-        # users' initials).
+        # identity. ``usernames_by_id`` in ``_build_activity_levels`` is
+        # unrelated: it only breaks ranking ties and renders other users' initials.
         current_user_id = (
             successful_runs.filter(launched_by_username=request.user.get_username())
             .order_by("-finished")
@@ -451,7 +552,9 @@ class DashboardLeaderboardsViewSet(ReadOnlyModelViewSet):
 
         stats["activity_levels"] = _build_activity_levels(successful_runs, current_user_id)
 
-        stats["user_achievements"] = _user_achievements(successful_runs, current_user_id, today, window_start, now_utc)
+        stats["user_achievements"] = _user_achievements(
+            successful_runs, current_user_id, today, window_start, now_utc, job_type_filter
+        )
         return Response(self.get_serializer(stats).data)
 
     @extend_schema(exclude=True)

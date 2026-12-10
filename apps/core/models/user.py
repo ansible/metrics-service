@@ -1,4 +1,5 @@
 from ansible_base.lib.abstract_models.user import AbstractDABUser
+from ansible_base.resource_registry.fields import AnsibleResourceField
 
 
 class User(AbstractDABUser):
@@ -9,6 +10,11 @@ class User(AbstractDABUser):
     """
 
     encrypted_fields = ["password"]
+
+    # Exposes the user's Resource Registry row as `.resource`. DAB's RBAC API
+    # prefetches `user__resource` when listing role user assignments; without
+    # this field that lookup fails once a user holds a role.
+    resource = AnsibleResourceField(primary_key_field="id")
 
     @property
     def is_platform_auditor(self) -> bool:
@@ -26,6 +32,23 @@ class User(AbstractDABUser):
             user_assignments__user=self.pk,
             content_type=None,
         ).exists()
+
+    def get_member_organizations(self) -> list[dict[str, int | str]]:
+        """Return this user's explicitly assigned organization memberships from local RBAC data.
+
+        DAB's resource sync keeps organization role assignments in metrics-service's
+        RBAC tables. Query the local permission evaluation model directly so global
+        superuser permissions do not make an unassigned user appear to belong to
+        every organization.
+        """
+        from ansible_base.rbac.models import get_evaluation_model
+
+        from apps.core.models import Organization
+
+        evaluation_model = get_evaluation_model(Organization)
+        organization_ids = evaluation_model.accessible_ids(Organization, self, "member_organization")
+        organizations = Organization.objects.filter(pk__in=organization_ids).order_by("pk").values("id", "name")
+        return list(organizations)
 
     def related_fields(self, request):
         return {}

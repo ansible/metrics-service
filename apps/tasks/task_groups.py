@@ -24,7 +24,7 @@ SEGMENT_MAX_ATTEMPTS = 7  # Extended window for Segment transmission (~10.5h wit
 logger = logging.getLogger(__name__)
 
 
-def get_feature_enabled_from_db(setting_name: str, default: bool = False) -> bool:
+def get_feature_enabled_from_db(setting_name: str, default: bool = False, *, raise_errors: bool = False) -> bool:
     """
     Get a feature enabled value from database settings.
 
@@ -39,6 +39,8 @@ def get_feature_enabled_from_db(setting_name: str, default: bool = False) -> boo
     Args:
         setting_name: Name of the feature enabled setting
         default: Default value if not found in database
+        raise_errors: Propagate read failures instead of returning a fallback.
+            Telemetry uses this to distinguish an unavailable state from a default.
 
     Returns:
         bool: Feature enabled value from database or default
@@ -51,7 +53,7 @@ def get_feature_enabled_from_db(setting_name: str, default: bool = False) -> boo
         if setting and setting.current_value:
             try:
                 value = json.loads(setting.current_value)
-            except (json.JSONDecodeError, ValueError):
+            except ValueError:
                 # If not valid JSON, treat as string boolean
                 value = setting.current_value.lower() in ("true", "1", "yes", "on")
             return bool(value)
@@ -75,11 +77,15 @@ def get_feature_enabled_from_db(setting_name: str, default: bool = False) -> boo
             if flag is not None:
                 return flag.value.lower() in ("true", "1", "yes", "on")
         except Exception as e:
+            if raise_errors:
+                raise
             logger.warning(f"Error reading feature enabled setting {setting_name} from AAPFlag: {e}")
 
         return default
 
     except Exception as e:
+        if raise_errors:
+            raise
         logger.warning(f"Error reading feature enabled setting {setting_name} from database: {e}")
         feature_enabled = getattr(settings, "FEATURE", {})
         return bool(feature_enabled[setting_name]) if setting_name in feature_enabled else default
@@ -165,7 +171,7 @@ SYSTEM_TASKS_GROUP = TaskGroup(
         {
             "task_id": "initial_resource_sync",
             "function": "sync_resources_from_gateway",
-            "cron": None,  # Run once on init — backfills users and RBAC assignments from gateway
+            "cron": None,  # Run once for each installed service/DAB build
             "args": {
                 # Short base delay so retries align with the gateway's 60s service-id
                 # populate cooldown.  Backoff: 60s → 120s → 240s → 480s.
@@ -173,7 +179,7 @@ SYSTEM_TASKS_GROUP = TaskGroup(
             },
             "max_attempts": 5,
             "enabled": True,
-            "description": "One-time sync of users, orgs, teams and RBAC role assignments from the gateway on startup",
+            "description": "Reconcile users, orgs, teams and RBAC role assignments from Gateway after install or upgrade",
         },
     ],
 )
@@ -293,6 +299,7 @@ METRICS_COLLECTION_GROUP = TaskGroup(
                 "hourly_retention_days": 7,
                 "daily_retention_days": 30,
                 "payload_retention_days": 7,
+                # Analytics retention is resolved from the Controller cleanup_jobs schedule at run time.
             },
             "enabled": True,
             "description": "Clean up old metrics data based on retention policies",
@@ -335,6 +342,50 @@ DASHBOARD_COLLECTION_GROUP = TaskGroup(
             "args": {},
             "enabled": True,
             "description": "Initial dashboard report collection (backfill; window controlled by the Controller's cleanup_jobs retention schedule, default 90 days)",
+        },
+        {
+            "task_id": "backfill_dashboard_organization_names",
+            "function": "backfill_dashboard_organization_names",
+            "cron": None,  # No schedule, run once after install/upgrade
+            "args": {},
+            "enabled": True,
+            "description": "One-time fix of JobData organization_name left NULL by earlier initial collections",
+        },
+        {
+            "task_id": "backfill_dashboard_job_types",
+            "function": "backfill_dashboard_job_types",
+            "cron": None,  # No schedule, run once after install/upgrade
+            "args": {},
+            "enabled": True,
+            "description": "Reconcile Controller model names for existing dashboard JobData rows",
+        },
+        {
+            "task_id": "repair_dashboard_template_metadata_links",
+            "function": "repair_dashboard_template_metadata_links",
+            "cron": None,  # No schedule, run once after install/upgrade
+            "args": {},
+            "enabled": True,
+            "description": "One-time fix of JobData linked to the TemplateMetadata of another template with the same name",
+        },
+        {
+            "task_id": "update_dashboard_job_definition",
+            "function": "update_dashboard_job_definition",
+            "cron": None,  # No schedule, run once after install/upgrade
+            "args": {},
+            "enabled": True,
+            "description": "One-time update of existing dashboard JobData to the unified job definition (launch_type, missing jobs)",
+        },
+        {
+            "task_id": "daily_reconcile_dashboard_data",
+            "function": "daily_reconcile_dashboard_data",
+            "cron": "0 3 * * *",  # Daily at 3:00 AM
+            "args": {
+                # Retries after 30m, 1h, 2h, 4h, 8h
+                "retry_delay_seconds": 1800,
+            },
+            "max_attempts": 6,
+            "enabled": True,
+            "description": "Check the previous UTC day of dashboard data against the Controller and repair gaps",
         },
         {
             "task_id": "cleanup_dashboard_reports_old_data",
@@ -440,3 +491,14 @@ def get_all_tasks_for_init() -> dict[str, dict[str, Any]]:
             all_tasks[task_id] = task_config
 
     return all_tasks
+
+
+def get_oneshot_task_ids() -> set[str]:
+    """
+    Return the task ids of one-shot (cron=None) tasks defined in the task groups.
+
+    These are the system tasks whose completed state init-system-tasks preserves. Per-run rows that
+    the scheduler creates for recurring system tasks (e.g. "hourly_health_check (Execution ...)")
+    are also non-recurring system tasks, but their names never match a task id.
+    """
+    return {task_id for task_id, config in get_all_tasks_for_init().items() if not config.get("cron")}

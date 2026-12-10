@@ -34,6 +34,7 @@ project_applications = [
     "apps.dynamic_settings",
     "apps.tasks",
     "apps.dashboard_reports",  # Dashboard data for automation-reports integration
+    "apps.analytics",  # Customer-facing BYO-BI analytics API (ANSTRAT-1587)
 ]
 
 # Final state of the INSTALLED_APPS that will merge with the rest of the settings
@@ -82,6 +83,7 @@ SPECTACULAR_SETTINGS__DESCRIPTION = "API documentation for the metrics_service"
 SPECTACULAR_SETTINGS__VERSION = "v1"
 # Split components into request and response for generating clients
 SPECTACULAR_SETTINGS__COMPONENT_SPLIT_REQUEST = True
+SPECTACULAR_SETTINGS__DEFAULT_GENERATOR_CLASS = "apps.core.openapi.MetricsSchemaGenerator"
 
 CACHES = {
     "default": {
@@ -103,6 +105,10 @@ DATABASES = {
         "OPTIONS": {
             "sslmode": "prefer",
         },
+        # Reuse the primary connection for up to 60 seconds to avoid a new TCP/TLS
+        # handshake per request. Health checks validate reused connections first.
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     },
     # AWX database for metrics-utility collector integration
     # Override with METRICS_SERVICE_DATABASES__awx__HOST, etc.
@@ -134,7 +140,9 @@ FEATURE = {
     "INDIRECT_NODE_COLLECTION": True,
 }
 
-# Used when generating API URLs in views, example "/api/metrics/"; None means "/api/"
+# Public API root replacing the URLconf's internal "/api" segment. For example,
+# "/api/metrics/" maps "/api/v1/..." to "/api/metrics/v1/...". None keeps
+# canonical "/api/v1/" URLs used locally.
 URL_PREFIX = None
 
 # Prevent DAB from registering its default api_documentation URL patterns so that
@@ -170,7 +178,11 @@ INSTALL_TYPE = "containerized"
 
 
 # Project-specific middleware additions
-MIDDLEWARE = "@merge_unique whitenoise.middleware.WhiteNoiseMiddleware"
+MIDDLEWARE = [
+    "dynaconf_merge_unique",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
+    "apps.analytics.middleware.APIUsageMiddleware",
+]
 
 # Template directories for core app
 TEMPLATES = [

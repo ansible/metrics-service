@@ -6,12 +6,13 @@ and stores in HourlyMetricsCollection.
 """
 
 import logging
-import math
 from datetime import timedelta
 from typing import Any
 
 from django.conf import settings
 from django.utils import timezone
+
+from apps.dashboard_reports.job_definition import is_nan, prepare_dashboard_records, select_dashboard_jobs
 
 from ..utils import create_task_result, generic_collect_metrics, get_db_connection, parse_datetime_string
 
@@ -33,9 +34,17 @@ def _get_hourly_collectors():
     )
     from metrics_utility.library.collectors.controller import (
         credentials_service,
+        credentials_service_org,
+        events_table,
+        job_host_summary,
         job_host_summary_service,
+        main_jobevent,
         main_jobevent_service,
+        query_info,
+        unified_jobs,
         unified_jobs_dashboard,
+        unified_jobs_org,
+        workflow_job_node_table,
     )
 
     # Registry mapping collector_type to (collector_func, rollup_processor_class)
@@ -46,6 +55,12 @@ def _get_hourly_collectors():
             "description": "Job host summary metrics (partition-optimized)",
             "post_collect_hook_factory": _build_dashboard_host_summary_sync_hook,
         },
+        "job_host_summary": {
+            "collector_func": job_host_summary,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Raw job host summary records",
+        },
         "unified_jobs": {
             # unified_jobs_dashboard extends the base unified_jobs query with dashboard-specific
             # fields (project_id/name, launched_by, label_ids, num_hosts); the registry key is
@@ -55,15 +70,57 @@ def _get_hourly_collectors():
             "description": "Unified jobs metrics",
             "post_collect_hook_factory": _build_dashboard_sync_hook,
         },
+        "unified_jobs_base": {
+            "collector_func": unified_jobs,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Base unified job records",
+        },
+        "unified_jobs_org": {
+            "collector_func": unified_jobs_org,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Organization-level unified job summaries",
+        },
         "credentials_service": {
             "collector_func": credentials_service,
             "rollup_processor": CredentialsAnonymizedRollup,
             "description": "Credentials usage metrics",
         },
+        "credentials_service_org": {
+            "collector_func": credentials_service_org,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Organization-level credentials usage records",
+        },
         "main_jobevent_service": {
             "collector_func": main_jobevent_service,
             "rollup_processor": EventModulesAnonymizedRollup,
             "description": "Job events (event modules) metrics",
+        },
+        "main_jobevent_legacy": {
+            "collector_func": main_jobevent,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Raw legacy job event records",
+        },
+        "events_table": {
+            "collector_func": events_table,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Raw automation event rows",
+        },
+        "workflow_job_node_table": {
+            "collector_func": workflow_job_node_table,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Workflow job node rows",
+        },
+        "query_info": {
+            "collector_func": query_info,
+            "rollup_processor": None,
+            "persist_to_hourly": False,
+            "description": "Analytics collection query metadata",
         },
     }
 
@@ -74,7 +131,8 @@ def collect_hourly_metrics(**kwargs) -> dict[str, Any]:
 
     This function handles all time-series collectors that gather data
     for a specific hour window. It collects raw data, computes rollup
-    statistics, and stores only the rollup in HourlyMetricsCollection.
+    statistics, and stores the rollup in HourlyMetricsCollection. Raw analytics-only
+    collectors are persisted in AnalyticsPayload instead and do not create an hourly row.
 
     Args:
         **kwargs: Task data containing:
@@ -138,83 +196,6 @@ _HOST_SUMMARY_RECORD_CHUNK_SIZE = 2000  # max host summary records per sync_dash
 
 _HOST_SUMMARY_COLUMNS = ("id", "host_name", "host_remote_id", "job_remote_id")
 
-_DASHBOARD_COLUMNS = [
-    "id",
-    "name",
-    "unified_job_template_id",
-    "organization_id",
-    "organization_name",
-    "started",
-    "finished",
-    "status",
-    "elapsed",
-    "launched_by_id",
-    "launched_by_username",
-    "project_id",
-    "project_name",
-    "created",
-    "modified",
-    "label_ids",
-    "num_hosts",
-]
-
-
-_INT_FIELDS = ("id", "organization_id", "unified_job_template_id", "launched_by_id", "project_id", "num_hosts")
-_STRING_FIELDS = ("name", "organization_name", "status", "launched_by_username", "project_name", "label_ids")
-
-
-def _is_nan(value: Any) -> bool:
-    """Return whether a value is a native float NaN requiring JSON normalization."""
-    return isinstance(value, float) and math.isnan(value)
-
-
-def _serialize_dashboard_datetime_fields(row: dict) -> None:
-    for field in ("started", "finished", "created", "modified"):
-        val = row.get(field)
-        if val is not None and hasattr(val, "isoformat"):
-            row[field] = val.isoformat()
-
-
-def _serialize_dashboard_integer_fields(row: dict) -> None:
-    # Pandas upcasts nullable integer columns to float64 when NaN is present.
-    # .where(notna(), other=None) can leave float NaN, so guard before int(nan).
-    for field in _INT_FIELDS:
-        val = row.get(field)
-        if val is None or _is_nan(val):
-            row[field] = None
-        else:
-            row[field] = int(val)
-
-
-def _serialize_dashboard_string_fields(row: dict) -> None:
-    # Entirely missing string columns can also arrive as float NaN from pandas.
-    for field in _STRING_FIELDS:
-        val = row.get(field)
-        if _is_nan(val):
-            row[field] = None
-
-
-def _serialize_dashboard_elapsed(row: dict) -> None:
-    val = row.get("elapsed")
-    if val is None or _is_nan(val):
-        row["elapsed"] = None
-    else:
-        row["elapsed"] = float(val)
-
-
-def _serialize_dashboard_record(row: dict) -> None:
-    """Coerce all non-serializable numpy/pandas types to Python natives in-place.
-
-    pandas .to_dict("records") preserves numpy dtypes (numpy.int64, numpy.float64) for
-    columns with no NaN values. DjangoJSONEncoder does not handle these, so storing raw
-    records in Task.task_data would raise TypeError. Nullable numeric and string fields
-    are normalized to None when pandas represents missing values as float NaN.
-    """
-    _serialize_dashboard_datetime_fields(row)
-    _serialize_dashboard_integer_fields(row)
-    _serialize_dashboard_string_fields(row)
-    _serialize_dashboard_elapsed(row)
-
 
 def _serialize_host_summary_record(row: dict) -> dict:
     """Coerce numpy/pandas types to Python natives for a single host summary row.
@@ -228,10 +209,10 @@ def _serialize_host_summary_record(row: dict) -> dict:
     result: dict = {}
     for field in ("id", "job_remote_id"):
         val = row.get(field)
-        result[field] = None if (val is None or _is_nan(val)) else int(val)
+        result[field] = None if (val is None or is_nan(val)) else int(val)
     # host_remote_id (AWX column) → host_id (canonical wire/model field name).
     val = row.get("host_remote_id")
-    result["host_id"] = None if (val is None or _is_nan(val)) else int(val)
+    result["host_id"] = None if (val is None or is_nan(val)) else int(val)
     result["host_name"] = str(row["host_name"]) if row.get("host_name") is not None else None
     return result
 
@@ -272,6 +253,28 @@ def _build_host_summary_task_chunks(by_job: dict[int, list], hour_ts_str: str) -
     return chunks
 
 
+def _build_host_summary_by_job(raw_data) -> dict[int, list]:
+    """Convert a raw job_host_summary_service DataFrame into serialised host summaries grouped by job id.
+
+    Returns an empty dict when the frame is empty or lacks the expected columns.
+    """
+    if raw_data is None or raw_data.empty:
+        return {}
+
+    available = [c for c in _HOST_SUMMARY_COLUMNS if c in raw_data.columns]
+    missing = set(_HOST_SUMMARY_COLUMNS) - set(available)
+    if missing:
+        logger.warning(
+            "job_host_summary_service is missing expected columns for dashboard sync: %s",
+            sorted(missing),
+        )
+        return {}
+
+    subset = raw_data[list(available)]
+    rows = subset.where(subset.notna(), other=None).to_dict("records")
+    return _group_host_summary_rows(rows)
+
+
 def _build_dashboard_host_summary_sync_hook(hour_timestamp):
     """Return a post_collect_hook that schedules sync_dashboard_host_summaries tasks.
 
@@ -289,21 +292,7 @@ def _build_dashboard_host_summary_sync_hook(hour_timestamp):
         return None
 
     def hook(raw_data):
-        if raw_data is None or raw_data.empty:
-            return
-
-        available = [c for c in _HOST_SUMMARY_COLUMNS if c in raw_data.columns]
-        missing = set(_HOST_SUMMARY_COLUMNS) - set(available)
-        if missing:
-            logger.warning(
-                "job_host_summary_service is missing expected columns for dashboard sync: %s",
-                sorted(missing),
-            )
-            return
-
-        subset = raw_data[list(available)]
-        rows = subset.where(subset.notna(), other=None).to_dict("records")
-        by_job = _group_host_summary_rows(rows)
+        by_job = _build_host_summary_by_job(raw_data)
         if not by_job:
             return
 
@@ -343,13 +332,58 @@ def _build_dashboard_host_summary_sync_hook(hour_timestamp):
     return hook
 
 
+def _build_dashboard_job_records(raw_data) -> list[dict]:
+    """Convert a raw unified_jobs_dashboard DataFrame into serialised dashboard job records.
+
+    Applies the shared dashboard job definition (terminal statuses, all launch types). Returns an
+    empty list when nothing qualifies.
+    """
+    filtered = select_dashboard_jobs(raw_data)
+    return [] if filtered is None else prepare_dashboard_records(filtered)
+
+
+def _schedule_dashboard_sync_tasks(records: list[dict], hour_timestamp) -> None:
+    """Upsert dashboard job sync chunks and remove stale pending chunks."""
+    # Lazy import inside helper: Task must be resolved at call time so tests can
+    # patch apps.tasks.models.Task after the hook is built (same circular-import reason).
+    from apps.tasks.models import Task
+
+    hour_ts_str = hour_timestamp.isoformat()
+    new_names: set[str] = set()
+    for chunk_index, start in enumerate(range(0, len(records), _SYNC_TASK_CHUNK_SIZE)):
+        chunk = records[start : start + _SYNC_TASK_CHUNK_SIZE]
+        chunk_name = f"sync_dashboard_jobs_{hour_ts_str}_{chunk_index}"
+        new_names.add(chunk_name)
+        Task.objects.update_or_create(
+            name=chunk_name,
+            defaults={
+                "description": f"Sync dashboard job records from unified_jobs for {hour_ts_str} (chunk {chunk_index})",
+                "function_name": "sync_dashboard_job_records",
+                "task_data": {
+                    "raw_jobs": chunk,
+                    "hour_timestamp": hour_ts_str,
+                    "_feature_flag": "DASHBOARD_COLLECTION",
+                },
+                "is_system_task": False,
+            },
+        )
+
+    # Remove pending chunks from a prior run that exceed the current chunk count.
+    if not new_names:
+        return
+    Task.objects.filter(
+        name__startswith=f"sync_dashboard_jobs_{hour_ts_str}_",
+        status="pending",
+    ).exclude(name__in=new_names).delete()
+
+
 def _build_dashboard_sync_hook(hour_timestamp):
     """
     Return a post_collect_hook that schedules a sync_dashboard_job_records task.
 
-    The hook serialises the filtered raw unified_jobs DataFrame into task_data so the
-    follow-up task can write to JobData without re-querying the Controller DB.
-    Only schedules the task when the DASHBOARD_COLLECTION feature flag is enabled.
+    The hook serialises filtered raw unified_jobs rows into task_data. The consumer
+    resolves missing models in one Controller lookup and keeps unresolved rows with a
+    NULL type. The hook runs only when DASHBOARD_COLLECTION is enabled.
     """
     # Lazy import: circular dependency (collect_hourly_metrics → task_groups → tasks → collect_hourly_metrics).
     from apps.tasks.task_groups import get_feature_enabled_from_db
@@ -361,57 +395,11 @@ def _build_dashboard_sync_hook(hour_timestamp):
         return None
 
     def hook(raw_data):
-        if raw_data is None or raw_data.empty:
+        """Log model gaps and queue eligible dashboard job records for syncing."""
+        records = _build_dashboard_job_records(raw_data)
+        if not records:
             return
 
-        mask = raw_data["status"].isin(["failed", "successful"]) & (~raw_data["launch_type"].isin(["sync", "workflow"]))
-        filtered = raw_data[mask]
-        if filtered.empty:
-            return
-
-        # unified_jobs_dashboard guarantees these columns; guard with available
-        # in case a future schema change temporarily drops one.
-        available = [c for c in _DASHBOARD_COLUMNS if c in filtered.columns]
-        missing = set(_DASHBOARD_COLUMNS) - set(available)
-        if missing:
-            logger.warning(
-                "unified_jobs_dashboard is missing expected columns: %s",
-                sorted(missing),
-            )
-        subset = filtered[available]
-        records = subset.where(subset.notna(), other=None).to_dict("records")
-        for row in records:
-            _serialize_dashboard_record(row)
-
-        # Lazy import inside closure: Task must be resolved at call time so tests can
-        # patch apps.tasks.models.Task after the hook is built (same circular-import reason).
-        from apps.tasks.models import Task
-
-        hour_ts_str = hour_timestamp.isoformat()
-        new_names: set[str] = set()
-        for chunk_index, start in enumerate(range(0, len(records), _SYNC_TASK_CHUNK_SIZE)):
-            chunk = records[start : start + _SYNC_TASK_CHUNK_SIZE]
-            chunk_name = f"sync_dashboard_jobs_{hour_ts_str}_{chunk_index}"
-            new_names.add(chunk_name)
-            Task.objects.update_or_create(
-                name=chunk_name,
-                defaults={
-                    "description": f"Sync dashboard job records from unified_jobs for {hour_ts_str} (chunk {chunk_index})",
-                    "function_name": "sync_dashboard_job_records",
-                    "task_data": {
-                        "raw_jobs": chunk,
-                        "hour_timestamp": hour_ts_str,
-                        "_feature_flag": "DASHBOARD_COLLECTION",
-                    },
-                    "is_system_task": False,
-                },
-            )
-        # Remove pending chunks from a prior run that exceed the current chunk count.
-        if not new_names:
-            return
-        Task.objects.filter(
-            name__startswith=f"sync_dashboard_jobs_{hour_ts_str}_",
-            status="pending",
-        ).exclude(name__in=new_names).delete()
+        _schedule_dashboard_sync_tasks(records, hour_timestamp)
 
     return hook

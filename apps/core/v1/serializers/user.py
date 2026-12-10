@@ -35,3 +35,21 @@ class UserSerializer(CommonUserSerializer):
             user.set_password(password)
             user.save()
         return user
+
+
+class OrganizationMembershipSerializer(serializers.Serializer):
+    """Serializer describing an organization in the current user's membership list."""
+
+    id = serializers.IntegerField()
+    name = serializers.CharField()
+
+
+class UserMeSerializer(UserSerializer):
+    """Serializer for `/users/me/`, including organization membership and auditor status."""
+
+    member_of_organizations = OrganizationMembershipSerializer(many=True, read_only=True)
+    is_system_auditor = serializers.BooleanField(
+        source="is_platform_auditor",
+        read_only=True,
+        help_text="Whether the user has the global Platform Auditor role.",
+    )

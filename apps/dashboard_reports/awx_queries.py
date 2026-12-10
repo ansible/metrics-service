@@ -9,6 +9,8 @@ import enum
 import logging
 from typing import Any
 
+from apps.tasks.retention import RETENTION_SETTINGS_QUERY
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,6 +22,12 @@ class AWXQuery(enum.Enum):
         "SELECT ujt.id, ujt.name "
         "FROM main_unifiedjobtemplate ujt "
         "JOIN main_jobtemplate jt on jt.unifiedjobtemplate_ptr_id = ujt.id"
+    )
+    JOB_TYPES_FOR_IDS = (
+        "SELECT uj.id, dct.model "
+        "FROM main_unifiedjob uj "
+        "JOIN django_content_type dct ON dct.id = uj.polymorphic_ctype_id "
+        "WHERE uj.id = ANY(%s)"
     )
     PROJECTS = (
         "SELECT ujt.id, ujt.name "
@@ -35,22 +43,14 @@ class AWXQuery(enum.Enum):
         "JOIN main_organization o ON o.id = l.organization_id"
     )
 
-    RETENTION_SETTINGS = (
-        "SELECT "
-        "sjt.job_type, "
-        "ujt.name AS template_name, "
-        "s.name AS schedule_name, "
-        "s.enabled AS schedule_enabled, "
-        "s.rrule, "
-        "s.next_run, "
-        "(s.extra_data::jsonb ->> 'days')::int AS retention_days "
-        "FROM main_systemjobtemplate sjt "
-        "JOIN main_unifiedjobtemplate ujt "
-        "ON ujt.id = sjt.unifiedjobtemplate_ptr_id "
-        "LEFT JOIN main_schedule s "
-        "ON s.unified_job_template_id = ujt.id "
-        "WHERE sjt.job_type IN ('cleanup_jobs', 'cleanup_activitystream')"
-    )
+    RETENTION_SETTINGS = RETENTION_SETTINGS_QUERY
+
+
+def _ilike_contains_pattern(search_str: str) -> str:
+    """Return an ILIKE pattern matching names that contain search_str, with backslash as the escape character."""
+    # Escape backslash first, then ILIKE wildcards, so user-supplied % and _ are treated literally.
+    escaped = search_str.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + escaped + "%"
 
 
 def _build_where_clause(join_alias: str, search_str: str | None, pk: Any) -> tuple[str, list[Any]]:
@@ -58,10 +58,8 @@ def _build_where_clause(join_alias: str, search_str: str | None, pk: Any) -> tup
     where_clauses = []
     params = []
     if search_str:
-        # Escape backslash first, then ILIKE wildcards, so user-supplied % and _ are treated literally.
-        escaped = search_str.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where_clauses.append(f"{join_alias}name ilike %s ESCAPE E'\\\\'")
-        params.append("%" + escaped + "%")
+        params.append(_ilike_contains_pattern(search_str))
     if pk is not None:
         where_clauses.append(f"{join_alias}id = %s")
         params.append(pk)
@@ -188,6 +186,19 @@ def fetch_templates(**kwargs) -> tuple[list[dict[str, Any]], int]:
     )
 
 
+def fetch_job_types_for_ids(db_connection, job_ids: list[int]) -> dict[int, str]:
+    """Return the Controller model name for each requested unified-job ID."""
+    if not job_ids:
+        return {}
+    try:
+        with db_connection.cursor() as cursor:
+            cursor.execute(AWXQuery.JOB_TYPES_FOR_IDS.value, [job_ids])
+            return {job_id: model for job_id, model in cursor.fetchall() if model}
+    except Exception:
+        logger.exception("Error fetching job types from AWX database")
+        raise
+
+
 def fetch_projects(**kwargs) -> tuple[list[dict[str, Any]], int]:
     """Fetch projects from DB, returning ``(items, total_count)``."""
     return fetch_id_name(
@@ -240,3 +251,31 @@ def fetch_retention_settings(**kwargs) -> tuple[list[dict[str, Any]], int]:
         key=lambda r: (r["job_type"] or "", r["schedule_name"] or ""),
     )
     return items, total
+
+
+# Report filter field -> the query that lists its filter options (id and name columns first).
+FILTER_FIELD_OPTION_QUERIES: dict[str, AWXQuery] = {
+    "organization": AWXQuery.ORGANIZATIONS,
+    "template": AWXQuery.TEMPLATES,
+    "project": AWXQuery.PROJECTS,
+    "label": AWXQuery.LABELS,
+}
+
+
+def fetch_ids_matching_search(field: str, search_terms: list[str], db_connection: Any) -> set[int]:
+    """
+    Return the AWX IDs of every ``field`` option whose name matches any of the search terms.
+
+    Uses the filter option query of the field and the same name matching as the option endpoints
+    (name ILIKE '%term%', with backslash, % and _ escaped), so a search term selects exactly the
+    options the user saw in the filter dropdown. All terms are resolved in one query.
+    """
+    if not search_terms:
+        return set()
+    awx_query = FILTER_FIELD_OPTION_QUERIES[field]
+    # ILIKE ANY takes no ESCAPE clause; Postgres' default LIKE escape character is the backslash, the
+    # same one the option endpoints set explicitly (ESCAPE E'\\'), so each pattern matches identically.
+    query = f"SELECT _options.id FROM ({awx_query.value}) AS _options WHERE _options.name ILIKE ANY(%s)"  # noqa: S608 awx_query is an AWXQuery enum value (hardcoded literal); the patterns are a bound parameter
+    patterns = [_ilike_contains_pattern(term) for term in search_terms]
+    _, rows = _execute_db_query(db_connection, query, [patterns])
+    return {row[0] for row in rows}

@@ -7,11 +7,15 @@ tests pin "now" so the 30-day window is deterministic.
 
 import datetime
 import itertools
+import json
+from unittest import mock
 
 import pytest
 from django.urls import reverse
 
+from apps.core.models import User
 from apps.dashboard_reports.models import JobData, JobStatusChoices
+from apps.dynamic_settings.models import Setting
 
 pytestmark = [pytest.mark.unit, pytest.mark.django_db]
 
@@ -36,6 +40,26 @@ def _frozen_now(monkeypatch):
     monkeypatch.setattr("apps.dashboard_reports.viewsets.dashboard_leaderboards.datetime", _FixedDatetime)
 
 
+@pytest.fixture
+def member_of(monkeypatch):
+    """Set the authenticated user's organization memberships by name."""
+
+    def _set(*names: str) -> None:
+        """Make ``names`` the user's only member organizations."""
+        orgs = [{"id": pk, "name": name} for pk, name in enumerate(names, start=1)]
+        monkeypatch.setattr(User, "get_member_organizations", lambda self: orgs)
+
+    return _set
+
+
+def assert_empty_org_streak(org_streak):
+    """No organization, zero streak and a zero-filled 30-day series."""
+    assert org_streak["organization"] is None
+    assert org_streak["streak"] == 0
+    assert len(org_streak["daily"]) == 30
+    assert all(d["successful_runs"] == 0 for d in org_streak["daily"])
+
+
 def day(offset: int, hour: int = 12) -> datetime.datetime:
     """A UTC timestamp ``offset`` days after the window start."""
     d = WINDOW_START + datetime.timedelta(days=offset)
@@ -52,6 +76,7 @@ def make_job(
     template_name: str = "Template",
     launched_by_id: int | None = 1,
     launched_by_username: str | None = None,
+    job_type: str = "job",
 ) -> JobData:
     """Create one JobData row with sensible defaults."""
     return JobData.objects.create(
@@ -67,12 +92,13 @@ def make_job(
         num_hosts=1,
         launched_by_id=launched_by_id,
         launched_by_username=launched_by_username,
+        job_type=job_type,
     )
 
 
-def get(client):
+def get(client, params=None):
     """GET the endpoint, asserting 200, and return the parsed body."""
-    response = client.get(URL)
+    response = client.get(URL, params or {})
     assert response.status_code == 200, response.content
     return response.data
 
@@ -100,6 +126,31 @@ class TestAuth:
     def test_detail_route_not_supported(self, authenticated_client):
         response = authenticated_client.get(reverse("v1:leaderboard-detail", args=[1]))
         assert response.status_code == 405
+
+
+class TestLeaderboardFlag:
+    def test_returns_404_when_show_leaderboard_disabled(self, authenticated_client):
+        """When SHOW_LEADERBOARD is explicitly False, the endpoint returns 404."""
+        Setting.objects.update_or_create(setting_key="SHOW_LEADERBOARD", defaults={"current_value": json.dumps(False)})
+
+        response = authenticated_client.get(URL)
+
+        assert response.status_code == 404
+        assert response.data == {"detail": "Leaderboard not enabled"}
+
+    def test_returns_200_when_show_leaderboard_setting_missing(self, authenticated_client):
+        """With no Setting row at all, the endpoint defaults to enabled and returns 200."""
+        Setting.objects.filter(setting_key="SHOW_LEADERBOARD").delete()
+
+        response = authenticated_client.get(URL)
+
+        assert response.status_code == 200
+
+    def test_returns_200_when_show_leaderboard_enabled(self, authenticated_client):
+        """When SHOW_LEADERBOARD is explicitly True, the endpoint behaves normally."""
+        Setting.objects.update_or_create(setting_key="SHOW_LEADERBOARD", defaults={"current_value": json.dumps(True)})
+
+        assert authenticated_client.get(URL).status_code == 200
 
 
 class TestCounts:
@@ -136,8 +187,9 @@ class TestCounts:
         assert get(authenticated_client)["featured_template"] is None
 
     def test_featured_template_ignores_runs_with_no_template(self, authenticated_client):
+        """Selects a featured template from eligible runs when other runs lack templates."""
         for _ in range(5):
-            make_job(day(1), template_id=None, template_name="")
+            make_job(day(1), template_id=None, template_name="", job_type="adhoccommand")
         make_job(day(2), template_id=7, template_name="Deploy")
 
         featured = get(authenticated_client)["featured_template"]
@@ -186,21 +238,84 @@ class TestEnterpriseStreak:
 
 
 class TestOrganizationLeaderboard:
-    def test_org_streak_scoped_to_busiest_org(self, authenticated_client):
+    def test_org_streak_scoped_to_users_busiest_org(self, authenticated_client, member_of):
+        """org_streak follows the user's busiest member org, not the busiest org overall."""
+        member_of("Mid", "Quiet")
         for _ in range(5):
             make_job(day(29), org_id=2, org_name="Busy")
-        make_job(day(29), org_id=3, org_name="Quiet")
+        for _ in range(3):
+            make_job(day(29), org_id=3, org_name="Mid")
+        make_job(day(29), org_id=4, org_name="Quiet")
 
-        org_streak = get(authenticated_client)["org_streak"]
-        assert org_streak["organization"] == {"id": 2, "name": "Busy", "run_count": 5}
+        data = get(authenticated_client)
+        org_streak = data["org_streak"]
+        assert org_streak["organization"] == {"id": 3, "name": "Mid", "run_count": 3}
         assert org_streak["streak"] == 1
-        assert sum(d["successful_runs"] for d in org_streak["daily"]) == 5
+        assert sum(d["successful_runs"] for d in org_streak["daily"]) == 3
+        assert data["organization_leaderboard"]["user_organization_rank"] == 2
 
-    def test_org_streak_null_without_org_data(self, authenticated_client):
+    def test_org_streak_empty_when_user_has_no_organizations(self, authenticated_client, member_of):
+        """A user with no organizations gets an empty org streak, no rank and no org achievements."""
+        member_of()
+        make_job(day(29), org_id=1, org_name="Org One")
+
+        data = get(authenticated_client)
+        assert_empty_org_streak(data["org_streak"])
+        assert data["organization_leaderboard"]["user_organization_rank"] is None
+        assert data["org_achievements"] == []
+
+    def test_org_streak_empty_when_users_orgs_have_no_runs(self, authenticated_client, member_of):
+        """Member orgs without runs in the window leave the org streak empty and the rank None."""
+        member_of("Idle")
+        make_job(day(29), org_id=1, org_name="Org One")
+
+        data = get(authenticated_client)
+        assert_empty_org_streak(data["org_streak"])
+        assert data["organization_leaderboard"]["user_organization_rank"] is None
+
+    def test_org_streak_empty_when_membership_lookup_fails(self, authenticated_client, monkeypatch):
+        """A failing membership lookup is logged and treated as no organizations."""
+
+        def _boom(self):
+            """Simulate the RBAC membership lookup failing."""
+            raise RuntimeError("rbac unavailable")
+
+        monkeypatch.setattr(User, "get_member_organizations", _boom)
+        make_job(day(29), org_id=1, org_name="Org One")
+
+        with mock.patch("apps.dashboard_reports.viewsets.dashboard_leaderboards.logger") as logger:
+            assert_empty_org_streak(get(authenticated_client)["org_streak"])
+        logger.exception.assert_called_once()
+
+    @pytest.mark.parametrize("member_name", ["New Name", "Old Name"])
+    def test_org_renamed_mid_window_matches_any_name(self, authenticated_client, member_of, member_name):
+        """A mid-window rename stays one org, shown under its latest name, matched by either name."""
+        member_of(member_name)
+        for offset in range(10):
+            make_job(day(offset), org_id=1, org_name="Old Name")
+        make_job(day(29), org_id=1, org_name="New Name")
+        make_job(day(29), org_id=2, org_name="Other")
+
+        data = get(authenticated_client)
+        # Latest name is displayed; the whole org (both names) is one streak and one row.
+        assert data["org_streak"]["organization"] == {"id": 1, "name": "New Name", "run_count": 11}
+        assert data["org_streak"]["streak"] == 1
+        board = data["organization_leaderboard"]
+        assert board["user_organization_rank"] == 1
+        assert board["leaderboard"] == [
+            {"rank": 1, "name": "New Name", "runs": 11, "user_organization": True},
+            {"rank": 2, "name": "Other", "runs": 1, "user_organization": False},
+        ]
+
+    def test_org_streak_empty_without_org_data(self, authenticated_client, member_of):
+        """Runs without an organization never produce an org streak."""
+        member_of("Org One")
         make_job(day(1), org_id=None, org_name=None)
-        assert get(authenticated_client)["org_streak"] is None
+        assert_empty_org_streak(get(authenticated_client)["org_streak"])
 
-    def test_leaderboard_ranks_and_totals(self, authenticated_client):
+    def test_leaderboard_ranks_and_totals(self, authenticated_client, member_of):
+        """Orgs are ranked by successful runs and the user's org is flagged."""
+        member_of("Org A")
         make_job(day(1), org_id=1, org_name="Org A")
         make_job(day(1), org_id=1, org_name="Org A")
         make_job(day(1), org_id=2, org_name="Org B")
@@ -209,9 +324,32 @@ class TestOrganizationLeaderboard:
         assert board["total_organizations"] == 2
         assert board["user_organization_rank"] == 1
         assert board["leaderboard"] == [
-            {"rank": 1, "name": "Org A", "runs": 2},
-            {"rank": 2, "name": "Org B", "runs": 1},
+            {"rank": 1, "name": "Org A", "runs": 2, "user_organization": True},
+            {"rank": 2, "name": "Org B", "runs": 1, "user_organization": False},
         ]
+
+    def test_leaderboard_flags_every_user_organization(self, authenticated_client, member_of):
+        """Every member org is flagged; the rank is the busiest member org's."""
+        member_of("Org B", "Org C", "Idle")
+        make_job(day(1), org_id=1, org_name="Org A")
+        make_job(day(1), org_id=1, org_name="Org A")
+        make_job(day(1), org_id=1, org_name="Org A")
+        make_job(day(1), org_id=2, org_name="Org B")
+        make_job(day(1), org_id=2, org_name="Org B")
+        make_job(day(1), org_id=3, org_name="Org C")
+
+        board = get(authenticated_client)["organization_leaderboard"]
+        assert board["user_organization_rank"] == 2
+        assert [row["user_organization"] for row in board["leaderboard"]] == [False, True, True]
+
+    def test_leaderboard_no_user_organization_without_memberships(self, authenticated_client, member_of):
+        """Without memberships no row is flagged and the rank is None."""
+        member_of()
+        make_job(day(1), org_id=1, org_name="Org A")
+
+        board = get(authenticated_client)["organization_leaderboard"]
+        assert board["user_organization_rank"] is None
+        assert [row["user_organization"] for row in board["leaderboard"]] == [False]
 
     def test_leaderboard_ties_broken_alphabetically(self, authenticated_client):
         make_job(day(1), org_id=10, org_name="Zeta")
@@ -220,12 +358,27 @@ class TestOrganizationLeaderboard:
         names = [row["name"] for row in get(authenticated_client)["organization_leaderboard"]["leaderboard"]]
         assert names == ["Alpha", "Zeta"]
 
-    def test_leaderboard_places_unnamed_organizations_after_named_ones(self, authenticated_client):
+    def test_leaderboard_excludes_organizations_without_name(self, authenticated_client):
+        """An organization with no known name never appears as a null-named leaderboard row."""
         make_job(day(1), org_id=10, org_name=None)
         make_job(day(1), org_id=11, org_name="Alpha")
 
-        names = [row["name"] for row in get(authenticated_client)["organization_leaderboard"]["leaderboard"]]
-        assert names == ["Alpha", None]
+        data = get(authenticated_client)
+        board = data["organization_leaderboard"]
+        assert [row["name"] for row in board["leaderboard"]] == ["Alpha"]
+        assert board["total_organizations"] == 1
+        assert data["active_organizations"] == 1
+        # Unnamed runs still count toward platform-wide totals.
+        assert data["job_runs"] == 2
+
+    def test_leaderboard_uses_known_name_when_some_rows_lack_it(self, authenticated_client):
+        """Rows with a null name still add runs to the org, displayed under its known name."""
+        make_job(day(1), org_id=10, org_name="Alpha")
+        make_job(day(2), org_id=10, org_name=None)
+        make_job(day(1), org_id=11, org_name="Beta")
+
+        board = get(authenticated_client)["organization_leaderboard"]["leaderboard"]
+        assert [(row["name"], row["runs"]) for row in board] == [("Alpha", 2), ("Beta", 1)]
 
     def test_leaderboard_capped_at_10(self, authenticated_client):
         for org_id in range(1, 16):
@@ -237,12 +390,15 @@ class TestOrganizationLeaderboard:
 
 
 class TestActivityLevels:
+    """Per-user volume, breadth and consistency leaderboards and the current user's standing."""
+
     def test_shape_and_ids(self, authenticated_client, user):
         make_job(day(1), **_me(user))
         dims = get(authenticated_client)["activity_levels"]
         assert [d["id"] for d in dims] == ["volume", "breadth", "consistency"]
 
     def test_volume_ranks_by_successful_run_count(self, authenticated_client, user):
+        """Volume ranks users by successful run count and reports the current user's rank and count."""
         for _ in range(3):
             make_job(day(1), **_me(user))
         for _ in range(5):
@@ -251,6 +407,7 @@ class TestActivityLevels:
         volume = next(d for d in get(authenticated_client)["activity_levels"] if d["id"] == "volume")
         assert volume["total_users"] == 2
         assert volume["current_user_rank"] == 2
+        assert volume["current_user_runs"] == 3
         assert volume["leaderboard"][0] == {"rank": 1, "username": "OT", "runs": 5}
         assert volume["leaderboard"][1] == {
             "rank": 2,
@@ -260,19 +417,23 @@ class TestActivityLevels:
         }
 
     def test_breadth_counts_distinct_templates(self, authenticated_client, user):
+        """Breadth counts distinct templates, not runs."""
         for template_id in (1, 2, 3):
             make_job(day(1), template_id=template_id, **_me(user))
         make_job(day(2), template_id=1, **_me(user))
 
         breadth = next(d for d in get(authenticated_client)["activity_levels"] if d["id"] == "breadth")
         assert breadth["leaderboard"][0]["runs"] == 3
+        assert breadth["current_user_runs"] == 3
 
     def test_consistency_counts_distinct_active_days(self, authenticated_client, user):
+        """Consistency counts distinct active days, not runs."""
         for offset in (1, 1, 2, 5):
             make_job(day(offset), **_me(user))
 
         consistency = next(d for d in get(authenticated_client)["activity_levels"] if d["id"] == "consistency")
         assert consistency["leaderboard"][0]["runs"] == 3
+        assert consistency["current_user_runs"] == 3
 
     def test_grouped_by_launched_by_id_not_username(self, authenticated_client):
         # Same user id, username changed mid-window -> one leaderboard row.
@@ -298,10 +459,12 @@ class TestActivityLevels:
         assert volume["total_users"] == 1
 
     def test_current_user_rank_none_when_user_has_no_runs(self, authenticated_client):
+        """A user without successful runs has no rank and a count of 0."""
         make_job(day(1), launched_by_id=2, launched_by_username="other")
 
         volume = next(d for d in get(authenticated_client)["activity_levels"] if d["id"] == "volume")
         assert volume["current_user_rank"] is None
+        assert volume["current_user_runs"] == 0
 
     def test_other_usernames_masked_to_initials(self, authenticated_client):
         make_job(day(1), launched_by_id=2, launched_by_username="alice")
@@ -312,13 +475,44 @@ class TestActivityLevels:
 
 
 class TestUserAchievements:
+    """Achievements earned by the current user from their own successful runs."""
+
     def test_empty_without_successful_runs(self, authenticated_client, user):
+        """No successful runs in the window means no user achievements."""
         make_job(day(1), status=JobStatusChoices.FAILED, **_me(user))
         assert get(authenticated_client)["user_achievements"] == []
 
     def test_ignition_on_first_successful_run(self, authenticated_client, user):
+        """A single successful run earns ``ignition``."""
         make_job(day(1), **_me(user))
         assert "ignition" in get(authenticated_client)["user_achievements"]
+
+    def test_achievements_for_user_outside_top_10(self, authenticated_client, user):
+        """A user ranked below every visible top 10 still earns their achievements."""
+        for other_id in range(1001, 1012):  # 11 busier users: 8 runs/day on 8 days, 8 templates
+            for offset in range(8):
+                for template_id in range(8):
+                    make_job(
+                        day(20 + offset),
+                        template_id=template_id,
+                        launched_by_id=other_id,
+                        launched_by_username=f"user{other_id}",
+                    )
+        for offset in range(7):  # me: one run on 7 consecutive days (7 runs total), first half
+            make_job(day(offset), **_me(user))
+
+        data = get(authenticated_client)
+        for level in data["activity_levels"]:
+            assert level["current_user_rank"] == 12
+            assert len(level["leaderboard"]) == 10
+            assert not any(row.get("is_current_user") for row in level["leaderboard"])
+        # Reported even though the user is not on any visible board: 7 runs, 1 template, 7 active days.
+        assert {d["id"]: d["current_user_runs"] for d in data["activity_levels"]} == {
+            "volume": 7,
+            "breadth": 1,
+            "consistency": 7,
+        }
+        assert data["user_achievements"] == ["ignition", "week_warrior"]
 
     def test_achievements_follow_launched_by_id_across_rename(self, authenticated_client, user):
         # Username changed mid-window; the whole history must still count because
@@ -425,15 +619,23 @@ class TestUserAchievements:
 
 
 class TestOrgAchievements:
+    @pytest.fixture(autouse=True)
+    def _member_of_org_one(self, member_of):
+        """Make the user a member of the default ``Org One`` for every org achievement test."""
+        member_of("Org One")
+
     def test_empty_without_org_data(self, authenticated_client):
+        """Runs without an organization earn no org achievements."""
         make_job(day(1), org_id=None, org_name=None)
         assert get(authenticated_client)["org_achievements"] == []
 
     def test_top_tier_when_org_ranked_top_3(self, authenticated_client):
+        """A member org ranked in the top 3 earns ``top_tier``."""
         make_job(day(1), org_id=1, org_name="Org One")
         assert "top_tier" in get(authenticated_client)["org_achievements"]
 
     def test_sustained_needs_14_consecutive_days(self, authenticated_client):
+        """``sustained`` needs 14 consecutive active days; 13 are not enough."""
         for offset in range(13):
             make_job(day(offset), org_id=1, org_name="Org One")
         assert "sustained" not in get(authenticated_client)["org_achievements"]
@@ -442,31 +644,83 @@ class TestOrgAchievements:
         assert "sustained" in get(authenticated_client)["org_achievements"]
 
     def test_rising_when_second_half_busier(self, authenticated_client):
+        """More runs in the second half of the window than the first earns ``rising``."""
         make_job(day(1), org_id=1, org_name="Org One")
         make_job(day(20), org_id=1, org_name="Org One")
         make_job(day(21), org_id=1, org_name="Org One")
         assert "rising" in get(authenticated_client)["org_achievements"]
 
     def test_no_rising_when_first_half_busier(self, authenticated_client):
+        """A front-loaded window does not earn ``rising``."""
         make_job(day(1), org_id=1, org_name="Org One")
         make_job(day(2), org_id=1, org_name="Org One")
         make_job(day(20), org_id=1, org_name="Org One")
         assert "rising" not in get(authenticated_client)["org_achievements"]
 
+    def test_achievements_for_member_org_outside_top_10(self, authenticated_client, member_of):
+        """A member org ranked below the visible top 10 still earns its achievements."""
+        member_of("Quiet")
+        for org_id in range(1, 12):  # 11 busier orgs: 15 runs each on the last day
+            for _ in range(15):
+                make_job(day(29), org_id=org_id, org_name=f"Busy {org_id:02d}")
+        for offset in range(14):  # Quiet: one run on 14 consecutive days (14 runs total)
+            make_job(day(offset), org_id=100, org_name="Quiet")
+
+        data = get(authenticated_client)
+        board = data["organization_leaderboard"]
+        assert board["user_organization_rank"] == 12
+        assert len(board["leaderboard"]) == 10
+        assert "Quiet" not in {row["name"] for row in board["leaderboard"]}
+        assert data["org_streak"]["organization"] == {"id": 100, "name": "Quiet", "run_count": 14}
+        assert data["org_achievements"] == ["sustained"]
+
+    def test_quieter_member_org_achievements_included(self, authenticated_client, member_of):
+        """Badges earned by a member org that is not the user's busiest still count."""
+        member_of("Busy", "Quiet")
+        for offset in (0, 1, 2):  # Busy: 200 runs on three days, first half only
+            for _ in range(67 if offset < 2 else 66):
+                make_job(day(offset), org_id=1, org_name="Busy")
+        for offset in range(14):  # Quiet: one run on 14 consecutive days
+            make_job(day(offset), org_id=2, org_name="Quiet")
+
+        data = get(authenticated_client)
+        assert data["org_streak"]["organization"]["name"] == "Busy"
+        assert data["org_achievements"] == ["sustained", "top_tier"]
+
+    def test_org_achievements_same_for_users_with_same_memberships(self, api_client, user, member_of):
+        """Org achievements depend only on memberships, not on who is viewing."""
+        member_of("Org One", "Org Two")
+        other = User.objects.create_user(username="other", password="x")  # noqa: S106
+        for offset in range(14):
+            make_job(day(offset), org_id=1, org_name="Org One", launched_by_id=user.id, launched_by_username="testuser")
+        make_job(day(25), org_id=2, org_name="Org Two", launched_by_id=other.id, launched_by_username="other")
+
+        results = []
+        for viewer in (user, other):
+            api_client.force_authenticate(user=viewer)
+            results.append(get(api_client))
+        assert results[0]["org_achievements"] == results[1]["org_achievements"] == ["sustained", "rising", "top_tier"]
+        assert results[0]["user_achievements"] != results[1]["user_achievements"]
+
 
 class TestEdgeCases:
+    """Boundary conditions: run statuses, UTC day bucketing, the top-10 cutoff and missing data."""
+
     @pytest.mark.parametrize(
         "status",
         [JobStatusChoices.ERROR, JobStatusChoices.CANCELED, JobStatusChoices.RUNNING, JobStatusChoices.PENDING],
     )
     def test_non_successful_statuses_are_ignored_everywhere(self, authenticated_client, user, status):
+        """Non-successful runs count towards no metric."""
         make_job(day(5), status=status, **_me(user))
 
         data = get(authenticated_client)
         assert data["job_runs"] == 0
-        assert data["org_streak"] is None
+        assert_empty_org_streak(data["org_streak"])
         assert data["user_achievements"] == []
         assert all(d["total_users"] == 0 for d in data["activity_levels"])
+        assert all(d["current_user_rank"] is None for d in data["activity_levels"])
+        assert all(d["current_user_runs"] == 0 for d in data["activity_levels"])
 
     def test_runs_bucket_by_utc_calendar_day(self, authenticated_client):
         # 23:00 and 00:00 of the same UTC day -> one day; 00:00 next day -> separate.
@@ -526,6 +780,7 @@ class TestEdgeCases:
         assert "accelerator" not in get(authenticated_client)["user_achievements"]
 
     def test_current_user_rank_reported_when_outside_top_10(self, authenticated_client, user):
+        """The current user gets a rank even when it is outside the visible top 10."""
         for uid in range(2, 13):  # 11 other users, each busier than the current user
             for _ in range(20 - uid):
                 make_job(day(1), launched_by_id=1000 + uid, launched_by_username=f"user{uid}")
@@ -534,10 +789,37 @@ class TestEdgeCases:
         volume = next(d for d in get(authenticated_client)["activity_levels"] if d["id"] == "volume")
         assert volume["total_users"] == 12
         assert volume["current_user_rank"] == 12
+        assert volume["current_user_runs"] == 1
         assert len(volume["leaderboard"]) == 10
         assert all(row["username"] != user.username for row in volume["leaderboard"])
 
+    def test_activity_ties_broken_by_display_name(self, authenticated_client):
+        """Equal scores order by display name, not id; nameless users come last."""
+        # Ids deliberately not in name order (MM, AA, ZZ, BB); mixed case and a nameless user.
+        for uid, name in [(19, "MM"), (20, "aa"), (21, "ZZ"), (22, "BB"), (23, None)]:
+            make_job(day(1), launched_by_id=uid, launched_by_username=name)
+
+        volume = next(d for d in get(authenticated_client)["activity_levels"] if d["id"] == "volume")
+        assert [row["username"] for row in volume["leaderboard"]] == ["AA", "BB", "MM", "ZZ", ""]
+        assert [row["rank"] for row in volume["leaderboard"]] == [1, 2, 3, 4, 5]
+
+    def test_activity_tie_at_top_10_cutoff_decided_by_username(self, authenticated_client, user):
+        """A tie straddling rank 10 keeps names first alphabetically; the current user's rank follows suit."""
+        # The lowest ids go to the current user ("testuser") and "zed", so an id-based tie-break would
+        # put both on the board; by name ten users ("aa".."jj", ids in reverse name order) outrank them.
+        make_job(day(1), **_me(user, launched_by_id=1))
+        make_job(day(1), launched_by_id=2, launched_by_username="zed")
+        letters = "abcdefghij"
+        for offset, letter in enumerate(letters):
+            make_job(day(1), launched_by_id=1000 - offset, launched_by_username=letter * 2)
+
+        volume = next(d for d in get(authenticated_client)["activity_levels"] if d["id"] == "volume")
+        assert [row["username"] for row in volume["leaderboard"]] == [letter.upper() * 2 for letter in letters]
+        assert volume["current_user_rank"] == 11
+        assert volume["total_users"] == 12
+
     def test_activity_row_with_id_but_blank_username_does_not_crash(self, authenticated_client, user):
+        """Blank or null usernames render as an empty name instead of failing."""
         make_job(day(1), launched_by_id=9, launched_by_username="")
         make_job(day(1), launched_by_id=8, launched_by_username=None)
         make_job(day(1), **_me(user))
@@ -546,7 +828,9 @@ class TestEdgeCases:
         assert volume["total_users"] == 3
         assert {row["username"] for row in volume["leaderboard"]} == {"", "testuser"}
 
-    def test_org_sustained_requires_consecutive_days(self, authenticated_client):
+    def test_org_sustained_requires_consecutive_days(self, authenticated_client, member_of):
+        """14 active days that are not consecutive do not earn ``sustained``."""
+        member_of("Org One")
         for offset in range(0, 28, 2):  # 14 active days, every other day
             make_job(day(offset), org_id=1, org_name="Org One")
 
@@ -571,11 +855,12 @@ class TestResponseShape:
         }
 
     def test_empty_database_is_a_valid_response(self, authenticated_client):
+        """An empty database still returns every key, with empty or zero values."""
         data = get(authenticated_client)
         assert data["job_runs"] == 0
         assert data["active_organizations"] == 0
         assert data["featured_template"] is None
-        assert data["org_streak"] is None
+        assert_empty_org_streak(data["org_streak"])
         assert data["organization_leaderboard"]["leaderboard"] == []
         assert data["user_achievements"] == []
         assert data["org_achievements"] == []
@@ -587,6 +872,7 @@ class TestResponseShape:
     ):
         # Every metric is a rollup of a handful of window-wide GROUP BYs; the
         # query count must not grow with the number of jobs, users or orgs.
+        """The query count does not grow with the number of jobs, users or orgs."""
         for offset in range(0, 30, 2):
             for uid in range(1, 6):
                 for org in range(1, 4):
@@ -601,5 +887,44 @@ class TestResponseShape:
             # One run as the authenticated user so the per-user achievements path
             # (including the "reliable" streak scan) is exercised too.
             make_job(day(offset), org_id=1, org_name="Org 1", template_id=offset % 5 + 1, **_me(user))
-        with django_assert_max_num_queries(12):  # 11 data queries today, 1 spare for headroom
+        # Query count remains bounded and no per-request AWX template lookup is needed.
+        with django_assert_max_num_queries(16):
             assert authenticated_client.get(URL).status_code == 200
+
+
+class TestJobTypeFilter:
+    """Leaderboard data is filtered by stored Controller model names."""
+
+    def test_default_includes_unclassified_legacy_rows(self, authenticated_client):
+        """Keeps historical rows visible while their Controller model is unresolved."""
+        make_job(day(1), job_type=None)
+
+        assert get(authenticated_client)["job_runs"] == 1
+        assert get(authenticated_client, {"job_type": "systemjob"})["job_runs"] == 0
+
+    def test_default_excludes_non_job_types(self, authenticated_client):
+        """Counts ordinary jobs by default while excluding stored management jobs."""
+        make_job(day(1), job_type="job")
+        make_job(day(2), job_type="systemjob", template_name="Cleanup Activity Stream")
+        make_job(day(3), job_type="projectupdate")
+
+        assert get(authenticated_client)["job_runs"] == 1
+
+    def test_explicit_job_type_includes_hidden_records(self, authenticated_client):
+        """Includes a stored non-default job type when it is explicitly selected."""
+        make_job(day(1), job_type="job")
+        make_job(day(2), job_type="systemjob", template_name="Cleanup Activity Stream")
+
+        data = get(authenticated_client, {"job_type": "systemjob"})
+        assert data["job_runs"] == 1
+        assert data["featured_template"]["name"] == "Cleanup Activity Stream"
+
+    def test_multiple_job_types_can_be_selected(self, authenticated_client):
+        """Combines repeated job_type parameters in the leaderboard filter."""
+        make_job(day(1), job_type="job")
+        make_job(day(2), job_type="workflowjob")
+        make_job(day(3), job_type="systemjob")
+
+        response = authenticated_client.get(URL + "?job_type=job&job_type=workflowjob")
+        assert response.status_code == 200
+        assert response.data["job_runs"] == 2

@@ -19,11 +19,6 @@ def create_managed_roles(db):
 
 
 @pytest.fixture
-def rando(db):
-    return User.objects.create(username=f"rando-{uuid.uuid4().hex[:8]}")
-
-
-@pytest.fixture
 def organization(db):
     return Organization.objects.create(name="Test Org")
 
@@ -36,6 +31,11 @@ def team(db, organization):
 @pytest.fixture
 def org_admin_rd(db):
     return RoleDefinition.objects.get(name="Organization Admin")
+
+
+@pytest.fixture
+def org_member_rd(db):
+    return RoleDefinition.objects.get(name="Organization Member")
 
 
 @pytest.fixture

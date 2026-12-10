@@ -1,29 +1,37 @@
 # test_tasks.py - Unit tests for dashboard_reports tasks
 
 import contextlib
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.db import models
 
-from apps.dashboard_reports.models import JobData
+from apps.dashboard_reports.models import JobData, TemplateMetadata
 from apps.dashboard_reports.tasks import (
     _MISSING,
     DEFAULT_RETENTION_DAYS,
     _collect_data,
     _collect_jobs,
-    _get_job_id_range,
     _get_renamed_kwarg,
+    _iter_job_pages,
+    _PageStats,
     _parse_dt,
     _process_batches,
     _resolve_collection_params,
+    _store_dashboard_page,
     _sync_jobs_atomically,
+    backfill_dashboard_job_types,
+    backfill_dashboard_organization_names,
     cleanup_dashboard_reports_old_data,
     collect_dashboard_reports_data,
     collect_dashboard_reports_initial_data,
     get_retention_days,
     sync_dashboard_host_summaries,
     sync_dashboard_job_records,
+    update_dashboard_job_definition,
 )
 
 
@@ -116,51 +124,31 @@ def mock_collect_data_deps():
     with (
         patch("apps.dashboard_reports.tasks._resolve_collection_params") as mock_params,
         patch("apps.dashboard_reports.tasks.get_db_connection") as mock_db_conn,
-        patch("apps.dashboard_reports.tasks._get_job_id_range") as mock_id_range,
         patch("apps.dashboard_reports.tasks._process_batches") as mock_batches,
         patch("apps.dashboard_reports.tasks.log_task_execution") as mock_log,
     ):
-        mock_params.return_value = ("awx", since, until, 5000)
+        mock_params.return_value = (since, until, 5000)
         mock_db_conn.return_value = MagicMock()
-        mock_id_range.return_value = (100, 200)
         mock_batches.return_value = (42, None)
-        yield mock_params, mock_db_conn, mock_id_range, mock_batches, mock_log, since, until
+        yield mock_params, mock_db_conn, mock_batches, mock_log, since, until
 
 
 @pytest.mark.unit
 class TestCollectJobs:
     """Tests for the _collect_jobs helper."""
 
-    @patch("apps.dashboard_reports.tasks.dashboard_jobs")
-    def test_passes_all_args_to_dashboard_jobs(self, mock_dashboard_jobs):
-        """_collect_jobs forwards all keyword args including pagination params."""
+    @patch("apps.dashboard_reports.tasks.unified_jobs_dashboard")
+    def test_passes_all_args_to_unified_jobs_dashboard(self, mock_collector):
+        """_collect_jobs forwards the window and the cursor pagination params."""
         db_connection = MagicMock()
         since = datetime(2024, 1, 1, tzinfo=UTC)
         until = datetime(2024, 2, 1, tzinfo=UTC)
-        expected_result = MagicMock()
-        mock_dashboard_jobs.return_value.gather.return_value = expected_result
+        mock_collector.return_value.gather.return_value = "page"
 
         result = _collect_jobs(db_connection, since, until, after_id=50, batch_size=100)
 
-        mock_dashboard_jobs.assert_called_once_with(
-            db=db_connection, since=since, until=until, after_id=50, batch_size=100, date_field="finished"
-        )
-        mock_dashboard_jobs.return_value.gather.assert_called_once()
-        assert result == expected_result
-
-    @patch("apps.dashboard_reports.tasks.dashboard_jobs")
-    def test_defaults_pagination_params_to_none(self, mock_dashboard_jobs):
-        """_collect_jobs defaults after_id and batch_size to None."""
-        db_connection = MagicMock()
-        since = datetime(2024, 1, 1, tzinfo=UTC)
-        until = datetime(2024, 2, 1, tzinfo=UTC)
-        mock_dashboard_jobs.return_value.gather.return_value = {}
-
-        _collect_jobs(db_connection, since, until)
-
-        mock_dashboard_jobs.assert_called_once_with(
-            db=db_connection, since=since, until=until, after_id=None, batch_size=None, date_field="finished"
-        )
+        mock_collector.assert_called_once_with(db=db_connection, since=since, until=until, after_id=50, batch_size=100)
+        assert result == "page"
 
 
 @pytest.mark.unit
@@ -169,7 +157,7 @@ class TestCollectData:
 
     def test_success_returns_job_count(self, mock_collect_data_deps):
         """_collect_data returns correct job_count on success."""
-        _, _, _, _, _, since, until = mock_collect_data_deps
+        _, _, _, _, since, until = mock_collect_data_deps
         result = _collect_data("test_task")
         assert result["error"] is False
         assert result["data"]["job_count"] == 42
@@ -181,7 +169,7 @@ class TestCollectData:
         mock_params, *_ = mock_collect_data_deps
         since = datetime(2024, 2, 1, tzinfo=UTC)
         until = datetime(2024, 1, 1, tzinfo=UTC)
-        mock_params.return_value = ("awx", since, until, 5000)
+        mock_params.return_value = (since, until, 5000)
 
         result = _collect_data("test_task")
 
@@ -198,19 +186,9 @@ class TestCollectData:
         assert result["error"] is True
         assert "Database error" in result["message"]
 
-    def test_no_jobs_in_range_returns_zero_count(self, mock_collect_data_deps):
-        """_collect_data returns job_count=0 when min_id is None (no jobs in window)."""
-        _, _, mock_id_range, *_ = mock_collect_data_deps
-        mock_id_range.return_value = (None, None)
-
-        result = _collect_data("test_task")
-
-        assert result["error"] is False
-        assert result["data"]["job_count"] == 0
-
     def test_batch_error_propagates(self, mock_collect_data_deps):
         """_collect_data returns error when _process_batches reports a failure."""
-        _, _, _, mock_batches, *_ = mock_collect_data_deps
+        _, _, mock_batches, *_ = mock_collect_data_deps
         mock_batches.return_value = (0, "Collecting jobs failed: timeout")
 
         result = _collect_data("test_task")
@@ -227,18 +205,6 @@ class TestCollectData:
 
         assert result["error"] is True
         assert "BACKFILL_BATCH_SIZE" in result["message"]
-
-    def test_cursor_starts_at_min_id_minus_one(self, mock_collect_data_deps):
-        """_collect_data always starts batching from min_id - 1 (safe cursor for concurrent writes)."""
-        _, _, mock_id_range, mock_batches, *_ = mock_collect_data_deps
-        mock_id_range.return_value = (500, 1000)
-
-        _collect_data("test_task")
-
-        call_kwargs = mock_batches.call_args
-        # after_id is the 4th positional arg: (db_connection, since, until, max_id, after_id, ...)
-        after_id_arg = call_kwargs[0][4]
-        assert after_id_arg == 499  # min_id - 1
 
 
 @pytest.mark.unit
@@ -320,11 +286,12 @@ class TestSyncDashboardJobRecords:
         with patch("apps.dashboard_reports.tasks._save_telemetry_details"):
             yield
 
-    def _raw_job(self, job_id=1, num_hosts=5, label_ids=None):
+    def _raw_job(self, job_id=1, num_hosts=5, label_ids=None, model="job"):
         """Return a minimal raw job dict suitable for passing as raw_jobs input."""
         return {
             "id": job_id,
             "name": "Test Job",
+            "model": model,
             "unified_job_template_id": 10,
             "organization_id": 1,
             "organization_name": "Org",
@@ -353,6 +320,130 @@ class TestSyncDashboardJobRecords:
         args, kwargs = mock_result.call_args
         assert args[0] == "success"
         assert kwargs["data"]["job_count"] == 2
+
+    @patch("apps.dashboard_reports.tasks._sync_jobs_atomically", return_value=[])
+    @patch("apps.dashboard_reports.tasks.log_task_execution")
+    @patch("apps.dashboard_reports.tasks.create_task_result")
+    def test_job_type_is_mapped(self, mock_result, mock_log, mock_sync):
+        """Maps the incoming Controller model to the JobData job_type field."""
+        raw_jobs = [self._raw_job(model="systemjob")]
+
+        with patch("apps.dashboard_reports.tasks.get_db_connection") as mock_connection:
+            sync_dashboard_job_records(raw_jobs=raw_jobs, hour_timestamp="2024-01-01T00:00:00")
+
+        mock_connection.assert_not_called()
+
+        assembled = mock_sync.call_args[0][0]
+        assert assembled[0]["job_type"] == "systemjob"
+
+    @pytest.mark.parametrize("model", [None, float("nan"), ""])
+    def test_invalid_model_is_persisted_unclassified_when_controller_cannot_resolve(self, model):
+        """Persists unresolved records with NULL job_type instead of discarding the batch."""
+        raw_jobs = [self._raw_job(job_id=1), self._raw_job(job_id=2, model=model)]
+
+        with (
+            patch("apps.dashboard_reports.tasks._sync_jobs_atomically", return_value=[]) as mock_sync,
+            patch("apps.dashboard_reports.tasks.create_task_result", return_value={"status": "success"}) as mock_result,
+            patch("apps.dashboard_reports.tasks.get_db_connection") as mock_connection,
+            patch("apps.dashboard_reports.tasks.fetch_job_types_for_ids", return_value={}) as mock_fetch,
+        ):
+            result = sync_dashboard_job_records(raw_jobs=raw_jobs, hour_timestamp="2024-01-01T00:00:00")
+
+        assert result["status"] == "success"
+        mock_sync.assert_called_once()
+        mock_connection.assert_called_once_with("awx")
+        mock_fetch.assert_called_once_with(mock_connection.return_value, [2])
+        assembled = mock_sync.call_args.args[0]
+        assert assembled[0]["job_type"] == "job"
+        assert "job_type" not in assembled[1]
+        mock_result.assert_called_once_with(
+            "success",
+            data={"task_type": "sync_dashboard_job_records", "job_count": 2, "hour_timestamp": "2024-01-01T00:00:00"},
+        )
+
+    def test_missing_model_is_persisted_unclassified_when_controller_cannot_resolve(self):
+        """Persists a legacy row with NULL job_type when Controller no longer has its ID."""
+        valid_job = self._raw_job(job_id=1)
+        invalid_job = self._raw_job(job_id=2)
+        del invalid_job["model"]
+
+        with (
+            patch("apps.dashboard_reports.tasks._sync_jobs_atomically", return_value=[]) as mock_sync,
+            patch("apps.dashboard_reports.tasks.create_task_result", return_value={"status": "success"}) as mock_result,
+            patch("apps.dashboard_reports.tasks.get_db_connection") as mock_connection,
+            patch("apps.dashboard_reports.tasks.fetch_job_types_for_ids", return_value={}) as mock_fetch,
+        ):
+            result = sync_dashboard_job_records(raw_jobs=[valid_job, invalid_job], hour_timestamp="2024-01-01T00:00:00")
+
+        assert result["status"] == "success"
+        mock_sync.assert_called_once()
+        mock_connection.assert_called_once_with("awx")
+        mock_fetch.assert_called_once_with(mock_connection.return_value, [2])
+        assembled = mock_sync.call_args.args[0]
+        assert assembled[0]["job_type"] == "job"
+        assert "job_type" not in assembled[1]
+        mock_result.assert_called_once_with(
+            "success",
+            data={"task_type": "sync_dashboard_job_records", "job_count": 2, "hour_timestamp": "2024-01-01T00:00:00"},
+        )
+
+    def test_legacy_batch_is_enriched_from_controller_in_one_lookup(self):
+        """Batch-resolves models for pre-upgrade task payloads before syncing rows."""
+        raw_jobs = [self._raw_job(job_id=1), self._raw_job(job_id=2, model="")]
+        del raw_jobs[0]["model"]
+
+        with (
+            patch("apps.dashboard_reports.tasks._sync_jobs_atomically", return_value=[]) as mock_sync,
+            patch("apps.dashboard_reports.tasks.get_db_connection") as mock_connection,
+            patch(
+                "apps.dashboard_reports.tasks.fetch_job_types_for_ids",
+                return_value={1: "job", 2: "systemjob"},
+            ) as mock_fetch,
+        ):
+            result = sync_dashboard_job_records(raw_jobs=raw_jobs, hour_timestamp="2024-01-01T00:00:00")
+
+        assert result["status"] == "success"
+        mock_connection.assert_called_once_with("awx")
+        mock_fetch.assert_called_once_with(mock_connection.return_value, [1, 2])
+        assembled = mock_sync.call_args[0][0]
+        assert [job["job_type"] for job in assembled] == ["job", "systemjob"]
+        assert "model" not in raw_jobs[0]
+        assert raw_jobs[1]["model"] == ""
+
+    def test_legacy_model_lookup_failure_does_not_persist_batch(self):
+        """Leaves a legacy batch unpersisted so task retries can repeat a failed lookup."""
+        raw_job = self._raw_job(job_id=1)
+        del raw_job["model"]
+
+        with (
+            patch("apps.dashboard_reports.tasks._sync_jobs_atomically") as mock_sync,
+            patch("apps.dashboard_reports.tasks.get_db_connection"),
+            patch(
+                "apps.dashboard_reports.tasks.fetch_job_types_for_ids",
+                side_effect=RuntimeError("Controller unavailable"),
+            ),
+            patch("apps.dashboard_reports.tasks.create_task_result", return_value={"status": "error"}) as mock_result,
+        ):
+            result = sync_dashboard_job_records(raw_jobs=[raw_job], hour_timestamp="2024-01-01T00:00:00")
+
+        assert result["status"] == "error"
+        mock_sync.assert_not_called()
+        mock_result.assert_called_once_with(
+            "error",
+            error="Unable to recover Controller models for 1 queued dashboard job record(s)",
+        )
+
+    @pytest.mark.django_db
+    def test_job_type_is_persisted(self):
+        """Persists the collected Controller model name on the JobData row."""
+        result = sync_dashboard_job_records(
+            raw_jobs=[self._raw_job(job_id=44, model="systemjob")],
+            hour_timestamp="2024-01-01T00:00:00",
+        )
+
+        assert result["status"] == "success"
+        job = JobData.objects.get(job_id=44)
+        assert job.job_type == "systemjob"
 
     @patch("apps.dashboard_reports.tasks._sync_jobs_atomically", return_value=[1])
     @patch("apps.dashboard_reports.tasks.log_task_execution")
@@ -558,7 +649,7 @@ class TestCleanupDashboardReportsOldData:
         _, kwargs = mock_create_task_result_cleanup.call_args
         assert kwargs["data"]["retention_days"] == 60
 
-    def test_cleanup_passes_db_name_to_get_retention_days(
+    def test_cleanup_ignores_database_override(
         self,
         with_controller_retention,
         mock_retention_days,
@@ -566,12 +657,12 @@ class TestCleanupDashboardReportsOldData:
         mock_log_task_execution,
         mock_create_task_result_cleanup,
     ):
-        """The 'awx_database' kwarg is forwarded to get_retention_days so retention and collection use the same connection."""
+        """The obsolete 'awx_database' kwarg is ignored and the fixed AWX alias is used."""
         mock_jobdata_objects.objects.filter.return_value.count.return_value = 0
         cleanup_dashboard_reports_old_data(awx_database="custom_db")
-        mock_retention_days.assert_called_once_with("custom_db")
+        mock_retention_days.assert_called_once_with()
 
-    def test_cleanup_passes_default_db_name_when_no_database_kwarg(
+    def test_cleanup_uses_fixed_awx_alias(
         self,
         with_controller_retention,
         mock_retention_days,
@@ -579,12 +670,12 @@ class TestCleanupDashboardReportsOldData:
         mock_log_task_execution,
         mock_create_task_result_cleanup,
     ):
-        """When 'awx_database' kwarg is absent, get_retention_days is called with the 'awx' alias."""
+        """When no database override is present, retention uses the fixed AWX alias."""
         mock_jobdata_objects.objects.filter.return_value.count.return_value = 0
         cleanup_dashboard_reports_old_data()
-        mock_retention_days.assert_called_once_with("awx")
+        mock_retention_days.assert_called_once_with()
 
-    def test_cleanup_deprecated_database_kwarg_still_honored(
+    def test_cleanup_ignores_deprecated_database_kwarg(
         self,
         with_controller_retention,
         mock_retention_days,
@@ -592,10 +683,10 @@ class TestCleanupDashboardReportsOldData:
         mock_log_task_execution,
         mock_create_task_result_cleanup,
     ):
-        """The pre-rename 'database' kwarg still resolves db_name rather than being silently dropped."""
+        """The pre-rename 'database' kwarg is ignored rather than selecting another database."""
         mock_jobdata_objects.objects.filter.return_value.count.return_value = 0
         cleanup_dashboard_reports_old_data(database="legacy_db")
-        mock_retention_days.assert_called_once_with("legacy_db")
+        mock_retention_days.assert_called_once_with()
 
     def test_cleanup_deprecated_retention_period_days_kwarg_still_honored(
         self, mock_jobdata_objects, mock_log_task_execution, mock_create_task_result_cleanup
@@ -700,66 +791,80 @@ class TestResolveCollectionParams:
 
         since = datetime(2024, 1, 1, tzinfo=UTC)
         until = datetime(2024, 2, 1, tzinfo=UTC)
-        db_name, got_since, got_until, batch_size = _resolve_collection_params(
+        got_since, got_until, batch_size = _resolve_collection_params(
             "collect_dashboard_reports_data", {"since": since.isoformat(), "until": until.isoformat()}
         )
         assert got_since == since
         assert got_until == until
-        assert db_name == "awx"
         mock_jobdata.last_finished_timestamp.assert_not_called()
 
     @patch("apps.dashboard_reports.tasks.JobData")
-    def test_since_falls_back_to_last_timestamp(self, mock_jobdata):
-        """When since is absent and last_timestamp() has a value, it is used as since."""
+    def test_since_falls_back_to_last_finished_timestamp(self, mock_jobdata):
+        """When since is absent and last_finished_timestamp() has a value, it is used as since."""
         ts = datetime(2024, 3, 15, tzinfo=UTC)
         mock_jobdata.last_finished_timestamp.return_value = ts
-        _, got_since, _, _ = _resolve_collection_params("collect_dashboard_reports_data", {})
+        got_since, _, _ = _resolve_collection_params("collect_dashboard_reports_data", {})
         assert got_since == ts
+
+    @patch("apps.dashboard_reports.tasks.JobData")
+    def test_without_watermark_replays_the_retention_window(self, mock_jobdata):
+        """use_watermark=False ignores the stored timestamp so a retried backfill replays the window."""
+        mock_jobdata.last_finished_timestamp.return_value = datetime(2024, 3, 15, tzinfo=UTC)
+        until = datetime(2024, 4, 1, tzinfo=UTC)
+        got_since, _, _ = _resolve_collection_params(
+            "collect_dashboard_reports_initial_data", {"until": until.isoformat()}, use_watermark=False
+        )
+        mock_jobdata.last_finished_timestamp.assert_not_called()
+        assert got_since < datetime(2024, 3, 15, tzinfo=UTC)
+
+    @patch("apps.dashboard_reports.tasks.JobData")
+    def test_pinned_until_gives_same_window_across_midnight(self, mock_jobdata):
+        """A retry after UTC midnight resolves the same window when the original `until` is passed."""
+        mock_jobdata.last_finished_timestamp.return_value = None
+        kwargs = {"until": datetime(2026, 11, 23, 23, 50, tzinfo=UTC).isoformat()}
+        with patch("apps.dashboard_reports.tasks.datetime") as mock_dt:
+            mock_dt.now.return_value = datetime(2026, 11, 24, 0, 30, tzinfo=UTC)
+            first = _resolve_collection_params("collect_dashboard_reports_initial_data", kwargs, use_watermark=False)
+            mock_dt.now.return_value = datetime(2026, 11, 24, 5, 0, tzinfo=UTC)
+            retry = _resolve_collection_params("collect_dashboard_reports_initial_data", kwargs, use_watermark=False)
+
+        assert first == retry
 
     @patch("apps.dashboard_reports.tasks._use_controller_retention", return_value=True)
     @patch("apps.dashboard_reports.tasks.get_retention_days", return_value=30)
     @patch("apps.dashboard_reports.tasks.JobData")
     def test_since_computed_from_retention_days_when_no_timestamp(self, mock_jobdata, mock_retention, _mock_use_ctrl):
-        """When controller retention is enabled and last_timestamp() is None, compute since from get_retention_days()."""
+        """When controller retention is enabled and last_finished_timestamp() is None, compute since from get_retention_days()."""
         from django.test import override_settings
 
         mock_jobdata.last_finished_timestamp.return_value = None
         until = datetime(2024, 6, 1, tzinfo=UTC)
 
         with override_settings(DASHBOARD_COLLECTION={"BACKFILL_BATCH_SIZE": 500}):
-            _, got_since, _, batch_size = _resolve_collection_params(
+            got_since, _, batch_size = _resolve_collection_params(
                 "collect_dashboard_reports_data", {"until": until.isoformat()}
             )
 
         expected_since = (until - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
         assert got_since == expected_since
         assert batch_size == 500
-        mock_retention.assert_called_once_with("awx")
+        mock_retention.assert_called_once_with()
 
+    @pytest.mark.parametrize("database_kwargs", [{"awx_database": "custom_db"}, {"database": "legacy_db"}])
     @patch("apps.dashboard_reports.tasks._use_controller_retention", return_value=True)
     @patch("apps.dashboard_reports.tasks.get_retention_days", return_value=30)
     @patch("apps.dashboard_reports.tasks.JobData")
-    def test_custom_database_kwarg_forwarded_to_retention(self, mock_jobdata, mock_retention, _mock_use_ctrl):
-        """When controller retention is enabled and no prior timestamp exists, db_name is passed to get_retention_days."""
+    def test_database_overrides_are_ignored(self, mock_jobdata, mock_retention, _mock_use_ctrl, database_kwargs):
+        """Both obsolete database kwargs are ignored while retention stays on the fixed AWX alias."""
         mock_jobdata.last_finished_timestamp.return_value = None
-        until = datetime(2024, 6, 1, tzinfo=UTC)
-        _resolve_collection_params(
-            "collect_dashboard_reports_data", {"awx_database": "custom_db", "until": until.isoformat()}
-        )
-        mock_retention.assert_called_once_with("custom_db")
-
-    @patch("apps.dashboard_reports.tasks.JobData")
-    def test_custom_database_kwarg(self, mock_jobdata):
-        """The 'awx_database' kwarg overrides the DEFAULT_AWX_DB_NAME."""
-        mock_jobdata.last_finished_timestamp.return_value = datetime(2024, 1, 1, tzinfo=UTC)
-        db_name, *_ = _resolve_collection_params("collect_dashboard_reports_data", {"awx_database": "custom_db"})
-        assert db_name == "custom_db"
+        _resolve_collection_params("collect_dashboard_reports_data", database_kwargs)
+        mock_retention.assert_called_once_with()
 
     @patch("apps.dashboard_reports.tasks.JobData")
     def test_default_batch_size_applied(self, mock_jobdata):
         """BACKFILL_BATCH_SIZE defaults to 5_000 when not set."""
         mock_jobdata.last_finished_timestamp.return_value = datetime(2024, 1, 1, tzinfo=UTC)
-        _, _, _, batch_size = _resolve_collection_params("collect_dashboard_reports_data", {})
+        _, _, batch_size = _resolve_collection_params("collect_dashboard_reports_data", {})
         assert batch_size == 5_000
 
     @patch("apps.dashboard_reports.tasks.JobData")
@@ -782,22 +887,6 @@ class TestResolveCollectionParams:
         mock_jobdata.last_finished_timestamp.return_value = None
         with pytest.raises(ValueError, match="Retention days must be > 0"):
             _resolve_collection_params("collect_dashboard_reports_data", {})
-
-    @patch("apps.dashboard_reports.tasks.JobData")
-    def test_deprecated_database_kwarg_still_honored(self, mock_jobdata):
-        """The old 'database' kwarg name (pre-rename) still resolves db_name, with a warning."""
-        mock_jobdata.last_finished_timestamp.return_value = datetime(2024, 1, 1, tzinfo=UTC)
-        db_name, *_ = _resolve_collection_params("collect_dashboard_reports_data", {"database": "legacy_db"})
-        assert db_name == "legacy_db"
-
-    @patch("apps.dashboard_reports.tasks.JobData")
-    def test_new_kwarg_takes_precedence_over_deprecated(self, mock_jobdata):
-        """When both 'awx_database' and 'database' are given, the new name wins."""
-        mock_jobdata.last_finished_timestamp.return_value = datetime(2024, 1, 1, tzinfo=UTC)
-        db_name, *_ = _resolve_collection_params(
-            "collect_dashboard_reports_data", {"awx_database": "new_db", "database": "old_db"}
-        )
-        assert db_name == "new_db"
 
 
 # ---------------------------------------------------------------------------
@@ -864,6 +953,15 @@ class TestGetRetentionDays:
         """Rows with retention_days=None are excluded; falls back to DEFAULT_RETENTION_DAYS when all are None."""
         mock_fetch.return_value = ([self._row(retention_days=None)], 1)
         assert get_retention_days() == DEFAULT_RETENTION_DAYS
+
+    @patch("apps.dashboard_reports.tasks.logger")
+    @patch("apps.dashboard_reports.tasks.fetch_retention_settings")
+    @patch("apps.dashboard_reports.tasks.get_db_connection")
+    def test_non_positive_retention_days_are_skipped(self, mock_conn, mock_fetch, mock_logger):
+        """Zero and negative schedules are ignored when a valid schedule exists."""
+        mock_fetch.return_value = ([self._row(retention_days=0), self._row(retention_days=45)], 2)
+        assert get_retention_days() == 45
+        mock_logger.warning.assert_not_called()
 
     @patch("apps.dashboard_reports.tasks.fetch_retention_settings")
     @patch("apps.dashboard_reports.tasks.get_db_connection")
@@ -946,147 +1044,106 @@ class TestGetRetentionDays:
 
     @patch("apps.dashboard_reports.tasks.fetch_retention_settings")
     @patch("apps.dashboard_reports.tasks.get_db_connection")
-    def test_custom_db_name_passed_to_connection(self, mock_conn, mock_fetch):
-        """A custom db_name argument is forwarded to get_db_connection."""
+    def test_fixed_awx_db_name_passed_to_connection(self, mock_conn, mock_fetch):
+        """The retention lookup always uses the fixed 'awx' alias."""
         mock_fetch.return_value = ([self._row(retention_days=30)], 1)
-        get_retention_days("custom_db")
-        mock_conn.assert_called_once_with("custom_db")
+        get_retention_days()
+        mock_conn.assert_called_once_with("awx")
 
 
 # ---------------------------------------------------------------------------
-# _get_job_id_range
+# _iter_job_pages / _process_batches
 # ---------------------------------------------------------------------------
+def _page(*rows):
+    """Build a unified_jobs_dashboard-like DataFrame from (id, status, launch_type) tuples."""
+    import pandas as pd
+
+    return pd.DataFrame(
+        [
+            {"id": i, "status": status, "launch_type": launch_type, "model": "job", "name": f"job {i}"}
+            for i, status, launch_type in rows
+        ]
+    )
+
+
 @pytest.mark.unit
-class TestGetJobIdRange:
-    """Tests for _get_job_id_range — mocks both the query builder and DB cursor."""
-
-    def _mock_db(self, fetchone_return):
-        """Return a mock DB connection whose cursor context manager yields fetchone_return."""
-        db = MagicMock()
-        cursor_ctx = MagicMock()
-        cursor_ctx.__enter__ = MagicMock(return_value=cursor_ctx)
-        cursor_ctx.__exit__ = MagicMock(return_value=False)
-        cursor_ctx.fetchone.return_value = fetchone_return
-        db.cursor.return_value = cursor_ctx
-        return db
-
-    def test_returns_min_max_when_row_exists(self):
-        """_get_job_id_range returns (min_id, max_id) from the cursor row."""
-        since = datetime(2024, 1, 1, tzinfo=UTC)
-        until = datetime(2024, 2, 1, tzinfo=UTC)
-        db = self._mock_db(fetchone_return=(100, 999))
-
-        with patch(
-            "metrics_utility.library.collectors.dashboard.get_min_max_job_id_query",
-            create=True,
-            return_value=("SELECT 1", []),
-        ):
-            result = _get_job_id_range(db, since, until)
-
-        assert result == (100, 999)
-
-    def test_returns_none_none_when_no_rows(self):
-        """_get_job_id_range returns (None, None) when cursor returns nothing."""
-        since = datetime(2024, 1, 1, tzinfo=UTC)
-        until = datetime(2024, 2, 1, tzinfo=UTC)
-        db = self._mock_db(fetchone_return=None)
-
-        with patch(
-            "metrics_utility.library.collectors.dashboard.get_min_max_job_id_query",
-            create=True,
-            return_value=("SELECT 1", []),
-        ):
-            result = _get_job_id_range(db, since, until)
-
-        assert result == (None, None)
-
-
-# ---------------------------------------------------------------------------
-# _process_batches
-# ---------------------------------------------------------------------------
-@pytest.mark.unit
-class TestProcessBatches:
-    """Tests for _process_batches — mocks _collect_jobs and _sync_jobs_atomically."""
+class TestIterJobPages:
+    """Tests for the cursor pagination of _iter_job_pages."""
 
     _since = datetime(2024, 1, 1, tzinfo=UTC)
     _until = datetime(2024, 2, 1, tzinfo=UTC)
 
-    def _call(self, after_id, max_id, collect_side_effect=None, sync_return=None):
-        """Invoke _process_batches with mocked _collect_jobs and _sync_jobs_atomically."""
-        db = MagicMock()
+    def test_advances_cursor_and_stops_on_short_page(self):
+        """The cursor moves to the page's max id and a short page ends the iteration."""
+        pages = [_page((1, "successful", "manual"), (5, "running", "sync")), _page((9, "failed", "workflow"))]
+        with patch("apps.dashboard_reports.tasks._collect_jobs", side_effect=pages) as mock_collect:
+            result = list(_iter_job_pages(MagicMock(), self._since, self._until, 2))
+        assert len(result) == 2
+        assert [c.args[3] for c in mock_collect.call_args_list] == [0, 5]
+
+    def test_empty_first_page_yields_nothing(self):
+        """No jobs in the window yields no pages."""
+        with patch("apps.dashboard_reports.tasks._collect_jobs", return_value=_page()):
+            assert list(_iter_job_pages(MagicMock(), self._since, self._until, 2)) == []
+
+    def test_non_terminal_rows_still_count_towards_page_size(self):
+        """A full page of running jobs does not end pagination early."""
+        pages = [_page((1, "running", "manual"), (2, "running", "manual")), _page((3, "successful", "manual"))]
+        with patch("apps.dashboard_reports.tasks._collect_jobs", side_effect=pages):
+            assert len(list(_iter_job_pages(MagicMock(), self._since, self._until, 2))) == 2
+
+
+@pytest.mark.unit
+class TestProcessBatches:
+    """Tests for _process_batches — mocks the page iterator and the page store."""
+
+    _since = datetime(2024, 1, 1, tzinfo=UTC)
+    _until = datetime(2024, 2, 1, tzinfo=UTC)
+
+    def _call(self, pages, stats=None, store_side_effect=None):
+        """Invoke _process_batches with mocked pages and page storage."""
         with (
-            patch("apps.dashboard_reports.tasks._collect_jobs") as mock_collect,
-            patch("apps.dashboard_reports.tasks._sync_jobs_atomically") as mock_sync,
+            patch("apps.dashboard_reports.tasks._iter_job_pages", return_value=pages),
+            patch("apps.dashboard_reports.tasks._store_dashboard_page") as mock_store,
             patch("apps.dashboard_reports.tasks.log_task_execution"),
         ):
-            if collect_side_effect is not None:
-                mock_collect.side_effect = collect_side_effect
-            if sync_return is not None:
-                mock_sync.return_value = sync_return
-            result = _process_batches(db, self._since, self._until, max_id, after_id, 100, "test_task")
-        return result, mock_collect, mock_sync
+            mock_store.side_effect = store_side_effect or stats
+            return _process_batches(MagicMock(), self._since, self._until, 100, "test_task"), mock_store
 
-    def test_never_loops_when_cursor_at_max(self):
-        """No collection happens when after_id >= max_id."""
-        (total, err), mock_collect, _ = self._call(after_id=500, max_id=500)
-        assert total == 0
-        assert err is None
-        mock_collect.assert_not_called()
+    def test_no_pages(self):
+        """An empty window returns (0, None)."""
+        (total, err), mock_store = self._call(iter([]))
+        assert (total, err) == (0, None)
+        mock_store.assert_not_called()
 
-    def test_single_successful_batch(self):
-        """A single batch with results commits and returns (count, None)."""
-        batch = {"results": [{"id": 101}, {"id": 102}], "count": 2}
-        collect_side_effects = [batch, {"results": [], "count": 0}]
-
-        (total, err), _, _ = self._call(
-            after_id=99, max_id=200, collect_side_effect=collect_side_effects, sync_return=[]
-        )
-        assert err is None
-        assert total == 2
-
-    def test_empty_batch_breaks_loop(self):
-        """An empty results list causes the loop to break without error."""
-        batch = {"results": [], "count": 0}
-        (total, err), mock_collect, _ = self._call(after_id=99, max_id=200, collect_side_effect=[batch])
-        assert err is None
-        assert total == 0
-        mock_collect.assert_called_once()
+    def test_accumulates_processed_count(self):
+        """Processed counts of all pages are summed."""
+        (total, err), mock_store = self._call(iter([1, 2]), stats=[_PageStats(processed=2), _PageStats(processed=1)])
+        assert (total, err) == (3, None)
+        assert all(call.args[2] == "test_task" for call in mock_store.call_args_list)
 
     def test_collect_exception_returns_error(self):
-        """An exception from _collect_jobs returns an error tuple."""
-        (total, err), _, _ = self._call(after_id=99, max_id=200, collect_side_effect=Exception("timeout"))
+        """An exception raised while collecting a page returns an error tuple."""
+
+        def broken():
+            raise Exception("timeout")
+            yield
+
+        (_, err), _ = self._call(broken())
         assert err is not None
         assert "Collecting jobs failed" in err
 
-    def test_failed_sync_returns_error(self):
-        """Failed jobs from _sync_jobs_atomically returns an error tuple."""
-        batch = {"results": [{"id": 101}], "count": 1}
-        (total, err), _, _ = self._call(after_id=99, max_id=200, collect_side_effect=[batch], sync_return=[101])
-        assert err is not None
+    def test_store_exception_returns_error(self):
+        """An exception raised while storing a page returns an error tuple."""
+        (_, err), _ = self._call(iter([1]), store_side_effect=Exception("boom"))
+        assert "Storing jobs failed" in err
+
+    def test_failed_jobs_abort_with_error(self):
+        """Failed jobs abort the backfill so it can be retried."""
+        (total, err), mock_store = self._call(iter([1, 2]), stats=[_PageStats(failed=[101]), _PageStats(processed=1)])
+        assert total == 0
         assert "Failed to sync" in err
-
-    def test_multi_batch_accumulates_count(self):
-        """Two successful batches accumulate total_synced correctly."""
-        batch1 = {"results": [{"id": 101}, {"id": 102}], "count": 2}
-        batch2 = {"results": [{"id": 103}], "count": 1}
-        empty = {"results": [], "count": 0}
-
-        (total, err), _, _ = self._call(
-            after_id=99, max_id=200, collect_side_effect=[batch1, batch2, empty], sync_return=[]
-        )
-        assert err is None
-        assert total == 3
-
-    def test_cursor_advances_to_max_id_of_previous_batch(self):
-        """The second _collect_jobs call receives after_id = max(ids) from the first batch."""
-        batch1 = {"results": [{"id": 101}, {"id": 105}], "count": 2}
-        empty = {"results": [], "count": 0}
-
-        _, mock_collect, _ = self._call(after_id=99, max_id=200, collect_side_effect=[batch1, empty], sync_return=[])
-
-        assert mock_collect.call_count == 2
-        second_call_kwargs = mock_collect.call_args_list[1][1]
-        assert second_call_kwargs["after_id"] == 105  # max id from batch1, not batch1["count"]
+        assert mock_store.call_count == 1
 
 
 @pytest.mark.unit
@@ -1330,3 +1387,322 @@ class TestParseDtNaT:
         """Non-NaT ISO strings are unaffected by the NaT guard."""
         result = _parse_dt("2024-06-01T12:00:00+00:00")
         assert result == datetime(2024, 6, 1, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestBackfillDashboardOrganizationNames:
+    """Tests for backfill_dashboard_organization_names / fill_missing_organization_names."""
+
+    @pytest.fixture
+    def mock_fetch_orgs(self) -> Iterator[MagicMock]:
+        """Patch the AWX DB connection and organization lookup (org 99 does not exist in AWX)."""
+        with (
+            patch("apps.dashboard_reports.tasks.get_db_connection"),
+            patch(
+                "apps.dashboard_reports.tasks.fetch_organizations",
+                return_value=([{"id": 1, "name": "Org A"}, {"id": 2, "name": "Org B"}], 2),
+            ) as mock_fetch,
+        ):
+            yield mock_fetch
+
+    @staticmethod
+    def _job(job_id: int, organization_id: int | None, organization_name: str | None = None) -> JobData:
+        return JobData.objects.create(
+            job_id=job_id,
+            template_name="T",
+            organization_id=organization_id,
+            organization_name=organization_name,
+            started=datetime(2025, 3, 1, tzinfo=UTC),
+            finished=datetime(2025, 3, 1, 0, 5, tzinfo=UTC),
+            elapsed=300,
+        )
+
+    @staticmethod
+    def _names() -> dict[int, str | None]:
+        return dict(JobData.objects.values_list("job_id", "organization_name"))
+
+    def test_runs_without_waiting_for_initial_collection(self, mock_fetch_orgs: MagicMock) -> None:
+        """The backfill does not depend on the initial-collection task (it may have run long ago, or not yet)."""
+        self._job(1, organization_id=1)
+
+        result = backfill_dashboard_organization_names()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 1
+
+    def test_nothing_to_fix_skips_awx_query(self, mock_fetch_orgs: MagicMock) -> None:
+        """When no row is missing a name the AWX DB is not queried."""
+        self._job(1, organization_id=1, organization_name="Org A")
+
+        result = backfill_dashboard_organization_names()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 0
+        mock_fetch_orgs.assert_not_called()
+
+    def test_updates_only_rows_with_existing_organization(self, mock_fetch_orgs: MagicMock) -> None:
+        """Only unnamed rows of existing orgs are filled; other rows are unchanged and counted as unresolved."""
+        self._job(1, organization_id=1)
+        self._job(2, organization_id=2)
+        self._job(3, organization_id=1, organization_name="Synced After Fix")
+        self._job(4, organization_id=None)
+        self._job(5, organization_id=99)  # not found / deleted in AWX
+        self._job(6, organization_id=99)
+
+        result = backfill_dashboard_organization_names()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 2
+        assert result["unresolved_records"] == 2
+        assert result["unresolved_ids"] == [99]
+        assert self._names() == {1: "Org A", 2: "Org B", 3: "Synced After Fix", 4: None, 5: None, 6: None}
+
+    def test_second_run_changes_nothing(self, mock_fetch_orgs: MagicMock) -> None:
+        """Re-running only touches rows that still have no name, so a second run updates nothing."""
+        self._job(1, organization_id=1)
+        self._job(2, organization_id=99)
+        backfill_dashboard_organization_names()
+        names_after_first = self._names()
+
+        result = backfill_dashboard_organization_names()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 0
+        assert result["unresolved_records"] == 1
+        assert self._names() == names_after_first
+
+    def test_processes_rows_in_batches(self, mock_fetch_orgs: MagicMock) -> None:
+        """All rows are updated when they span several batches, including unresolved rows in between."""
+        for job_id in range(1, 8):
+            self._job(job_id, organization_id=99 if job_id == 4 else (1 if job_id % 2 else 2))
+
+        with patch("apps.dashboard_reports.tasks.log_task_execution") as mock_log:
+            result = backfill_dashboard_organization_names(batch_size=2)
+
+        assert result["updated_records"] == 6
+        assert result["unresolved_records"] == 1
+        batch_logs = [c for c in mock_log.call_args_list if c.kwargs["operation"] == "processing"]
+        assert len(batch_logs) == 3
+        names = self._names()
+        assert names[4] is None
+        assert {names[i] for i in (1, 3, 5, 7)} == {"Org A"}
+        assert {names[i] for i in (2, 6)} == {"Org B"}
+
+    def test_numeric_string_batch_size_is_accepted(self, mock_fetch_orgs: MagicMock) -> None:
+        """A numeric string batch_size (e.g. from API task_data) is accepted."""
+        self._job(1, organization_id=1)
+
+        result = backfill_dashboard_organization_names(batch_size="2")
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 1
+
+    def test_ignores_awx_database_kwarg(self, mock_fetch_orgs: MagicMock) -> None:
+        """The obsolete AWX database override does not change the configured alias."""
+        self._job(1, organization_id=1)
+        with patch("apps.dashboard_reports.tasks.get_db_connection") as mock_conn:
+            backfill_dashboard_organization_names(awx_database="awx_other")
+
+        mock_conn.assert_called_once_with("awx")
+
+    @pytest.mark.parametrize("batch_size", [0, -1, "abc", True, 2.9, None])
+    def test_invalid_batch_size_returns_error(self, mock_fetch_orgs: MagicMock, batch_size: Any) -> None:
+        """An invalid batch_size is rejected before any rows are touched."""
+        self._job(1, organization_id=1)
+
+        result = backfill_dashboard_organization_names(batch_size=batch_size)
+
+        assert result["status"] == "error"
+        assert "batch_size" in result["error"]
+        assert JobData.objects.get(job_id=1).organization_name is None
+
+    def test_awx_error_returns_error(self) -> None:
+        """A failing AWX query returns an error result, is logged, and leaves rows unchanged."""
+        self._job(1, organization_id=1)
+        with (
+            patch("apps.dashboard_reports.tasks.get_db_connection"),
+            patch("apps.dashboard_reports.tasks.fetch_organizations", side_effect=RuntimeError("boom")),
+            patch("apps.dashboard_reports.tasks.log_task_execution") as mock_log,
+        ):
+            result = backfill_dashboard_organization_names()
+
+        assert result["status"] == "error"
+        assert "boom" in result["error"]
+        assert mock_log.call_args.kwargs["operation"] == "failed"
+        assert JobData.objects.get(job_id=1).organization_name is None
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestBackfillDashboardJobTypes:
+    def _job(self, job_id: int, job_type: str | None = None) -> JobData:
+        """Create a minimal dashboard job row for backfill tests."""
+        return JobData.objects.create(
+            job_id=job_id,
+            template_name=f"Job {job_id}",
+            elapsed=1,
+            job_type=job_type,
+        )
+
+    @patch("apps.dashboard_reports.tasks._save_telemetry_details")
+    @patch("apps.dashboard_reports.tasks.fetch_job_types_for_ids")
+    @patch("apps.dashboard_reports.tasks.get_db_connection")
+    def test_updates_existing_rows_in_batches(self, mock_connection, mock_fetch, mock_telemetry):
+        """Updates unclassified JobData rows in bounded Controller lookup batches."""
+        self._job(100)
+        self._job(101)
+        self._job(102, job_type="job")
+        mock_fetch.side_effect = [{100: "job"}, {101: "systemjob"}]
+
+        result = backfill_dashboard_job_types(batch_size=1, awx_database="custom_db")
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 2
+        assert result["unresolved_records"] == 0
+        assert JobData.objects.get(job_id=100).job_type == "job"
+        assert JobData.objects.get(job_id=101).job_type == "systemjob"
+        mock_connection.assert_called_once_with("awx")
+        assert mock_fetch.call_args_list[0].args[1] == [100]
+        assert mock_fetch.call_args_list[1].args[1] == [101]
+
+    @patch("apps.dashboard_reports.tasks.fetch_job_types_for_ids", return_value={})
+    @patch("apps.dashboard_reports.tasks.get_db_connection")
+    def test_missing_controller_ids_are_retained_unclassified(self, mock_connection, mock_fetch):
+        """Leaves stored jobs unclassified when Controller no longer has their IDs."""
+        self._job(100)
+
+        result = backfill_dashboard_job_types()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 0
+        assert result["unresolved_records"] == 1
+        assert JobData.objects.get(job_id=100).job_type is None
+
+    @patch("apps.dashboard_reports.tasks.get_db_connection")
+    def test_no_unclassified_rows_skips_controller_connection(self, mock_connection):
+        """Skips the Controller connection when every stored job is already classified."""
+        self._job(100, job_type="job")
+
+        result = backfill_dashboard_job_types()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 0
+        mock_connection.assert_not_called()
+
+    @patch("apps.dashboard_reports.tasks.fetch_job_types_for_ids", side_effect=RuntimeError("Controller unavailable"))
+    @patch("apps.dashboard_reports.tasks.get_db_connection")
+    def test_controller_failure_leaves_rows_for_retry(self, mock_connection, mock_fetch):
+        """Leaves unclassified rows untouched when Controller lookups fail."""
+        self._job(100)
+
+        result = backfill_dashboard_job_types()
+
+        assert result["status"] == "error"
+        assert "Controller unavailable" in result["error"]
+        assert JobData.objects.get(job_id=100).job_type is None
+
+    @patch("apps.dashboard_reports.tasks.get_db_connection")
+    def test_invalid_batch_size_returns_error(self, mock_connection):
+        """Returns an error before connecting when the requested batch size is invalid."""
+        self._job(100)
+
+        result = backfill_dashboard_job_types(batch_size=0)
+
+        assert result["status"] == "error"
+        assert "batch_size" in result["error"]
+        mock_connection.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestRepairDashboardTemplateMetadataLinks:
+    def _job(
+        self, job_id: int, template_id: int | None, metadata: TemplateMetadata | None, name: str = "Deploy"
+    ) -> JobData:
+        """Create a minimal dashboard job row linked to ``metadata``."""
+        return JobData.objects.create(
+            job_id=job_id,
+            template_name=name,
+            template_id=template_id,
+            template_metadata=metadata,
+            elapsed=1,
+        )
+
+    def test_relinks_jobs_to_the_metadata_of_their_own_template(self):
+        """Jobs linked to another template's metadata move to their own; correct links stay as they are."""
+        from apps.dashboard_reports.tasks import repair_dashboard_template_metadata_links
+
+        shared = TemplateMetadata.objects.create(template_id=100, template_name="Deploy")
+        self._job(1, 100, shared)
+        self._job(2, 200, shared)
+        self._job(3, 300, shared)
+        self._job(4, None, shared)
+
+        result = repair_dashboard_template_metadata_links()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 2
+        assert result["created_metadata"] == 2
+        links = {
+            job.job_id: job.template_metadata.template_id for job in JobData.objects.select_related("template_metadata")
+        }
+        assert links == {1: 100, 2: 200, 3: 300, 4: 100}
+        assert TemplateMetadata.objects.get(template_id=100).pk == shared.pk
+
+    def test_created_metadata_uses_newest_job_name(self):
+        """A renamed template's created metadata gets the name of its newest job, not the oldest."""
+        from apps.dashboard_reports.tasks import repair_dashboard_template_metadata_links
+
+        shared = TemplateMetadata.objects.create(template_id=100, template_name="Deploy")
+        self._job(1, 200, shared, name="Old name")
+        self._job(2, 200, shared, name="New name")
+
+        repair_dashboard_template_metadata_links()
+
+        assert TemplateMetadata.objects.get(template_id=200).template_name == "New name"
+
+    def test_second_run_changes_nothing(self):
+        from apps.dashboard_reports.tasks import repair_dashboard_template_metadata_links
+
+        shared = TemplateMetadata.objects.create(template_id=100, template_name="Deploy")
+        self._job(1, 200, shared)
+        repair_dashboard_template_metadata_links()
+
+        result = repair_dashboard_template_metadata_links()
+
+        assert result["status"] == "success"
+        assert result["updated_records"] == 0
+        assert result["created_metadata"] == 0
+        assert TemplateMetadata.objects.count() == 2
+
+    def test_synthetic_metadata_links_are_left_alone(self):
+        from apps.dashboard_reports.tasks import repair_dashboard_template_metadata_links
+
+        placeholder = TemplateMetadata.objects.create(template_id=-1, template_name="Deploy")
+        self._job(1, 100, placeholder)
+
+        result = repair_dashboard_template_metadata_links()
+
+        assert result["updated_records"] == 0
+        assert JobData.objects.get(job_id=1).template_metadata_id == placeholder.pk
+
+    def test_processes_rows_in_batches(self):
+        from apps.dashboard_reports.tasks import repair_dashboard_template_metadata_links
+
+        shared = TemplateMetadata.objects.create(template_id=100, template_name="Deploy")
+        for job_id in range(1, 6):
+            self._job(job_id, 200 + job_id, shared)
+
+        result = repair_dashboard_template_metadata_links(batch_size=2)
+
+        assert result["updated_records"] == 5
+        assert not JobData.objects.exclude(template_id=models.F("template_metadata__template_id")).exists()
+
+    def test_invalid_batch_size_returns_error(self):
+        from apps.dashboard_reports.tasks import repair_dashboard_template_metadata_links
+
+        result = repair_dashboard_template_metadata_links(batch_size=0)
+
+        assert result["status"] == "error"
+        assert "batch_size" in result["error"]

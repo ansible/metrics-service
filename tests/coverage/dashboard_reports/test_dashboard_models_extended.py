@@ -6,13 +6,13 @@ coverage above 80%.  Covers:
   - _get_month_overlap_days helper
   - CommonModel fallback (DAB unavailable path)
   - SubscriptionCostObjectManager.create (singleton upsert)
-  - SubscriptionCost.__str__, daily_subscription_cost multi-month, per_second_subscription_cost
+  - SubscriptionCost.__str__, per_second_subscription_cost
   - TemplateMetadata._lookup_by_id, _lookup_or_create_by_name (all branches),
     _create_with_race_handling (happy path + IntegrityError recovery),
     _apply_time_estimate_defaults
-  - JobData.__str__, last_timestamp (with records), create_or_update_from_awx
+  - JobData.__str__, create_or_update_from_awx
     (create path + update path), _sync_labels, _sync_host_summaries
-  - JobLabel.__str__, JobHostSummary.__str__, JobHostSummary.unique_count
+  - JobLabel.__str__, JobHostSummary.__str__
   - label_ids_to_job_data_ids utility
   - JobDataFilterMethods: organizations, templates, projects, labels with real IDs
 """
@@ -178,92 +178,6 @@ def test_subscription_cost_get_returns_existing():
 
 @pytest.mark.unit
 @pytest.mark.django_db
-def test_daily_subscription_cost_no_args():
-    """daily_subscription_cost with no args returns the default monthly/days value."""
-    from apps.dashboard_reports.models import SubscriptionCost
-
-    SubscriptionCost.objects.all().delete()
-    cost = SubscriptionCost.get()
-    daily = cost.daily_subscription_cost()
-    assert isinstance(daily, decimal.Decimal)
-    assert daily > 0
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_daily_subscription_cost_reversed_start_end():
-    """When start > end, dates are swapped before calculation."""
-    from apps.dashboard_reports.models import SubscriptionCost
-
-    SubscriptionCost.objects.all().delete()
-    cost = SubscriptionCost.get()
-    start = datetime(2024, 1, 31, tzinfo=UTC)
-    end = datetime(2024, 1, 1, tzinfo=UTC)
-    # Should not raise, and should produce valid decimal
-    daily = cost.daily_subscription_cost(start=start, end=end)
-    assert isinstance(daily, decimal.Decimal)
-    assert daily > 0
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_daily_subscription_cost_same_month():
-    """start and end in same month: cost is monthly / days_in_month."""
-    import calendar
-
-    from apps.dashboard_reports.models import SubscriptionCost
-
-    SubscriptionCost.objects.all().delete()
-    cost = SubscriptionCost.objects.create(
-        monthly_subscription_cost=decimal.Decimal("3100.00"),
-        engineer_avg_hourly_rate=decimal.Decimal("60.00"),
-    )
-    start = datetime(2024, 1, 1, tzinfo=UTC)
-    end = datetime(2024, 1, 31, tzinfo=UTC)
-    daily = cost.daily_subscription_cost(start=start, end=end)
-    days = calendar.monthrange(2024, 1)[1]
-    expected = decimal.Decimal("3100.00") / decimal.Decimal(days)
-    assert abs(daily - expected) < decimal.Decimal("0.01")
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_daily_subscription_cost_multi_month():
-    """Multi-month date range iterates correctly and returns a weighted daily cost."""
-    from apps.dashboard_reports.models import SubscriptionCost
-
-    SubscriptionCost.objects.all().delete()
-    cost = SubscriptionCost.objects.create(
-        monthly_subscription_cost=decimal.Decimal("3000.00"),
-        engineer_avg_hourly_rate=decimal.Decimal("60.00"),
-    )
-    start = datetime(2024, 1, 15, tzinfo=UTC)
-    end = datetime(2024, 3, 15, tzinfo=UTC)
-    daily = cost.daily_subscription_cost(start=start, end=end)
-    assert isinstance(daily, decimal.Decimal)
-    assert daily > 0
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_daily_subscription_cost_year_boundary():
-    """Multi-month spanning a year boundary (Dec -> Jan) works correctly."""
-    from apps.dashboard_reports.models import SubscriptionCost
-
-    SubscriptionCost.objects.all().delete()
-    cost = SubscriptionCost.objects.create(
-        monthly_subscription_cost=decimal.Decimal("6000.00"),
-        engineer_avg_hourly_rate=decimal.Decimal("60.00"),
-    )
-    start = datetime(2023, 12, 1, tzinfo=UTC)
-    end = datetime(2024, 2, 28, tzinfo=UTC)
-    daily = cost.daily_subscription_cost(start=start, end=end)
-    assert isinstance(daily, decimal.Decimal)
-    assert daily > 0
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
 def test_per_second_subscription_cost():
     """per_second_subscription_cost returns 0 (quantized) when no jobs exist in the period."""
     from apps.dashboard_reports.models import SubscriptionCost
@@ -335,15 +249,28 @@ def test_lookup_by_id_not_found():
 
 @pytest.mark.unit
 @pytest.mark.django_db
-def test_lookup_or_create_by_name_found_positive_id():
-    """Found record with positive ID is returned unchanged."""
+def test_lookup_or_create_by_name_positive_id_of_other_template_not_reused():
+    """A same-named record with another positive template ID is left alone and a new one is created."""
     from apps.dashboard_reports.models import TemplateMetadata
 
     TemplateMetadata.objects.filter(template_name="existing-pos").delete()
-    TemplateMetadata.objects.create(template_name="existing-pos", template_id=500)
+    existing = TemplateMetadata.objects.create(template_name="existing-pos", template_id=500)
     result = TemplateMetadata._lookup_or_create_by_name("existing-pos", awx_id=600)
-    # Real AWX ID present; no promotion needed since template_id is already positive
-    assert result.template_name == "existing-pos"
+    assert result.pk != existing.pk
+    assert result.template_id == 600
+    existing.refresh_from_db()
+    assert existing.template_id == 500
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_lookup_or_create_by_name_without_id_matches_positive_id_by_name():
+    """Without a Controller ID the name is the only key, so a positive-ID record is returned."""
+    from apps.dashboard_reports.models import TemplateMetadata
+
+    TemplateMetadata.objects.filter(template_name="existing-pos").delete()
+    existing = TemplateMetadata.objects.create(template_name="existing-pos", template_id=500)
+    assert TemplateMetadata._lookup_or_create_by_name("existing-pos", awx_id=None).pk == existing.pk
 
 
 @pytest.mark.unit
@@ -387,6 +314,49 @@ def test_lookup_or_create_by_name_multiple_returns_highest():
     assert result.template_id == 20
 
 
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_lookup_or_create_by_name_multiple_placeholders_with_id_promotes_one():
+    """With a real ID and several same-named placeholders, one is promoted instead of staying negative."""
+    from apps.dashboard_reports.models import TemplateMetadata
+
+    name = "dup-placeholder-tmpl"
+    TemplateMetadata.objects.filter(template_name=name).delete()
+    TemplateMetadata.objects.create(template_name=name, template_id=-10)
+    TemplateMetadata.objects.create(template_name=name, template_id=-11)
+    result = TemplateMetadata._lookup_or_create_by_name(name, awx_id=300)
+    assert result.template_id == 300
+    assert TemplateMetadata.objects.filter(template_id=300).count() == 1
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_lookup_or_create_by_name_with_id_ignores_other_real_ids():
+    """With a real ID, same-named rows of other real templates are not candidates at all; a new row is created."""
+    from apps.dashboard_reports.models import TemplateMetadata
+
+    name = "dup-real-tmpl"
+    TemplateMetadata.objects.filter(template_name=name).delete()
+    TemplateMetadata.objects.create(template_name=name, template_id=10)
+    TemplateMetadata.objects.create(template_name=name, template_id=20)
+    result = TemplateMetadata._lookup_or_create_by_name(name, awx_id=30)
+    assert result.template_id == 30
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_lookup_or_create_by_name_promotion_race_returns_existing_row():
+    """If the row for the real ID already exists, promoting the placeholder returns it instead of raising."""
+    from apps.dashboard_reports.models import TemplateMetadata
+
+    name = "promotion-race-tmpl"
+    TemplateMetadata.objects.filter(template_name=name).delete()
+    TemplateMetadata.objects.create(template_name=name, template_id=-10)
+    winner = TemplateMetadata.objects.create(template_name="promotion-race-winner", template_id=300)
+    result = TemplateMetadata._lookup_or_create_by_name(name, awx_id=300)
+    assert result.pk == winner.pk
+
+
 # ---------------------------------------------------------------------------
 # TemplateMetadata._create_with_race_handling
 # ---------------------------------------------------------------------------
@@ -415,12 +385,31 @@ def test_create_with_race_handling_integrity_error():
 
     name = "race-condition-tmpl"
     TemplateMetadata.objects.filter(template_name=name).delete()
-    existing = TemplateMetadata.objects.create(template_name=name, template_id=444)
+    existing = TemplateMetadata.objects.create(template_name=name, template_id=555)
 
     with patch.object(TemplateMetadata.objects, "create", side_effect=IntegrityError("unique violation")):
         result = TemplateMetadata._create_with_race_handling(name, awx_id=555)
 
     assert result.pk == existing.pk
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_create_with_race_handling_ignores_same_name_row_of_other_template():
+    """The fallback does not return a same-named row that belongs to a different template ID."""
+    from django.db import IntegrityError
+
+    from apps.dashboard_reports.models import TemplateMetadata
+
+    name = "race-other-id-tmpl"
+    TemplateMetadata.objects.filter(template_name=name).delete()
+    TemplateMetadata.objects.create(template_name=name, template_id=444)
+
+    with (
+        patch.object(TemplateMetadata.objects, "create", side_effect=IntegrityError("unique violation")),
+        pytest.raises(IntegrityError),
+    ):
+        TemplateMetadata._create_with_race_handling(name, awx_id=555)
 
 
 @pytest.mark.unit
@@ -518,7 +507,7 @@ def test_apply_time_estimate_defaults_capped_at_maximum():
 
 
 # ---------------------------------------------------------------------------
-# JobData.__str__ and last_timestamp
+# JobData.__str__
 # ---------------------------------------------------------------------------
 
 
@@ -534,20 +523,6 @@ def test_job_data_str():
     s = str(job)
     assert "5001" in s
     assert "str-tmpl" in s
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_job_data_last_timestamp_with_records():
-    """last_timestamp() returns the max awx_modified from JobData records."""
-    from apps.dashboard_reports.models import JobData
-
-    JobData.objects.filter(job_id__in=[6001, 6002]).delete()
-    JobData.create_or_update_from_awx(_make_awx_job(job_id=6001, template_id=600))
-    now = datetime.now(tz=UTC)
-    JobData.create_or_update_from_awx(_make_awx_job(job_id=6002, template_id=601, modified=now))
-    ts = JobData.last_timestamp()
-    assert ts is not None
 
 
 # ---------------------------------------------------------------------------
@@ -857,115 +832,3 @@ def test_filter_methods_labels_with_ids():
     assert qs.filter(job_id=10004).exists()
     qs_none = JobData.objects.labels([9999])
     assert not qs_none.filter(job_id=10004).exists()
-
-
-# ---------------------------------------------------------------------------
-# JobHostSummary.unique_count
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_unique_count_basic():
-    """unique_count returns distinct host count."""
-    from apps.dashboard_reports.models import JobData, JobHostSummary, TemplateMetadata
-
-    TemplateMetadata.objects.filter(template_id=1100).delete()
-    JobData.objects.filter(job_id=11001).delete()
-    hs = [
-        {"id": 5001, "host_id": 601, "host_name": "host-1"},
-        {"id": 5002, "host_id": 602, "host_name": "host-2"},
-    ]
-    JobData.create_or_update_from_awx(
-        _make_awx_job(job_id=11001, template_id=1100, template_name="uc-basic", host_summaries=hs)
-    )
-    count = JobHostSummary.unique_count()
-    assert count >= 2
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_unique_count_deduplicates_by_host_id():
-    """Same host_id across two jobs is counted only once."""
-    from apps.dashboard_reports.models import JobData, JobHostSummary, TemplateMetadata
-
-    TemplateMetadata.objects.filter(template_id__in=[1101, 1102]).delete()
-    JobData.objects.filter(job_id__in=[11010, 11011]).delete()
-    now = datetime.now(tz=UTC)
-    hs_shared = [{"id": 6001, "host_id": 700, "host_name": "shared-host"}]
-    hs_other = [{"id": 6002, "host_id": 700, "host_name": "shared-host"}]
-    JobData.create_or_update_from_awx(
-        _make_awx_job(
-            job_id=11010, template_id=1101, template_name="uc-dedup-a", host_summaries=hs_shared, finished=now
-        )
-    )
-    JobData.create_or_update_from_awx(
-        _make_awx_job(job_id=11011, template_id=1102, template_name="uc-dedup-b", host_summaries=hs_other, finished=now)
-    )
-    count = JobHostSummary.unique_count(
-        start=now - timedelta(minutes=1),
-        end=now + timedelta(minutes=1),
-    )
-    # host_id=700 appears in both jobs but should count as one unique host
-    assert count >= 1
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_unique_count_fallback_to_host_name():
-    """Host with no host_id uses host_name as surrogate."""
-    from apps.dashboard_reports.models import JobData, JobHostSummary, TemplateMetadata
-
-    TemplateMetadata.objects.filter(template_id=1103).delete()
-    JobData.objects.filter(job_id=11012).delete()
-    hs = [{"id": 7001, "host_id": None, "host_name": "name-only-host"}]
-    JobData.create_or_update_from_awx(
-        _make_awx_job(job_id=11012, template_id=1103, template_name="uc-nohost", host_summaries=hs)
-    )
-    count = JobHostSummary.unique_count()
-    assert count >= 1
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_unique_count_with_filter_options():
-    """unique_count respects organization/project/template filter options."""
-    from apps.dashboard_reports.models import JobData, JobHostSummary, TemplateMetadata
-
-    TemplateMetadata.objects.filter(template_id=1104).delete()
-    JobData.objects.filter(job_id=11013).delete()
-    hs = [{"id": 8001, "host_id": 800, "host_name": "filtered-host"}]
-    JobData.create_or_update_from_awx(
-        _make_awx_job(job_id=11013, template_id=1104, template_name="uc-filtered", host_summaries=hs)
-    )
-    count = JobHostSummary.unique_count(options={"organization": [10], "project": [20], "template": [1104]})
-    assert count >= 1
-
-    # Non-matching org returns 0
-    count_none = JobHostSummary.unique_count(options={"organization": [9999]})
-    assert count_none == 0
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
-def test_unique_count_with_label_filter():
-    """unique_count respects label filter option (subquery path)."""
-    from apps.dashboard_reports.models import JobData, JobHostSummary, TemplateMetadata
-
-    TemplateMetadata.objects.filter(template_id=1105).delete()
-    JobData.objects.filter(job_id=11014).delete()
-    hs = [{"id": 9001, "host_id": 901, "host_name": "labelled-host"}]
-    JobData.create_or_update_from_awx(
-        _make_awx_job(
-            job_id=11014,
-            template_id=1105,
-            template_name="uc-label",
-            host_summaries=hs,
-            labels=[333],
-        )
-    )
-    count = JobHostSummary.unique_count(options={"label": [333]})
-    assert count >= 1
-
-    count_none = JobHostSummary.unique_count(options={"label": [9999]})
-    assert count_none == 0

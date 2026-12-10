@@ -107,7 +107,9 @@ def job_data(template_metadata):
 
     All filters (date, organization, template, project, labels) return job_id 1 and 2.
     """
-    now = get_now()
+    # Use UTC midnight as the offset anchor so paired jobs stay on the same day
+    # regardless of the time at which the test runs.
+    now = get_now().replace(hour=0, minute=0, second=0, microsecond=0)
 
     # Job data configuration: (job_id, template_idx, org_id, proj_id, proj_name, status, time_offset, elapsed, num_hosts, user_id, username)
     job_configs = [
@@ -156,6 +158,7 @@ def job_data(template_metadata):
                 project_id=proj_id,
                 project_name=proj_name,
                 organization_id=org_id,
+                job_type="job",
                 status=status,
                 started=now - offset - datetime.timedelta(minutes=10),
                 finished=now - offset,
@@ -188,6 +191,38 @@ def job_data(template_metadata):
     JobHostSummary.objects.bulk_create(summaries)
 
     return created_jobs
+
+
+@pytest.fixture
+def period_window_jobs(template_metadata):
+    """
+    Jobs that pin the default report window to exactly last_30_days.
+
+    job_id 5: Template A, finished 20 days ago (inside last_30_days, outside last_14_days)
+    job_id 6: Template A, finished 45 days ago (outside last_30_days, inside last_60_days)
+    """
+    now = get_now()
+    tmpl = template_metadata[0]
+    jobs = [
+        JobData(
+            job_id=job_id,
+            template_name=tmpl.template_name,
+            template_id=tmpl.template_id,
+            project_id=10,
+            project_name="Project A",
+            organization_id=1,
+            status=JobStatusChoices.SUCCESSFUL,
+            started=now - datetime.timedelta(days=days_ago, minutes=10),
+            finished=now - datetime.timedelta(days=days_ago),
+            elapsed=60,
+            num_hosts=1,
+            launched_by_id=1,
+            launched_by_username="test_user",
+            template_metadata=tmpl,
+        )
+        for job_id, days_ago in ((5, 20), (6, 45))
+    ]
+    return JobData.objects.bulk_create(jobs)
 
 
 # =============================================================================
@@ -526,6 +561,51 @@ class TestReportViewData:
                     f"Expected {key}='{value}' in result {i}, got '{data['results'][i][key]}'"
                 )
 
+    def test_job_type_defaults_to_job_and_can_select_other_types(self, job_data, template_metadata, admin_client):
+        """Uses ordinary jobs by default and returns other types when explicitly requested."""
+        now = get_now()
+        management_template = TemplateMetadata.objects.create(
+            template_id=900,
+            template_name="Cleanup Activity Stream",
+            time_taken_manually_execute_minutes=240,
+            time_taken_create_automation_minutes=40,
+        )
+        JobData.objects.create(
+            job_id=500,
+            template_name=management_template.template_name,
+            template_id=management_template.template_id,
+            project_id=10,
+            project_name="Project A",
+            organization_id=1,
+            job_type="systemjob",
+            status=JobStatusChoices.SUCCESSFUL,
+            started=now - datetime.timedelta(minutes=2),
+            finished=now - datetime.timedelta(minutes=1),
+            elapsed=60,
+            num_hosts=1,
+            template_metadata=management_template,
+        )
+        url = reverse("v1:report-list")
+        query = build_recent_query()
+
+        default_response = admin_client.get(url, data=query)
+        assert default_response.status_code == 200
+        default_template = next(row for row in default_response.data["results"] if row["template_name"] == "Template A")
+        assert default_template["runs"] == 2
+
+        system_response = admin_client.get(url, data={**query, "job_type": "systemjob"})
+        assert system_response.status_code == 200
+        assert len(system_response.data["results"]) == 1
+        assert system_response.data["results"][0]["runs"] == 1
+        assert system_response.data["results"][0]["template_name"] == "Cleanup Activity Stream"
+
+        details_response = admin_client.get(
+            reverse("v1:report-details"),
+            data={**query, "job_type": "systemjob"},
+        )
+        assert details_response.status_code == 200
+        assert sum(item["value"] for item in details_response.data["job_chart"]["items"]) == 1
+
     @pytest.mark.parametrize("query, expected_data", TEST_REPORT_VIEW_DETAIL_CASES)
     def test_report_view_details(self, job_data, query, expected_data, admin_client):
         """Test report details endpoint with various filters."""
@@ -619,15 +699,39 @@ class TestDashboardReportViewSetEndpoints:
 
     """Unit tests for DashboardReportViewSet list and details endpoints."""
 
-    def test_list_missing_period_returns_400(self, admin_client):
-        response = admin_client.get(reverse("v1:report-list"))
-        assert response.status_code == 400
+    @pytest.mark.parametrize("url_name", ["v1:report-list", "v1:report-details"])
+    def test_missing_period_defaults_to_last_30_days(self, job_data, period_window_jobs, admin_client, url_name):
+        """List and details without period return the same data as last_30_days, not last_14_days or last_60_days."""
+        url = reverse(url_name)
+        response = admin_client.get(url)
+        responses = {
+            period: admin_client.get(url, {"period": period})
+            for period in ("last_14_days", "last_30_days", "last_60_days")
+        }
 
-    def test_details_missing_period_returns_400(self, admin_client):
-        response = admin_client.get(reverse("v1:report-details"))
-        assert response.status_code == 400
+        assert response.status_code == 200
+        assert response.data == responses["last_30_days"].data
+        # The 20-day-old job is excluded by last_14_days and the 45-day-old job is included by last_60_days,
+        # so a match with last_30_days alone pins the default window.
+        assert response.data != responses["last_14_days"].data
+        assert response.data != responses["last_60_days"].data
+
+    def test_empty_period_defaults_to_last_30_days(self, job_data, period_window_jobs, admin_client):
+        """An empty period query param is treated as missing and defaults to last_30_days."""
+        url = reverse("v1:report-list")
+        response = admin_client.get(url, {"period": ""})
+        assert response.status_code == 200
+        assert response.data == admin_client.get(url, {"period": "last_30_days"}).data
+
+    def test_explicit_period_is_not_replaced_by_default(self, job_data, period_window_jobs, admin_client):
+        """An explicit period is used as given instead of the last_30_days default."""
+        url = reverse("v1:report-list")
+        response = admin_client.get(url, {"period": "last_7_days"})
+        assert response.status_code == 200
+        assert response.data != admin_client.get(url).data
 
     def test_details_invalid_period_returns_400(self, admin_client):
+        """Details with an unknown period returns 400."""
         response = admin_client.get(
             reverse("v1:report-details"),
             data={"period": "invalid_period", "tz": "UTC"},
@@ -852,6 +956,7 @@ class TestDashboardReportViewSetEndpoints:
                     project_id=10,
                     project_name="Project A",
                     organization_id=1,
+                    job_type="job",
                     status=JobStatusChoices.SUCCESSFUL,
                     started=now - datetime.timedelta(minutes=15),
                     finished=now - datetime.timedelta(minutes=10),
@@ -868,6 +973,7 @@ class TestDashboardReportViewSetEndpoints:
                     project_id=10,
                     project_name="Project A",
                     organization_id=1,
+                    job_type="job",
                     status=JobStatusChoices.SUCCESSFUL,
                     started=now - datetime.timedelta(minutes=5),
                     finished=now,
@@ -967,6 +1073,7 @@ class TestDashboardReportViewSetEndpoints:
             template_name="orphan-template",
             template_id=None,
             organization_id=1,
+            job_type="job",
             status=JobStatusChoices.SUCCESSFUL,
             started=now - datetime.timedelta(minutes=15),
             finished=now - datetime.timedelta(minutes=10),
@@ -1215,6 +1322,7 @@ class TestReportViewLabelIds:
             template_name="Template A",
             template_id=template_metadata[0].template_id,
             organization_id=1,
+            job_type="job",
             status=JobStatusChoices.SUCCESSFUL,
             started=now - datetime.timedelta(days=30, minutes=10),
             finished=now - datetime.timedelta(days=30),
