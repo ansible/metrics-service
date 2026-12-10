@@ -4,6 +4,8 @@
 # read-only for cross-fork PRs).
 name: PR Review Trigger
 
+permissions: {}
+
 on:
   pull_request_review:
     types: [submitted]
