@@ -1,6 +1,6 @@
 """Tests for the daily dashboard data reconciliation (daily_reconcile_dashboard_data)."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
@@ -202,6 +202,27 @@ def run(**kwargs):
     return daily_reconcile_dashboard_data(date=DAY.isoformat(), **kwargs)
 
 
+@contextmanager
+def stale_host_summary_rows(**overrides):
+    """
+    Override methods of the host summary querysets that ``clear_stale_rows`` reads and deletes.
+
+    Only querysets filtered by ``job_data__job_id__in`` are changed; each override gets the queryset and returns the
+    replacement method.
+    """
+    manager_filter = JobHostSummary.objects.filter
+
+    def filter_(*args, **kwargs):
+        queryset = manager_filter(*args, **kwargs)
+        if "job_data__job_id__in" in kwargs:
+            for name, override in overrides.items():
+                setattr(queryset, name, override(queryset))
+        return queryset
+
+    with patch.object(JobHostSummary.objects, "filter", side_effect=filter_):
+        yield
+
+
 @pytest.mark.unit
 class TestDayHelpers:
     def test_previous_utc_day(self):
@@ -244,8 +265,11 @@ class TestComparison:
         local = {1: at(1), 3: at(5), 4: at(1)}
         assert compare_jobs(controller, local) == ([2, 3], [4])
 
-    def test_count_mismatches_only_consider_controller_jobs(self):
-        assert mismatched_count_jobs({1: 2, 2: 3, 3: 1}, {1: 2, 2: 1, 4: 5}) == [2, 3]
+    def test_count_mismatches_treat_missing_controller_counts_as_zero(self):
+        assert mismatched_count_jobs({1: 2, 2: 3, 3: 1}, {1: 2, 2: 1, 4: 5}, set()) == [2, 3, 4]
+
+    def test_count_mismatches_skip_extra_local_jobs(self):
+        assert mismatched_count_jobs({1: 2}, {1: 2, 4: 5, 5: 1}, {4}) == [5]
 
 
 def fake_connection(rows):
@@ -463,6 +487,342 @@ class TestDailyReconcile:
 
         assert result["repaired_host_summary_jobs"] == 1
         assert list(JobHostSummary.objects.filter(job_data=job).values_list("host_summary_id", flat=True)) == [1001]
+
+    def test_host_summaries_of_jobs_without_controller_host_summaries_are_removed(self, controller):
+        """A job whose host summaries were deleted on the Controller after the hourly hook stored it."""
+        controller.add_job(1, at(12))
+        store(1, at(12), hosts=2)
+        in_sync(controller, 2, at(12), hosts=1)
+
+        result = run()
+        rerun = run()
+
+        assert (result["mismatched_minutes"], result["missing_jobs"]) == (0, 0)
+        assert (result["mismatched_host_summary_jobs"], result["repaired_host_summary_jobs"]) == (1, 1)
+        assert not JobHostSummary.objects.filter(job_data__job_id=1).exists()
+        assert JobHostSummary.objects.filter(job_data__job_id=2).count() == 1
+        assert (rerun["mismatched_host_summary_jobs"], rerun["repaired_host_summary_jobs"]) == (0, 0)
+
+    def test_stale_host_summaries_are_removed_and_others_re_synced_in_one_run(self, controller):
+        controller.add_job(1, at(12))
+        store(1, at(12), hosts=1)
+        controller.add_job(2, at(12), hosts=2)
+        store(2, at(12), hosts=1)
+
+        result = run()
+
+        assert (result["mismatched_host_summary_jobs"], result["repaired_host_summary_jobs"]) == (2, 2)
+        assert not JobHostSummary.objects.filter(job_data__job_id=1).exists()
+        assert JobHostSummary.objects.filter(job_data__job_id=2).count() == 2
+
+    def test_stale_and_extra_jobs_in_the_same_run(self, controller):
+        """An extra local job does not stop the comparison of the other stored jobs."""
+        controller.add_job(1, at(3))
+        store(1, at(3), hosts=1, labels=(4,))
+        store(2, at(3, 30), hosts=1, labels=(5,))  # deleted on the Controller
+
+        result = run()
+
+        assert result["extra_local_jobs"] == [2]
+        assert (result["repaired_host_summary_jobs"], result["repaired_label_jobs"]) == (1, 1)
+        assert not JobHostSummary.objects.filter(job_data__job_id=1).exists()
+        assert job_labels(1) == []
+        assert JobHostSummary.objects.filter(job_data__job_id=2).count() == 1
+        assert job_labels(2) == [5]
+
+    def test_job_deleted_on_the_controller_during_the_run_keeps_its_rows(self, controller):
+        """Deleted after the job reconciliation: no rows there either; the next run reports it as an extra job."""
+        controller.add_job(1, at(3))
+        store(1, at(3), hosts=2, labels=(4,))
+        counts = controller.host_summary_counts
+
+        def deleted_meanwhile(*args):
+            del controller.jobs[1]
+            return counts(*args)
+
+        with (
+            patch.object(reconcile, "controller_host_summary_counts", side_effect=deleted_meanwhile),
+            patch.object(reconcile.logger, "warning") as warning,
+        ):
+            result = run()
+        rerun = run()
+
+        assert result["reconcile_status"] == "completed"
+        not_confirmed = [call.args for call in warning.call_args_list if "same finish minute" in call.args[0]]
+        assert [(args[4], args[-1]) for args in not_confirmed] == [("host summaries", [1]), ("labels", [1])]
+        assert (result["mismatched_host_summary_jobs"], result["repaired_host_summary_jobs"]) == (1, 0)
+        assert (result["mismatched_label_jobs"], result["repaired_label_jobs"]) == (1, 0)
+        assert JobHostSummary.objects.filter(job_data__job_id=1).count() == 2
+        assert job_labels(1) == [4]
+        assert rerun["extra_local_jobs"] == [1]
+        assert (rerun["mismatched_host_summary_jobs"], rerun["mismatched_label_jobs"]) == (0, 0)
+
+    def test_unconfirmed_jobs_are_logged_per_batch_before_a_later_batch_fails(self, controller):
+        for job_id in (1, 2):
+            controller.add_job(job_id, at(3))
+            store(job_id, at(3), hosts=1)
+        counts = controller.host_summary_counts
+        recheck = reconcile.still_on_controller
+
+        def job_1_deleted_meanwhile(*args):
+            result = counts(*args)
+            del controller.jobs[1]
+            return result
+
+        def fail_second_batch(db_connection, since, until, job_ids):
+            if job_ids == [2]:
+                raise RuntimeError("Controller unavailable")
+            return recheck(db_connection, since, until, job_ids)
+
+        with (
+            patch.object(reconcile, "REPAIR_BATCH_SIZE", 1),
+            patch.object(reconcile, "controller_host_summary_counts", side_effect=job_1_deleted_meanwhile),
+            patch.object(reconcile, "still_on_controller", side_effect=fail_second_batch),
+            patch.object(reconcile.logger, "warning") as warning,
+        ):
+            result = run()
+
+        assert result["reconcile_status"] == "failed"
+        not_confirmed = [call.args for call in warning.call_args_list if "same finish minute" in call.args[0]]
+        assert [(args[4], args[-1]) for args in not_confirmed] == [("host summaries", [1])]
+        assert JobHostSummary.objects.filter(job_data__job_id=1).count() == 1
+
+    def test_failed_delete_counts_and_logs_only_jobs_with_local_rows(self, controller):
+        """Job 2 lost its local rows after the count: a failed delete of the batch does not count it."""
+        controller.add_job(1, at(3))
+        store(1, at(3), hosts=1)
+        controller.add_job(2, at(3))
+        store(2, at(3))
+
+        def fail(queryset):
+            return MagicMock(side_effect=RuntimeError("boom"))
+
+        with (
+            patch.object(reconcile, "local_host_summary_counts", return_value={1: 1, 2: 1}),
+            stale_host_summary_rows(delete=fail),
+            patch.object(reconcile.logger, "exception") as exception,
+        ):
+            result = run()
+
+        assert result["reconcile_status"] == "failed"
+        assert (result["repaired_host_summary_jobs"], result["failed_host_summary_jobs"]) == (0, 1)
+        assert JobHostSummary.objects.filter(job_data__job_id=1).count() == 1
+        clearing = [call.args for call in exception.call_args_list if "error clearing" in call.args[0]]
+        assert [args[2:] for args in clearing] == [("host summaries", 1, [1])]
+
+    def test_unreadable_rows_count_all_confirmed_jobs_of_the_batch_as_failed(self, controller):
+        controller.add_job(1, at(3))
+        store(1, at(3), hosts=1)
+        controller.add_job(2, at(3))
+        store(2, at(3))
+
+        def fail(queryset):
+            return MagicMock(side_effect=RuntimeError("boom"))
+
+        with (
+            patch.object(reconcile, "local_host_summary_counts", return_value={1: 1, 2: 1}),
+            stale_host_summary_rows(values_list=fail),
+            patch.object(reconcile.logger, "exception") as exception,
+        ):
+            result = run()
+
+        assert result["reconcile_status"] == "failed"
+        assert (result["repaired_host_summary_jobs"], result["failed_host_summary_jobs"]) == (0, 2)
+        assert JobHostSummary.objects.filter(job_data__job_id=1).count() == 1
+        clearing = [call.args for call in exception.call_args_list if "error clearing" in call.args[0]]
+        assert [args[2:] for args in clearing] == [("host summaries", 2, [1, 2])]
+
+    def test_job_with_labels_deleted_on_the_controller_before_the_label_fetch_keeps_its_labels(self, controller):
+        """Counted with labels, so it is re-synced, not cleared: an empty fetch must not delete its labels."""
+        controller.add_job(1, at(3), labels=(4, 5))
+        store(1, at(3), labels=(4,))
+        counts = controller.label_counts
+
+        def deleted_meanwhile(*args):
+            result = counts(*args)
+            del controller.jobs[1]
+            del controller.labels[1]
+            return result
+
+        with (
+            patch.object(reconcile, "controller_label_counts", side_effect=deleted_meanwhile),
+            patch.object(reconcile.logger, "warning") as warning,
+        ):
+            result = run()
+
+        assert result["reconcile_status"] == "completed"
+        assert (result["mismatched_label_jobs"], result["repaired_label_jobs"], result["failed_label_jobs"]) == (
+            1,
+            0,
+            0,
+        )
+        assert job_labels(1) == [4]
+        assert any("none when fetched" in call.args[0] and call.args[-1] == [1] for call in warning.call_args_list)
+
+    def test_job_with_host_summaries_deleted_on_the_controller_before_the_fetch_keeps_them(self, controller):
+        """Counted with host summaries, so it is re-synced, not cleared: an empty fetch must not delete them."""
+        controller.add_job(1, at(3), hosts=2)
+        store(1, at(3), hosts=1)
+        in_sync(controller, 2, at(3), hosts=1)
+        JobHostSummary.objects.filter(job_data__job_id=2).delete()
+        counts = controller.host_summary_counts
+
+        def deleted_meanwhile(*args):
+            result = counts(*args)
+            del controller.jobs[1]
+            del controller.summaries[1]
+            return result
+
+        with (
+            patch.object(reconcile, "controller_host_summary_counts", side_effect=deleted_meanwhile),
+            patch.object(reconcile.logger, "warning") as warning,
+        ):
+            result = run()
+
+        assert result["reconcile_status"] == "completed"
+        assert (result["mismatched_host_summary_jobs"], result["repaired_host_summary_jobs"]) == (2, 1)
+        assert JobHostSummary.objects.filter(job_data__job_id=1).count() == 1
+        assert any("none when fetched" in call.args[0] and call.args[-1] == [1] for call in warning.call_args_list)
+        assert JobHostSummary.objects.filter(job_data__job_id=2).count() == 1
+
+    def test_labels_are_cleared_before_any_label_fetch(self, controller):
+        """Cleared jobs are deleted right after the re-check, not after the re-sync fetches."""
+        controller.add_job(1, at(3), labels=(4,))
+        store(1, at(3))
+        controller.add_job(2, at(3))
+        store(2, at(3), labels=(5,))
+        fetch = controller.fetch_labels
+
+        def labels_of_2_already_deleted(*args):
+            assert job_labels(2) == []
+            return fetch(*args)
+
+        with patch.object(reconcile, "_fetch_labels", side_effect=labels_of_2_already_deleted):
+            result = run()
+
+        assert (result["repaired_label_jobs"], result["failed_label_jobs"]) == (2, 0)
+        assert (job_labels(1), job_labels(2)) == ([4], [])
+
+    def test_cleared_label_jobs_count_only_jobs_with_local_labels(self, controller):
+        """Labels deleted locally between the count and the clear: nothing to repair."""
+        controller.add_job(1, at(3))
+        store(1, at(3))
+
+        with patch.object(reconcile, "local_label_counts", return_value={1: 1}):
+            result = run()
+
+        assert (result["mismatched_label_jobs"], result["repaired_label_jobs"], result["failed_label_jobs"]) == (
+            1,
+            0,
+            0,
+        )
+
+    def test_each_batch_is_re_checked_right_before_its_delete(self, controller):
+        """No Controller query between the re-check of a batch and its delete, also with several batches."""
+        for job_id in (1, 2):
+            controller.add_job(job_id, at(3))
+            store(job_id, at(3), hosts=1)
+        calls = []
+
+        def record_delete(queryset):
+            delete = queryset.delete
+
+            def recorded_delete():
+                calls.append(("delete", sorted(queryset.values_list("job_data__job_id", flat=True))))
+                return delete()
+
+            return recorded_delete
+
+        controller_calls = {
+            "controller_minute_aggregate": controller.minute_aggregate,
+            "controller_job_minutes": controller.job_minutes,
+            "controller_host_summary_counts": controller.host_summary_counts,
+            "controller_label_counts": controller.label_counts,
+            "_fetch_host_summaries": controller.fetch_host_summaries,
+            "_fetch_labels": controller.fetch_labels,
+            "unified_jobs_dashboard": controller.unified_jobs_dashboard,
+        }
+
+        def recorded(name, function):
+            def call(*args, **kwargs):
+                calls.append(name)
+                return function(*args, **kwargs)
+
+            return call
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(reconcile, "REPAIR_BATCH_SIZE", 1))
+            stack.enter_context(stale_host_summary_rows(delete=record_delete))
+            for name, function in controller_calls.items():
+                stack.enter_context(patch.object(reconcile, name, side_effect=recorded(name, function)))
+            result = run()
+
+        assert (result["mismatched_host_summary_jobs"], result["repaired_host_summary_jobs"]) == (2, 2)
+        assert calls == [
+            "controller_minute_aggregate",
+            "controller_host_summary_counts",
+            "controller_job_minutes",
+            ("delete", [1]),
+            "controller_job_minutes",
+            ("delete", [2]),
+            "controller_label_counts",
+        ]
+        assert not JobHostSummary.objects.exists()
+
+    def test_jobs_without_controller_rows_are_cleared_without_fetching(self, controller):
+        controller.add_job(1, at(3))
+        store(1, at(3), hosts=1, labels=(4,))
+
+        with (
+            patch.object(reconcile, "_fetch_host_summaries") as fetch_summaries,
+            patch.object(reconcile, "_fetch_labels") as fetch_labels,
+        ):
+            result = run()
+
+        assert (result["repaired_host_summary_jobs"], result["repaired_label_jobs"]) == (1, 1)
+        fetch_summaries.assert_not_called()
+        fetch_labels.assert_not_called()
+
+    def test_failed_host_summary_delete_fails_and_labels_are_still_repaired(self, controller):
+        controller.add_job(1, at(3))
+        store(1, at(3), hosts=1)
+        controller.add_job(2, at(4), labels=(4,))
+        store(2, at(4))
+
+        def fail(queryset):
+            return MagicMock(side_effect=RuntimeError("boom"))
+
+        with stale_host_summary_rows(delete=fail):
+            result = run()
+
+        assert result["reconcile_status"] == "failed"
+        assert (result["repaired_host_summary_jobs"], result["failed_host_summary_jobs"]) == (0, 1)
+        assert result["repaired_label_jobs"] == 1
+        assert JobHostSummary.objects.filter(job_data__job_id=1).count() == 1
+        assert job_labels(2) == [4]
+
+    def test_cleared_host_summary_jobs_are_reported_when_the_re_sync_fails(self, controller):
+        controller.add_job(1, at(3))
+        store(1, at(3), hosts=1)
+        controller.add_job(2, at(4), hosts=2)
+        store(2, at(4), hosts=1)
+
+        with patch.object(reconcile, "sync_dashboard_host_summaries", side_effect=RuntimeError("boom")):
+            result = run()
+
+        assert result["reconcile_status"] == "failed"
+        assert result["repaired_host_summary_jobs"] == 1
+        assert not JobHostSummary.objects.filter(job_data__job_id=1).exists()
+
+    def test_still_on_controller_requires_a_stored_job_in_the_same_minute(self, controller):
+        in_sync(controller, 1, at(3))
+        controller.add_job(2, at(4))
+        store(2, at(5))  # other minute on the Controller
+        store(3, at(6))  # deleted on the Controller
+        controller.add_job(4, at(7))  # not stored
+
+        assert reconcile.still_on_controller(None, SINCE, UNTIL, [1, 2, 3, 4]) == {1}
+        assert reconcile.still_on_controller(None, SINCE, UNTIL, [4]) == set()
 
     def test_repeated_run_does_nothing(self, controller):
         in_sync(controller, 1, at(1))
@@ -926,15 +1286,60 @@ class TestDailyReconcile:
         assert job_labels(1) == [4, 5]
         assert (rerun["mismatched_label_jobs"], rerun["repaired_label_jobs"]) == (0, 0)
 
-    def test_labels_of_jobs_without_controller_labels_are_left(self, controller):
-        """Like host summaries, only jobs with labels on the Controller are compared."""
+    def test_labels_of_jobs_without_controller_labels_are_removed(self, controller):
+        """A job whose labels were all removed on the Controller after the hourly hook stored it."""
         controller.add_job(1, at(1))
-        store(1, at(1), labels=(3,))
+        store(1, at(1), labels=(3, 5))
+        in_sync(controller, 2, at(1), labels=(4,))
 
         result = run()
+        rerun = run()
 
-        assert result["mismatched_label_jobs"] == 0
-        assert job_labels(1) == [3]
+        assert (result["mismatched_minutes"], result["missing_jobs"]) == (0, 0)
+        assert (result["mismatched_label_jobs"], result["repaired_label_jobs"]) == (1, 1)
+        assert (job_labels(1), job_labels(2)) == ([], [4])
+        assert (rerun["mismatched_label_jobs"], rerun["repaired_label_jobs"]) == (0, 0)
+
+    def test_extra_local_jobs_keep_their_host_summaries_and_labels(self, controller):
+        """Jobs not on the Controller for that day are only reported, their rows are not compared."""
+        in_sync(controller, 1, at(1), hosts=1, labels=(4,))
+        store(2, at(1, 30), hosts=2, labels=(5, 6))  # deleted on the Controller
+        store(3, at(2), hosts=1, labels=(7,))  # finished on another day on the Controller
+        controller.add_job(3, UNTIL + timedelta(hours=1), hosts=1, labels=(7,))
+
+        with patch.object(reconcile, "still_on_controller") as recheck:
+            result = run()
+
+        recheck.assert_not_called()
+        assert (result["extra_local_job_count"], result["extra_local_jobs"]) == (2, [2, 3])
+        assert (result["mismatched_host_summary_jobs"], result["mismatched_label_jobs"]) == (0, 0)
+        assert JobHostSummary.objects.filter(job_data__job_id=2).count() == 2
+        assert JobHostSummary.objects.filter(job_data__job_id=3).count() == 1
+        assert (job_labels(2), job_labels(3)) == ([5, 6], [7])
+
+    def test_no_extra_writes_on_a_day_without_stale_rows(self, controller):
+        in_sync(controller, 1, at(1), hosts=2, labels=(4,))
+        in_sync(controller, 2, at(2))
+        modified = dict(JobData.objects.values_list("job_id", "modified"))
+        summaries = sorted(JobHostSummary.objects.values_list("pk", "modified"))
+        labels = sorted(JobLabel.objects.values_list("pk", flat=True))
+
+        with (
+            patch.object(reconcile, "_fetch_host_summaries") as fetch_summaries,
+            patch.object(reconcile, "_fetch_labels") as fetch_labels,
+            patch.object(reconcile, "still_on_controller") as recheck,
+        ):
+            result = run()
+
+        assert (result["mismatched_host_summary_jobs"], result["mismatched_label_jobs"]) == (0, 0)
+        fetch_summaries.assert_not_called()
+        fetch_labels.assert_not_called()
+        recheck.assert_not_called()
+        reconcile.controller_job_minutes.assert_not_called()
+        reconcile.get_db_connection.return_value.cursor.assert_not_called()
+        assert dict(JobData.objects.values_list("job_id", "modified")) == modified
+        assert sorted(JobHostSummary.objects.values_list("pk", "modified")) == summaries
+        assert sorted(JobLabel.objects.values_list("pk", flat=True)) == labels
 
     def test_labels_are_not_repaired_for_jobs_that_are_not_stored(self, controller):
         controller.add_job(1, at(1), labels=(4,))
