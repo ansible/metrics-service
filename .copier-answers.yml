@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
-_commit: f42e0f8
+_commit: 282cb00
 _src_path: https://github.com/ansible/platform-service-framework.git
 app_name: ''
 apps:
