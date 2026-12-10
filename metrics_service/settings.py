@@ -311,7 +311,7 @@ if (env_settings := Path(apps_settings_dir / f"{environment}.py")).exists():
 
 # load local dev settings if exists
 if (dev_file := Path(BASE_DIR / "settings.local.py")).exists():
-    DYNACONF.load_file(dev_file)
+    DYNACONF.load_file(dev_file, run_hooks=False)
 
 # DAB default and DAB conditionals that needs to load after project and app settings.
 load_dab_settings(DYNACONF)
@@ -334,7 +334,6 @@ if not DYNACONF.get("IS_RUNNING_TESTS") and DYNACONF.get("DEBUG"):
         DYNACONF.set("DEBUG_TOOLBAR_CONFIG", {"SHOW_TOOLBAR_CALLBACK": lambda request: True})
 
 # This executes the hooks deferred from application settings to execute later.
-# TODO(rochacbruno): Move this internally to DAB as a helper method.
 execute_instance_hooks(
     DYNACONF,  # type: ignore
     "post",
