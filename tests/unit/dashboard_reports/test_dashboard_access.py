@@ -40,9 +40,7 @@ def _view_only_role(name: str = "Dashboard Viewer") -> RoleDefinition:
 @pytest.mark.django_db
 class TestGetDashboardAccess:
     def test_superuser_gets_full_access(self):
-        admin = User.objects.create_superuser(
-            username="dash-admin", email="dash-admin@example.com", password="pw"
-        )
+        admin = User.objects.create_superuser(username="dash-admin", email="dash-admin@example.com", password="pw")
         access = get_dashboard_access(admin, is_system_admin_or_auditor=True)
         assert (access.view_scope, access.change_scope, access.organizations) == (ALL, ALL, ())
         assert access.can_view_dashboard

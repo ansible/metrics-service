@@ -70,15 +70,9 @@ def get_dashboard_access(user, *, is_system_admin_or_auditor: bool) -> Dashboard
     # able to open the dashboard they edit.
     view_all = view_all or change_all
 
-    view_ids = (
-        set()
-        if view_all
-        else set(Organization.access_qs(user, VIEW_PERMISSION).values_list("id", flat=True))
-    )
+    view_ids = set() if view_all else set(Organization.access_qs(user, VIEW_PERMISSION).values_list("id", flat=True))
     change_ids = (
-        set()
-        if change_all
-        else set(Organization.access_qs(user, CHANGE_PERMISSION).values_list("id", flat=True))
+        set() if change_all else set(Organization.access_qs(user, CHANGE_PERMISSION).values_list("id", flat=True))
     )
     view_ids |= change_ids
 
@@ -93,8 +87,6 @@ def get_dashboard_access(user, *, is_system_admin_or_auditor: bool) -> Dashboard
     listed = view_ids if change_all else (change_ids if view_all else view_ids)
     organizations = tuple(
         {"id": org_id, "name": name, "can_change": change_all or org_id in change_ids}
-        for org_id, name in Organization.objects.filter(pk__in=listed)
-        .order_by("name", "id")
-        .values_list("id", "name")
+        for org_id, name in Organization.objects.filter(pk__in=listed).order_by("name", "id").values_list("id", "name")
     )
     return DashboardAccess(view_scope, change_scope, organizations)
