@@ -30,7 +30,7 @@ jobs:
       lookup: ${{ steps.resolve.outputs.lookup }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: resolve
         with:
           script: |
@@ -80,7 +80,7 @@ jobs:
           private-key: ${{ secrets.ANSIBLE_ORG_MEMBERS_READ_ONLY_APP_PRIVATE_KEY }}
           owner: ansible
           permission-members: read
-      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         if: needs.resolve-pr.outputs.lookup != ''
         id: membership
         env:
@@ -95,7 +95,7 @@ jobs:
               if (e.status === 404) return false;
               throw e;
             }
-      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: labeler
         env:
           PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
