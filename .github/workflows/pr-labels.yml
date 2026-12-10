@@ -13,19 +13,13 @@ on:
     workflows: ["PR checks", "Pytest tests", "SonarCloud Static Scans (PR)", "PR Review Trigger", "Framework Validation"]
     types: [completed]
 
-permissions:
-  actions: read
-  contents: read
-  issues: write
-  pull-requests: write
-  checks: read
+permissions: {}
 
 jobs:
   resolve-pr:
     permissions:
       actions: read
       pull-requests: read
-      contents: read
     if: >-
       github.repository == 'ansible/metrics-service'
       && (github.event_name != 'check_suite' || github.event.check_suite.app.slug != 'github-actions')
@@ -67,6 +61,10 @@ jobs:
               core.setOutput('lookup', pr.user.login);
             }
   label:
+    permissions:
+      issues: write
+      pull-requests: write
+      checks: read
     needs: resolve-pr
     if: needs.resolve-pr.outputs.number != ''
     concurrency:
