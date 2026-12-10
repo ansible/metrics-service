@@ -370,7 +370,7 @@ Cleanup only selects terminal Task rows, so it does not delete in-progress
 tasks or their running executions. When an eligible Task is deleted, scheduled
 cleanup deletes its related TaskExecution rows by default as part of task-history
 retention (and the Task foreign key cascades them when `include_executions=False`).
-Pipeline records are independent: their execution references use `SET_NULL`, so
+Collected data is independent: its execution references use `SET_NULL`, so
 hourly collections, daily summaries, and anonymized payloads survive execution
 history cleanup, but the deleted execution row is no longer available for audit.
 
