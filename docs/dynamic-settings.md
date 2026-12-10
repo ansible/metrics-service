@@ -45,19 +45,23 @@ flowchart TB
 |-------|---------|
 | `setting_key` | Unique key (e.g. `METRICS_COLLECTION`) |
 | `current_value` | JSON-serialized value |
-| `previous_value` | Previous value for rollback |
+| `previous_value` | Legacy/unpopulated field; not written automatically |
 | `last_modified_by` | User who made the change (nullable for system) |
 
-Sensitive keys (`SECRET_KEY`, `PASSWORD`, `DATABASES`, etc.) are redacted as
-`***REDACTED***` when logged via `log_setting_change()`.
+The application does not populate `previous_value` automatically or use it for
+rollback. Values explicitly written to that legacy column may still be present.
 
-There is **no public REST API** for settings today (`apps/dynamic_settings/urls.py`
-is empty). Changes are made via:
+`Setting` does not redact values based on the setting key. ORM saves can also
+record field values in the Django Ansible Base activity stream. Do not store
+secrets in `Setting`.
 
-- Environment variables (`METRICS_SERVICE_FEATURE__*`)
-- Django admin (`SettingAdmin`)
-- Direct DB updates (`dbshell`, automation)
-- `rollback_configuration_change()` for audited rollbacks
+There is no generic settings REST API. Authorized system administrators and
+auditors can set the boolean `SHOW_LEADERBOARD` value by sending
+`{"show_leaderboard": true}` or `{"show_leaderboard": false}` to
+`POST /api/v1/dashboard_reports/collection_status/`.
+
+For feature enablement, use environment variables (`METRICS_SERVICE_FEATURE__*`)
+or update the corresponding `Setting` rows directly.
 
 ## Feature Enablement Settings
 
@@ -118,16 +122,6 @@ Standalone:
 ```bash
 python manage.py dynamic_settings reload_config
 ```
-
-## Rollback
-
-`rollback_configuration_change(change_id, user)` in `apps/dynamic_settings/utils.py`:
-
-1. Loads the `Setting` row by ID
-2. Applies `previous_value` via `DYNACONF.set()`
-3. Logs a new `Setting` row for the rollback action
-
-Cannot rollback redacted sensitive settings.
 
 ## init-default-settings behavior
 
