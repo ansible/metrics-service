@@ -148,7 +148,11 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
 
     def retry(self, delay_seconds: int = 0, force: bool = False) -> bool:
         """
-        Retry a failed task by resetting its status to pending.
+        Retry a failed task by resetting its mutable state to pending.
+
+        The current Task row is reused for the next attempt, but its prior
+        TaskExecution row is never overwritten or deleted by this method. The
+        next claim appends a new execution record to the task history.
 
         The attempts counter is NOT reset to properly enforce max_attempts limit.
         This ensures that the total number of execution attempts (automatic + manual retries)
@@ -294,10 +298,11 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
 
 class TaskExecution(CommonModel, AuditableModel):
     """
-    Model to track individual task executions for history and debugging.
+    Model to track one append-only task execution attempt for history and debugging.
 
-    This model provides detailed tracking of task execution attempts,
-    including timing, results, and error information.
+    A row is created when a worker claims a task and may be finalized once
+    while it is running. Once terminal, lifecycle writers do not overwrite
+    its outcome. The API exposes execution history as read-only.
     """
 
     class Meta:

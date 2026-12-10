@@ -67,7 +67,9 @@ Query helpers: `immediate_tasks()`, `scheduled_tasks()`, `recurring_tasks()`,
 
 ### TaskExecution
 
-One immutable row per execution attempt.
+One append-only row per execution attempt. A claim creates the row in
+`running` state; lifecycle code may finalize that row once, but a terminal
+outcome is never overwritten. The execution-history API is read-only.
 
 | Field | Purpose |
 |-------|---------|

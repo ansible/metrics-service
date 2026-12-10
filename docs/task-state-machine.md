@@ -294,10 +294,14 @@ TaskExecution (one per attempt)
 └── execution_time_seconds            ← auto-calculated on save
 ```
 
-`_claim_task()` creates a new `TaskExecution` per attempt.
-`retry()` only touches the `Task` — old `TaskExecution` records are preserved.
+`_claim_task()` creates a new `TaskExecution` per attempt. `retry()` reuses
+the mutable `Task` row and clears its current-attempt fields (`error_message`,
+`started_at`, and `completed_at`), but never overwrites or deletes the old
+`TaskExecution`; the next claim appends another execution row.
+Each execution starts as `running` and may be finalized once. A terminal
+execution is not overwritten, and the execution API is read-only.
 Shared timeout recovery only updates executions with `status="running"`.
-The execution API is read-only; only `_claim_task()` creates attempt records.
+Only `_claim_task()` creates attempt records.
 Non-fatal collector-hook failures are logged and do not create synthetic attempts.
 New attempts start as `running`; the submission guard still recognizes legacy
 `pending` execution rows that may remain after an upgrade. This is compatibility
@@ -361,6 +365,14 @@ The cleanup API preserves recurring schedule definitions; scheduled
 `cleanup_old_tasks` also preserves them by default (`preserve_recurring=True`).
 The latter supports explicitly opting out of that protection. Both paths always
 preserve task-group one-shot system tasks.
+
+Cleanup only selects terminal Task rows, so it does not delete in-progress
+tasks or their running executions. When an eligible Task is deleted, scheduled
+cleanup deletes its related TaskExecution rows by default as part of task-history
+retention (and the Task foreign key cascades them when `include_executions=False`).
+Pipeline records are independent: their execution references use `SET_NULL`, so
+hourly collections, daily summaries, and anonymized payloads survive execution
+history cleanup, but the deleted execution row is no longer available for audit.
 
 Scheduled cleanup uses `completed_at` when present and otherwise falls back to
 `modified`. This also covers cancelled history from before cancellation recorded
