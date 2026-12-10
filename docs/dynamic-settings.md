@@ -48,20 +48,20 @@ flowchart TB
 | `previous_value` | Legacy/unpopulated field; not written automatically |
 | `last_modified_by` | User who made the change (nullable for system) |
 
-`Setting` has no save hook, signal, or admin override that records history: a write only
-sets the fields you provide. `previous_value` is a legacy column that is not populated by
-the application, so it is `NULL` unless set explicitly (e.g. by automation or tests).
+The application does not populate `previous_value` automatically or use it for
+rollback. Values explicitly written to that legacy column may still be present.
 
-For the same reason, writes do **not** redact sensitive keys (`SECRET_KEY`, `PASSWORD`,
-`DATABASES`, etc.) or log changes: whatever value is written to `current_value` is stored
-as-is.
+`Setting` does not redact values based on the setting key. ORM saves can also
+record field values in the Django Ansible Base activity stream. Do not store
+secrets in `Setting`.
 
-There is **no public REST API** for settings today (`apps/dynamic_settings/urls.py`
-is empty). Changes are made via:
+There is no generic settings REST API. Authorized system administrators and
+auditors can set the boolean `SHOW_LEADERBOARD` value by sending
+`{"show_leaderboard": true}` or `{"show_leaderboard": false}` to
+`POST /api/v1/dashboard_reports/collection_status/`.
 
-- Environment variables (`METRICS_SERVICE_FEATURE__*`)
-- Django admin (`SettingAdmin`)
-- Direct DB updates (`dbshell`, automation)
+For feature enablement, use environment variables (`METRICS_SERVICE_FEATURE__*`)
+or update the corresponding `Setting` rows directly.
 
 ## Feature Enablement Settings
 
