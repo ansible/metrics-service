@@ -433,12 +433,22 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL: ${{ secrets.SLACK_CHANNEL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           SLACK_MENTION: ${{ steps.labeler.outputs.slack_mention }}
           PR_URL: ${{ steps.labeler.outputs.pr_url }}
           PR_TITLE: ${{ steps.labeler.outputs.pr_title }}
         run: |
+          if [ -n "$SLACK_WEBHOOK_URL" ]; then
+            SAFE_TITLE=$(echo "$PR_TITLE" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+            MESSAGE="${SLACK_MENTION} your PR is ready to merge: <${PR_URL}|${SAFE_TITLE}>"
+            PAYLOAD=$(jq -n --arg text "$MESSAGE" '{text: $text, unfurl_links: false}')
+            curl -sf -X POST "$SLACK_WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD" && echo "Slack webhook notification sent"
+            exit 0
+          fi
           if [ -z "$SLACK_BOT_TOKEN" ] || [ -z "$SLACK_CHANNEL" ]; then
-            echo "Slack secrets not configured — skipping notification"
+            echo "Slack not configured — set SLACK_WEBHOOK_URL or SLACK_BOT_TOKEN+SLACK_CHANNEL"
             exit 0
           fi
           SAFE_TITLE=$(echo "$PR_TITLE" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
