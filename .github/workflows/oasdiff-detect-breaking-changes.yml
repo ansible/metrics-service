@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   detect:
-    uses: ansible/actions/.github/workflows/oasdiff-detect-breaking-changes.yml@364fabf5470712ced6b63e1a27c9bcfac66f81e6
+    uses: ansible/actions/.github/workflows/oasdiff-detect-breaking-changes.yml@9806a3d906d4858d3b0d2de7e5f2eb752e8f1237
     with:
       spec-path: tools/openapi-schema/openapi.yaml
       fail-on-breaking: false
