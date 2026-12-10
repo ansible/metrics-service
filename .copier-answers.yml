@@ -8,5 +8,5 @@ apps:
 - tasks
 - dashboard
 project_name: metrics_service
-src_branch: devel
+src_branch: fix/template-dynaconf-post-hooks
 template: templates/project
