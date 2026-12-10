@@ -82,6 +82,11 @@ class TestGetControllerRetentionDays:
         assert get_controller_retention_days() == 45
 
     @patch("apps.tasks.retention.get_db_connection")
+    @patch("apps.tasks.retention._fetch_retention_settings", return_value=[_row(days=7, enabled=False)])
+    def test_falls_back_when_only_disabled_schedule_present(self, mock_fetch, mock_connection):
+        assert get_controller_retention_days() == DEFAULT_RETENTION_DAYS
+
+    @patch("apps.tasks.retention.get_db_connection")
     @patch("apps.tasks.retention._fetch_retention_settings", return_value=[])
     def test_logs_and_falls_back_when_no_valid_schedules(self, mock_fetch, mock_connection):
         with patch("apps.tasks.retention.logger") as mock_logger:
