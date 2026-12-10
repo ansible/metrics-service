@@ -2,6 +2,7 @@
 
 import datetime
 import decimal
+import uuid
 from unittest.mock import patch
 
 import pytest
@@ -702,3 +703,140 @@ class TestCreateOrUpdateFromAwxLabels:
         job = {**self._AWX_JOB, "id": 9102, "labels": [3, 7]}
         JobData.create_or_update_from_awx(job)
         mock_sync_labels.assert_called_once()
+
+
+@pytest.mark.unit
+class TestOrganizationAnsibleId:
+    _UUID = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    _OTHER_UUID = uuid.UUID("87654321-4321-8765-4321-876543210987")
+
+    _AWX_JOB = {
+        "id": 9200,
+        "name": "Org UUID Job",
+        "unified_job_template_id": 1,
+        "project_id": 1,
+        "project_name": "Proj",
+        "organization_id": 1,
+        "organization_name": "Org",
+        "status": "successful",
+        "started": datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC),
+        "finished": datetime.datetime(2024, 1, 1, 1, tzinfo=datetime.UTC),
+        "elapsed": 60.0,
+        "launched_by_id": 1,
+        "launched_by_username": "user",
+        "created": datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC),
+        "modified": datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC),
+        "num_hosts": 0,
+        "labels": None,
+        "host_summaries": None,
+    }
+
+    def _sync(self, job):
+        with patch("apps.dashboard_reports.models.TemplateMetadata.get_by_awx_id_or_name", return_value=None):
+            JobData.create_or_update_from_awx(job)
+        return JobData.objects.get(job_id=job["id"])
+
+    @pytest.mark.django_db
+    def test_uuid_string_stored_on_create(self):
+        job = {**self._AWX_JOB, "organization_ansible_id": str(self._UUID)}
+        row = self._sync(job)
+        assert row.organization_ansible_id == self._UUID
+
+    @pytest.mark.django_db
+    def test_uuid_instance_stored_on_create(self):
+        job = {**self._AWX_JOB, "organization_ansible_id": self._UUID}
+        row = self._sync(job)
+        assert row.organization_ansible_id == self._UUID
+
+    @pytest.mark.django_db
+    def test_valid_uuid_replaces_stored_uuid_on_update(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._OTHER_UUID)})
+        assert row.organization_ansible_id == self._OTHER_UUID
+
+    @pytest.mark.django_db
+    def test_absent_key_same_org_preserves_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        job = {k: v for k, v in self._AWX_JOB.items()}
+        row = self._sync(job)
+        assert row.organization_ansible_id == self._UUID
+
+    @pytest.mark.django_db
+    def test_null_same_org_preserves_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": None})
+        assert row.organization_ansible_id == self._UUID
+
+    @pytest.mark.django_db
+    def test_nan_same_org_preserves_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": float("nan")})
+        assert row.organization_ansible_id == self._UUID
+
+    @pytest.mark.django_db
+    def test_empty_string_same_org_preserves_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": ""})
+        assert row.organization_ansible_id == self._UUID
+
+    @pytest.mark.django_db
+    def test_malformed_uuid_same_org_preserves_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": "not-a-uuid"})
+        assert row.organization_ansible_id == self._UUID
+
+    @pytest.mark.django_db
+    def test_absent_key_changed_org_clears_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_id": 2})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_null_changed_org_clears_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_id": 2, "organization_ansible_id": None})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_malformed_uuid_changed_org_clears_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_id": 2, "organization_ansible_id": "not-a-uuid"})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_absent_key_missing_org_clears_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_id": None})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_stored_null_org_and_null_incoming_org_clears_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_id": None, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_id": None})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_absent_key_null_stored_org_and_int_incoming_org_clears_stored_uuid(self):
+        self._sync({**self._AWX_JOB, "organization_id": None, "organization_ansible_id": str(self._UUID)})
+        row = self._sync({**self._AWX_JOB, "organization_id": 2})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_old_payload_new_row_has_none(self):
+        row = self._sync(dict(self._AWX_JOB))
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_null_uuid_new_row_has_none(self):
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": None})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_nan_uuid_new_row_has_none(self):
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": float("nan")})
+        assert row.organization_ansible_id is None
+
+    @pytest.mark.django_db
+    def test_malformed_uuid_new_row_has_none(self):
+        row = self._sync({**self._AWX_JOB, "organization_ansible_id": "not-a-uuid"})
+        assert row.organization_ansible_id is None
