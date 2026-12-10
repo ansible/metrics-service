@@ -102,6 +102,17 @@ jobs:
                     (!headRepoFullName || p.head.repo?.full_name === headRepoFullName)
                   );
                 }
+                if (pulls.length === 0 && context.payload.workflow_run.head_sha) {
+                  const headSha = context.payload.workflow_run.head_sha;
+                  const allPulls = await github.paginate(github.rest.pulls.list, {
+                    owner, repo, state: 'open', per_page: 100,
+                  });
+                  const shaMatch = allPulls.filter(p => p.head.sha === headSha);
+                  if (shaMatch.length > 0) {
+                    pulls = shaMatch;
+                    core.info(`Resolved PR #${pulls[0].number} via head_sha ${headSha}`);
+                  }
+                }
                 if (pulls.length === 0) {
                   core.info('No open PR found for this workflow run');
                   return;
@@ -275,9 +286,9 @@ jobs:
 
             if (!isInternal) {
               try {
-                const { Octokit } = require('@octokit/rest');
-                const orgOctokit = new Octokit({ auth: process.env.ORG_TOKEN });
-                const { status } = await orgOctokit.orgs.checkMembershipForUser({
+                const { getOctokit } = require('@actions/github');
+                const orgOctokit = getOctokit(process.env.ORG_TOKEN);
+                const { status } = await orgOctokit.rest.orgs.checkMembershipForUser({
                   org: 'ansible',
                   username: pr.user.login,
                 });
@@ -317,7 +328,7 @@ jobs:
             });
             const latestByReviewer = new Map();
             for (const r of reviews) {
-              if (['APPROVED', 'CHANGES_REQUESTED'].includes(r.state) && r.user.login !== pr.user.login) {
+              if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state) && r.user.login !== pr.user.login) {
                 latestByReviewer.set(r.user.login, r.state);
               }
             }
@@ -358,7 +369,16 @@ jobs:
                   && ignoredSuffixes.some(s => cr.name.endsWith(s))
               );
 
+              const expectedChecks = ['pr-checks', 'pytest', 'validate'];
+              const missingExpected = expectedChecks.filter(
+                name => !ciChecks.some(cr => cr.name === name)
+              );
+              if (missingExpected.length > 0 && ciChecks.length > 0) {
+                core.info(`Waiting for expected checks: ${missingExpected.join(', ')} — skipping CI labels`);
+              }
+
               const allCompleted = ciChecks.length > 0
+                && missingExpected.length === 0
                 && ciChecks.every(cr => cr.status === 'completed')
                 && ignoredButTracked.every(cr => cr.status === 'completed');
 
@@ -390,7 +410,8 @@ jobs:
 
             // --- Ready to merge ---
             const alreadyReadyToMerge = hasLabel('Ready-to-merge');
-            if (hasApproval && !hasChangesRequested && ciPassed && !isWip) {
+            const isBlockedByLabel = hasLabel('blocked') || hasLabel('do-not-merge');
+            if (hasApproval && !hasChangesRequested && ciPassed && !isWip && !isBlockedByLabel) {
               await addLabel('Ready-to-merge');
               await removeLabel('Ready-for-review');
 
