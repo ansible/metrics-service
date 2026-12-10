@@ -48,7 +48,10 @@ logger = logging.getLogger(__name__)
             "initial_collection_status reflects the status of the one-shot initial collection task: 'pending', "
             "'running', 'completed', 'failed' or 'canceled'. dashboard_view_scope and dashboard_change_scope report "
             "the caller's dashboard access ('all', 'organizations' or 'none') and dashboard_organizations lists the "
-            "organizations they can use with per-organization edit capability; scope is informational and "
+            "organizations they can use with per-organization edit capability. When dashboard_view_scope "
+            "is 'all', dashboard_organizations lists only the organizations the caller can change "
+            "individually; an empty list does not restrict view access (a view-only Platform Auditor "
+            "can view every organization); scope is informational and "
             "authoritative only for the UI — report data endpoints are not yet org-scoped."
         ),
         responses={

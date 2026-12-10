@@ -24,10 +24,13 @@ SCOPE_CHOICES = (ALL, ORGANIZATIONS, NONE)
 class DashboardAccess:
     """The caller's dashboard scope, as reported by collection_status.
 
-    ``organizations`` lists the dashboard organizations the caller can use,
-    with the per-organization edit (change) capability. It is empty when both
-    scopes are ``all`` (nothing to enumerate) and when neither capability is
-    held anywhere; a limited side is always enumerated, never implied.
+    ``organizations`` enumerates the limited side: when viewing is unrestricted
+    (``view_scope`` is ``all``) it lists only the organizations the caller can
+    change individually (every entry has ``can_change: true``); an empty list
+    does not limit view access (a view-only Platform Auditor can view every
+    organization and gets ``[]``). When viewing is org-scoped it lists every
+    viewable organization with per-organization ``can_change``. It is empty
+    when both scopes are unrestricted, or nothing is held anywhere.
     """
 
     view_scope: str

@@ -118,9 +118,9 @@ Returns feature enablement and pipeline state for operators:
 | `min_collection_timestamp` | Earliest `JobData` timestamp when data exists |
 | `dashboard_view_scope` | Caller's dashboard view scope: `all`, `organizations`, or `none` |
 | `dashboard_change_scope` | Caller's dashboard edit scope: `all`, `organizations`, or `none` |
-| `dashboard_organizations` | Organizations the caller can use: `{"id", "name", "can_change"}` objects; empty when both scopes are `all`, or when the caller has no dashboard access |
+| `dashboard_organizations` | `{"id", "name", "can_change"}` objects. When `dashboard_view_scope` is `all`: only orgs the caller can change individually; an empty list does not restrict view access. When org-scoped: every viewable org, with per-org `can_change` |
 
-Access: Platform Admins (superusers) and Platform Auditors can view the dashboard; Platform Admins can also edit. Everyone else is scoped by the `view_automation_dashboard` / `change_automation_dashboard` organization permissions — the Organization Admin managed role includes both; custom roles may grant view only. `show_dashboard` is `true` when the `SHOW_DASHBOARD` feature flag is on and the caller has dashboard view access.
+Access: Platform Admins (superusers) and Platform Auditors can view the dashboard; Platform Admins can also edit. Everyone else is scoped by the `view_automation_dashboard` / `change_automation_dashboard` organization permissions — the Organization Admin managed role includes both; custom roles may grant view only. When `dashboard_view_scope` is `all`, `dashboard_organizations` lists only the organizations the caller may change individually (every entry has `can_change: true`); an empty list does not limit view access — a view-only Platform Auditor can view every organization. When view access is org-scoped, the list covers every viewable organization with per-organization `can_change`. `show_dashboard` is `true` when the `SHOW_DASHBOARD` feature flag is on and the caller has dashboard view access.
 
 When `enabled` is `false`, timing fields are `null`; the dashboard scope fields are still computed.
 
