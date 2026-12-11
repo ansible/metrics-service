@@ -417,7 +417,7 @@ The `/state-machine-review` skill checks these automatically.
 4. **`attempts` increments exactly once per attempt** — in `_claim_task` (atomic) or `handle_task_error` (pre-claim failure)
 5. **Terminal Task states are never overwritten** — `_claim_task` filters `status='pending'`; timeout recovery changes only running Tasks, while separately finalizing overdue running executions of cancelled Tasks.
 6. **All retry callers go through `task.retry()`** — API, CLI, and periodic scheduler; no manual field setting
-7. **Only `_claim_task` sets `running`** — `update_task_status` raises `ValueError` on `status="running"`; the `pending → running` claim (set `started_at`, increment `attempts`) is owned exclusively by `_claim_task`, atomically
+7. **Only `_claim_task` sets `running`** — `update_task_status` requires the claimed `TaskExecution` and raises `ValueError` on `status="running"` or an omitted claim; the `pending → running` transition (set `started_at`, increment `attempts`) is owned exclusively by `_claim_task`, atomically
 8. **Status writes are conditional on the current state** — cancellation updates only pending/running tasks; worker completion/failure updates only while its own `TaskExecution` is still running. The first atomic update wins, and a late worker cannot overwrite cancellation or a newer retry. Rejected writes are logged, not raised.
 9. **Every terminal state records `completed_at`** — including `cancel()`, since a worker finishing after cancellation no longer writes to the task and cleanup selects on `completed_at`
 10. **One lock order for lifecycle writers** — lock Task before checking its live claim or writing TaskExecution, including both scheduler and request-driven timeout recovery.

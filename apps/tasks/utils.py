@@ -324,9 +324,10 @@ def update_task_status(
         This does not handle the transition to "running". Claiming a task
         (setting started_at and incrementing attempts) is owned exclusively by
         _claim_task, which does it atomically. Completion and failure updates
-        only apply while execution_instance is still the task's live claim, so
-        cancellation and later retries cannot be overwritten by stale worker
-        results. A rejected write is logged, not raised.
+        require execution_instance and only apply while it is still the task's
+        live claim, so cancellation and later retries cannot be overwritten by
+        stale worker results. A rejected stale write is logged, not raised;
+        omitting the claim is an invalid caller error.
     """
     if status == "running":
         raise ValueError("update_task_status cannot set status='running'; use _claim_task to claim a task")
