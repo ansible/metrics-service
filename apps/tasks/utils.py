@@ -299,7 +299,7 @@ def handle_task_error(
 
 def update_task_status(
     task_instance: Any,
-    execution_instance: Any = None,
+    execution_instance: Any,
     status: str = "",
     result_data: dict[str, Any] | None = None,
     error_message: str = "",
@@ -312,7 +312,7 @@ def update_task_status(
 
     Args:
         task_instance: The task model instance
-        execution_instance: Optional task execution instance
+        execution_instance: The claimed task execution instance
         status (str): New status for the task
         result_data (dict): Optional result data
         error_message (str): Optional error message
@@ -332,6 +332,8 @@ def update_task_status(
         raise ValueError("update_task_status cannot set status='running'; use _claim_task to claim a task")
     if status not in {"completed", "failed"}:
         raise ValueError("update_task_status only accepts status='completed' or status='failed'")
+    if execution_instance is None:
+        raise ValueError("update_task_status requires the claimed execution instance")
 
     with transaction.atomic():
         from .models import Task, TaskExecution

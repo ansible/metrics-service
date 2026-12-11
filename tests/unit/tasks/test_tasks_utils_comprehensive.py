@@ -141,6 +141,11 @@ class TaskUtilsTestCase(TestCase):
             with self.subTest(status=status), self.assertRaises(ValueError):
                 utils.update_task_status(self.task, None, status)
 
+    def test_update_task_status_requires_claimed_execution(self):
+        """Terminal worker writes cannot update a Task without its claim identity."""
+        with self.assertRaisesRegex(ValueError, "requires the claimed execution"):
+            utils.update_task_status(self.task, None, "completed")
+
     def test_completion_after_cancel_preserves_task_status(self):
         """A late worker result updates its execution, not a cancelled task."""
         from apps.tasks.tasks_system import _claim_task

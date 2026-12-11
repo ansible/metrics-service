@@ -4,12 +4,14 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.reverse import reverse
 from rest_framework.test import APIClient
 
 from apps.tasks.cleanup.cleanup_old_tasks import cleanup_old_tasks
-from apps.tasks.models import Task
+from apps.tasks.models import Task, TaskExecution
 
 pytestmark = [pytest.mark.unit, pytest.mark.django_db]
 
@@ -95,3 +97,20 @@ def test_scheduled_cleanup_keeps_recent_cancelled_history(legacy: bool) -> None:
 
     assert result["tasks_deleted"] == 0
     assert Task.objects.filter(pk=task.pk).exists()
+
+
+def test_scheduled_cleanup_locks_tasks_before_deleting_executions() -> None:
+    """History deletion follows the lifecycle Task -> TaskExecution lock order."""
+    task = _old_cancelled_task()
+    TaskExecution.objects.create(task=task, status="running")
+
+    with CaptureQueriesContext(connection) as queries:
+        result = cleanup_old_tasks(days_old=30)
+
+    assert result["tasks_deleted"] == 1
+    statements = [query["sql"].lower() for query in queries.captured_queries]
+    task_lock = next(
+        index for index, sql in enumerate(statements) if 'from "tasks_task"' in sql and "for update" in sql
+    )
+    execution_delete = next(index for index, sql in enumerate(statements) if 'delete from "tasks_taskexecution"' in sql)
+    assert task_lock < execution_delete

@@ -10,6 +10,7 @@ import logging
 from datetime import timedelta
 from typing import Any
 
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -97,21 +98,29 @@ def cleanup_old_tasks(**kwargs) -> dict[str, Any]:
     deleted_tasks = 0
     deleted_executions = 0
 
-    if not dry_run and task_count > 0:
-        log_task_execution("cleanup_old_tasks", "processing", f"Deleting {task_count} old tasks")
+    if not dry_run:
+        with transaction.atomic():
+            # Recovery locks Task before TaskExecution. Acquire the same parent locks
+            # before deleting execution history so cancelled-task cleanup cannot race
+            # with overdue-execution recovery in the opposite order.
+            task_ids = list(old_tasks.order_by("pk").select_for_update().values_list("pk", flat=True))
+            task_count = len(task_ids)
 
-        if include_executions:
-            # Delete executions first (foreign key constraint)
-            _, deletion_info = TaskExecution.objects.filter(task__in=old_tasks).delete()
-            deleted_executions = deletion_info.get("tasks.TaskExecution", 0)
+            if task_count > 0:
+                log_task_execution("cleanup_old_tasks", "processing", f"Deleting {task_count} old tasks")
 
-        # Delete the tasks
-        _, deletion_info = old_tasks.delete()
-        deleted_tasks = deletion_info.get("tasks.Task", 0)
+                if include_executions:
+                    execution_qs = TaskExecution.objects.filter(task_id__in=task_ids)
+                    _, deletion_info = execution_qs.delete()
+                    deleted_executions = deletion_info.get("tasks.TaskExecution", 0)
 
-        # If we didn't manually delete executions, they were cascade deleted
-        if not include_executions:
-            deleted_executions = deletion_info.get("tasks.TaskExecution", 0)
+                # Delete the locked tasks. Their execution rows cascade when they
+                # were not deleted explicitly above.
+                _, deletion_info = Task.objects.filter(pk__in=task_ids).delete()
+                deleted_tasks = deletion_info.get("tasks.Task", 0)
+
+                if not include_executions:
+                    deleted_executions = deletion_info.get("tasks.TaskExecution", 0)
 
         message = f"Deleted {deleted_tasks} tasks and {deleted_executions} executions"
         if preserve_recurring:

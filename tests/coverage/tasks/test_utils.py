@@ -356,12 +356,14 @@ def test_handle_task_error_logs_error_when_no_task_instance():
 @pytest.mark.django_db
 def test_update_task_status_completed_clears_error(user):
     from apps.tasks.models import Task
+    from apps.tasks.tasks_system import _claim_task
     from apps.tasks.utils import update_task_status
 
     task = Task.objects.create(
-        name="t", function_name="hello_world", task_data={}, created_by=user, status="running", error_message="old"
+        name="t", function_name="hello_world", task_data={}, created_by=user, error_message="old"
     )
-    update_task_status(task, status="completed")
+    task, execution = _claim_task(task.pk)
+    update_task_status(task, execution, status="completed")
     task.refresh_from_db()
     assert task.status == "completed"
     assert task.error_message == ""
@@ -372,10 +374,12 @@ def test_update_task_status_completed_clears_error(user):
 @pytest.mark.django_db
 def test_update_task_status_failed_sets_completed_at(user):
     from apps.tasks.models import Task
+    from apps.tasks.tasks_system import _claim_task
     from apps.tasks.utils import update_task_status
 
-    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user, status="running")
-    update_task_status(task, status="failed", error_message="fail reason")
+    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user)
+    task, execution = _claim_task(task.pk)
+    update_task_status(task, execution, status="failed", error_message="fail reason")
     task.refresh_from_db()
     assert task.status == "failed"
     assert task.error_message == "fail reason"
@@ -386,10 +390,12 @@ def test_update_task_status_failed_sets_completed_at(user):
 @pytest.mark.django_db
 def test_update_task_status_with_result_data(user):
     from apps.tasks.models import Task
+    from apps.tasks.tasks_system import _claim_task
     from apps.tasks.utils import update_task_status
 
-    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user, status="running")
-    update_task_status(task, status="completed", result_data={"count": 5})
+    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user)
+    task, execution = _claim_task(task.pk)
+    update_task_status(task, execution, status="completed", result_data={"count": 5})
     task.refresh_from_db()
     assert task.result_data == {"count": 5}
 
