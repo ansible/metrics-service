@@ -44,7 +44,7 @@ from apps.tasks.api_utils import ErrorResponseSerializer, build_error_response
 from apps.tasks.models import Task, TaskExecution
 from apps.tasks.task_groups import get_oneshot_task_ids
 
-from .base_views import BaseViewSet, ReadOnlyBaseViewSet
+from .base_views import BaseViewSet
 from .serializers import (
     TaskCleanupSerializer,
     TaskCreateSerializer,
@@ -700,9 +700,14 @@ class TaskViewSet(BaseViewSet):
         description="Returns a specific task execution by ID.",
     ),
 )
-class TaskExecutionViewSet(ReadOnlyBaseViewSet):
+class TaskExecutionViewSet(BaseViewSet):
     """
     ViewSet for TaskExecution model to monitor task execution history.
+
+    The mutation routes remain in the API v1 surface for compatibility with
+    older clients. They reject create/update requests because execution rows
+    are owned by the worker lifecycle. Deletion remains available to the
+    system-admin write path for sensitive-data removal.
     """
 
     queryset = TaskExecution.objects.select_related("task").all()
@@ -724,3 +729,29 @@ class TaskExecutionViewSet(ReadOnlyBaseViewSet):
             "started_at": ["gte", "lte"],
             "completed_at": ["gte", "lte"],
         }
+
+    @staticmethod
+    def _reject_lifecycle_mutation() -> Response:
+        """Reject writes that would create or alter a worker execution claim."""
+        return Response(
+            build_error_response(
+                "TaskExecution records are created and finalized by the task worker lifecycle.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            ),
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    @extend_schema(responses={201: TaskExecutionSerializer, 400: ErrorResponseSerializer})
+    def create(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy create route while rejecting external execution creation."""
+        return self._reject_lifecycle_mutation()
+
+    @extend_schema(responses={200: TaskExecutionSerializer, 400: ErrorResponseSerializer})
+    def update(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy update route while rejecting execution mutation."""
+        return self._reject_lifecycle_mutation()
+
+    @extend_schema(responses={200: TaskExecutionSerializer, 400: ErrorResponseSerializer})
+    def partial_update(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy partial-update route while rejecting execution mutation."""
+        return self._reject_lifecycle_mutation()

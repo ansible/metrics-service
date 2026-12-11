@@ -844,8 +844,8 @@ class TestTaskExecutionViewSet(APITestCase):
         # viewset existence is implicitly tested by successful instantiation
         assert viewset.queryset.model == TaskExecution
 
-    def test_execution_mutation_endpoints_are_not_supported(self):
-        """Execution history can be read, but cannot be created or modified through the API."""
+    def test_execution_mutation_endpoints_preserve_legacy_routes(self):
+        """Legacy execution write routes remain but cannot alter lifecycle history."""
         self.client.force_authenticate(user=self.user)
         execution = TaskExecution.objects.create(task=self.task, status="running")
         list_url = reverse("tasks:v1:taskexecution-list")
@@ -855,17 +855,18 @@ class TestTaskExecutionViewSet(APITestCase):
             self.client.post(list_url, {"task": self.task.pk, "status": "failed"}),
             self.client.put(detail_url, {"status": "completed"}),
             self.client.patch(detail_url, {"status": "completed"}),
-            self.client.delete(detail_url),
         ]
 
         assert [response.status_code for response in responses] == [
-            status.HTTP_405_METHOD_NOT_ALLOWED,
-            status.HTTP_405_METHOD_NOT_ALLOWED,
-            status.HTTP_405_METHOD_NOT_ALLOWED,
-            status.HTTP_405_METHOD_NOT_ALLOWED,
+            status.HTTP_400_BAD_REQUEST,
+            status.HTTP_400_BAD_REQUEST,
+            status.HTTP_400_BAD_REQUEST,
         ]
         execution.refresh_from_db()
         assert execution.status == "running"
+
+        assert self.client.delete(detail_url).status_code == status.HTTP_204_NO_CONTENT
+        assert not TaskExecution.objects.filter(pk=execution.pk).exists()
 
 
 # =============================================================================

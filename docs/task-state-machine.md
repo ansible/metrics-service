@@ -299,7 +299,9 @@ the mutable `Task` row and clears its current-attempt fields (`error_message`,
 `started_at`, and `completed_at`), but never overwrites or deletes the old
 `TaskExecution`; the next claim appends another execution row.
 Each execution starts as `running` and may be finalized once. A terminal
-execution is not overwritten, and the execution API is read-only.
+execution is not overwritten. The API v1 write routes remain for schema
+compatibility, but create/update requests are rejected and deletion is
+reserved for the system-admin path.
 Shared timeout recovery only updates executions with `status="running"`.
 Only `_claim_task()` creates attempt records.
 Non-fatal collector-hook failures are logged and do not create synthetic attempts.

@@ -254,23 +254,11 @@ class TaskCleanupSerializer(serializers.Serializer):
 class TaskExecutionSerializer(BaseModelSerializer):
     """
     Serializer for TaskExecution model for execution tracking and monitoring.
+
+    The writable field shape is retained for the existing API v1 contract.
+    The viewset rejects lifecycle mutations; execution rows are created and
+    finalized only by task workers.
     """
-
-    # Keep the response contract explicit after these fields became read-only.
-    # The shared DAB schema setting omits read-only fields from ``required``;
-    # these values are nevertheless always present in the serialized model.
-    worker_id = serializers.CharField(
-        max_length=100,
-        read_only=True,
-        allow_null=True,
-        help_text="ID of the worker that executed the task",
-    )
-
-    def __init__(self, *args, **kwargs):
-        """Build the read-only serializer with required response fields."""
-        super().__init__(*args, **kwargs)
-        self.fields["task"].required = True
-        self.fields["status"].required = True
 
     task_name = serializers.CharField(source="task.name", read_only=True)
     task_function = serializers.CharField(source="task.function_name", read_only=True)
@@ -298,11 +286,6 @@ class TaskExecutionSerializer(BaseModelSerializer):
         read_only_fields = [
             "id",
             "url",
-            "task",
-            "status",
-            "worker_id",
-            "result_data",
-            "error_message",
             "task_name",
             "task_function",
             "duration",

@@ -303,7 +303,8 @@ class TaskExecution(CommonModel, AuditableModel):
 
     A row is created when a worker claims a task and may be finalized once
     while it is running. Once terminal, lifecycle writers do not overwrite
-    its outcome. The API exposes execution history as read-only.
+    its outcome. The API exposes execution history for reading; compatibility
+    write routes cannot create or alter lifecycle records.
     """
 
     class Meta:
