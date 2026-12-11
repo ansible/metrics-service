@@ -17,9 +17,8 @@ updates:
       monthly-batch:
         patterns:
           - '*'
-    # Never propose major version bumps for Python deps. Runtime pins are
-    # compatible-release (~=) ranges and major upgrades are deliberate,
-    # human-driven changes (e.g. Django LTS bumps).
+    # Never propose major version bumps for Python dependencies. Major upgrades
+    # are deliberate, human-driven changes.
     ignore:
       - dependency-name: '*'
         update-types:

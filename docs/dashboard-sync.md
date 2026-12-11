@@ -309,9 +309,9 @@ flowchart TB
     Repair["Missing jobs: unified_jobs_dashboard(job_ids)\n→ upsert by job_id"]
     Extra["Extra local jobs: reported only"]
     HS["Host summary count per job"]
-    HSRepair["Differing jobs re-synced\nvia sync_dashboard_host_summaries"]
+    HSRepair["Differing jobs re-synced\nvia sync_dashboard_host_summaries\n(none on Controller → deleted,\nexcept extra or unconfirmed jobs;\nempty fetch → skipped)"]
     Labels["Label count per job"]
-    LabelRepair["Differing jobs re-synced\nfrom the Controller"]
+    LabelRepair["Differing jobs re-synced\nfrom the Controller\n(none on Controller → deleted,\nexcept extra or unconfirmed jobs;\nempty fetch → skipped)"]
     Agg --> Cmp
     Local --> Cmp
     Cmp -- yes --> HS
@@ -332,12 +332,28 @@ flowchart TB
    deleted. Other changes to a stored job (a different `finished` within the same minute, other
    fields) are not detected.
 3. **Host summaries.** Count per job, Controller vs `JobHostSummary`. Jobs that differ get all
-   summaries re-synced through `sync_dashboard_host_summaries`.
+   summaries re-synced through `sync_dashboard_host_summaries`. Stored jobs without host summaries
+   on the Controller get their local host summaries deleted.
 4. **Labels.** Count per job, Controller vs `JobLabel`. Jobs that differ get their labels re-synced,
-   including removal of duplicate rows.
+   including removal of duplicate rows and of all labels when the job has none on the Controller.
 
-Steps 3 and 4 only compare jobs that have rows on the Controller, and only by count: a job with the
-same number of rows but different ones is not detected.
+In steps 3 and 4:
+
+- A job without rows on the Controller counts as 0, so stale local rows of such a job are deleted
+  (e.g. a label removed on the Controller after the hourly hook stored the job).
+- Extra local jobs from step 2 are not compared and keep their rows. Every other stored job of the
+  day is a Controller job of that day, because steps 1 and 2 found the same job IDs on both sides.
+  A day without stale rows needs no additional Controller queries.
+- Before the delete, each batch of 500 jobs is checked again to still be on the Controller in the
+  same finish minute. A job deleted on the Controller during the run has no rows there either, so
+  it keeps its local rows (logged as a warning) and the next run reports it as an extra local job.
+  Only local queries run between the check of a batch and its delete, so only a short window
+  remains. Within each step, the deletes run before the re-sync.
+- A job that has rows when counted but none when fetched for the re-sync is skipped (logged as a
+  warning): it was deleted on the Controller or its rows were removed meanwhile. The next run
+  checks it again.
+- Rows are compared only by count: a job with the same number of rows but different ones is not
+  detected.
 
 ### Safety
 
@@ -345,7 +361,8 @@ same number of rows but different ones is not detected.
 - If any `sync_dashboard_jobs_<day>T…` or `sync_dashboard_host_summaries_<day>T…` task is still
   `pending`, `running`, or `failed` with retries left, the run ends as `skipped` and is retried.
 - `DASHBOARD_COLLECTION` is checked at run time (also for manual runs).
-- All writes are upserts, so reruns are safe; a second run of a repaired day finds nothing.
+- Jobs are upserted, and host summaries and labels are re-synced to the Controller state (stale rows
+  deleted), so reruns are safe; a second run of a repaired day finds nothing.
 
 ### Result and monitoring
 
@@ -361,15 +378,26 @@ The task result (`TaskExecution.result_data`) contains:
 | `missing_jobs` / `repaired_jobs` | Jobs to repair, and jobs stored |
 | `failed_job_count` / `failed_jobs` | Jobs that could not be stored (count, first 100 IDs) |
 | `extra_local_job_count` / `extra_local_jobs` | Jobs stored locally but not on the Controller (count, first 100 IDs) |
-| `mismatched_host_summary_jobs` / `repaired_host_summary_jobs` / `failed_host_summary_jobs` | Jobs whose host summaries differed, were re-synced, or failed |
-| `mismatched_label_jobs` / `repaired_label_jobs` / `failed_label_jobs` | Jobs whose labels differed, were re-synced, or failed |
+| `mismatched_host_summary_jobs` / `repaired_host_summary_jobs` / `failed_host_summary_jobs` | Jobs whose host summaries differed, were re-synced or cleared, or failed |
+| `mismatched_label_jobs` / `repaired_label_jobs` / `failed_label_jobs` | Jobs whose labels differed, were re-synced or cleared, or failed |
 
 Each run also writes a `DashboardTelemetry` row: `success` is false for a failed run, and
 `number_of_records_processed` is repaired jobs plus jobs with repaired host summaries or labels.
 Skipped runs are not distinguished there (`success = true`, 0 records); use the task result.
 
-The host summary and label numbers do not always add up: a job that differs but is not stored
-(its repair in step 2 failed) is counted as mismatched, but neither repaired nor failed there.
+The host summary and label numbers do not always add up. A job is counted as mismatched, but
+neither repaired nor failed, when:
+
+- it differs but is not stored (its repair in step 2 failed);
+- it was deleted on the Controller during the run: its local rows are kept (logged as a warning,
+  on both the delete and the re-sync path) and the next run reports it as an extra local job;
+- it has no rows on the Controller, but is stored in another finish minute than on the Controller
+  because its repair in step 2 failed: its local rows are kept (logged as a warning) until the job
+  is repaired;
+- its rows changed on the Controller or locally between the count and the repair.
+
+The other way round, if the local rows of a batch cannot be read while clearing them, all confirmed
+jobs of the batch are counted as failed, including jobs that had no local rows left.
 
 ### Recovery
 

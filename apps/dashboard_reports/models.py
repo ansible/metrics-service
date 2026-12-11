@@ -9,6 +9,7 @@ with related JobLabel and JobHostSummary for storing AWX job execution records.
 import calendar
 import decimal
 import logging
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Self
@@ -16,10 +17,10 @@ from typing import Any, Self
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import IntegrityError, models, transaction
-from django.db.models import Exists, F, Lookup, OuterRef, Q, Sum
+from django.db.models import Case, Exists, F, Lookup, OuterRef, Q, Sum, When
 from metrics_utility.library.collectors.dashboard import AWXJobType
 
-from apps.dashboard_reports.job_definition import dashboard_visibility_filter
+from apps.dashboard_reports.job_definition import dashboard_visibility_filter, is_nan, parse_uuid
 
 # Import base classes, handling both DAB and simple fallbacks
 try:
@@ -45,6 +46,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 DEFAULT_TIME_TAKEN_TO_CREATE_AUTOMATION_MINUTES = 60
 DEFAULT_TIME_TAKEN_TO_MANUALLY_EXECUTE_MINUTES = 30
+_ORGANIZATION_ANSIBLE_ID_FIELD = "organization_ansible_id"
 
 
 def _month_range_iter(start_date, end_date):
@@ -619,6 +621,13 @@ class JobData(CommonModel):
         max_length=512, null=True, blank=True, help_text="Organization name for display (from AWX)"
     )
 
+    organization_ansible_id: "models.UUIDField[str | uuid.UUID | None, uuid.UUID | None]" = models.UUIDField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="AWX organization ansible_id (UUID), when collected from the Controller",
+    )
+
     status = models.CharField(
         choices=JobStatusChoices.choices, default=JobStatusChoices.SUCCESSFUL, max_length=25, db_index=True
     )
@@ -764,9 +773,25 @@ class JobData(CommonModel):
         if "launch_type" in awx_job:
             defaults["launch_type"] = awx_job["launch_type"]
 
+        org_ansible_id = parse_uuid(awx_job.get(_ORGANIZATION_ANSIBLE_ID_FIELD))
+        incoming_org_id = awx_job.get("organization_id")
+        # INSERT needs a literal NULL here, not an unevaluated CASE expression.
+        create_defaults = None
+        if org_ansible_id is not None:
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = org_ansible_id
+        elif incoming_org_id is None or is_nan(incoming_org_id):
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = None
+        else:
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = Case(
+                When(organization_id=incoming_org_id, then=F(_ORGANIZATION_ANSIBLE_ID_FIELD)),
+                default=None,
+            )
+            create_defaults = {**defaults, _ORGANIZATION_ANSIBLE_ID_FIELD: None}
+
         job_data, created = cls.objects.update_or_create(
             job_id=awx_job["id"],
             defaults=defaults,
+            create_defaults=create_defaults,
         )
         logger.info(f"{'Created' if created else 'Updated'} JobData {job_data}")
 

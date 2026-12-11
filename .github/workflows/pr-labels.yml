@@ -1,0 +1,446 @@
+# Assisted-by: OpenCode <Muse Spark Open 816B A42B NVFP4>
+name: PR Labels
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, ready_for_review, converted_to_draft, edited, reopened, closed, labeled, unlabeled]
+  # check_suite fires on the base repo for all PRs, including cross-fork PRs
+  # where workflow_run doesn't trigger. Filter to non-GitHub-Actions suites to
+  # avoid duplicating runs already handled by workflow_run.
+  check_suite:
+    types: [completed]
+  workflow_run:
+    workflows: ["PR checks", "Pytest tests", "SonarCloud Static Scans (PR)", "PR Review Trigger", "Framework Validation"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  resolve-pr:
+    permissions:
+      actions: read
+      pull-requests: read
+    if: >-
+      github.repository == 'ansible/metrics-service'
+      && (github.event_name != 'check_suite' || github.event.check_suite.app.slug != 'github-actions')
+      && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
+          || contains(fromJSON('["blocked","do-not-merge"]'), github.event.label.name))
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+      lookup: ${{ steps.resolve.outputs.lookup }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        id: resolve
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            let source = context.payload.workflow_run || context.payload.check_suite;
+            // A nested Sonar run belongs to devel. Follow its trusted run-name
+            // back to the Pytest run rather than guessing from the devel SHA.
+            if (source?.event === 'workflow_run') {
+              const match = /^SonarCloud for Pytest run (\d+)$/.exec(source.display_title);
+              if (source.path !== '.github/workflows/sonar_checks.yml' || !match) return;
+              ({ data: source } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: match[1] }));
+              if (source.path !== '.github/workflows/pytest.yml') return;
+            }
+            if (source?.event && !['pull_request', 'pull_request_review'].includes(source.event)) return;
+            let number = context.payload.pull_request?.number || source?.pull_requests?.[0]?.number;
+            if (!number && source?.head_sha) {
+              const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+              const matches = pulls.filter(p => p.head.sha === source.head_sha
+                && (!source.head_repository || p.head.repo?.id === source.head_repository.id)
+                && (!source.head_branch || p.head.ref === source.head_branch));
+              if (matches.length === 1) number = matches[0].number;
+            }
+            if (!number) return;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (source?.head_sha && source.head_sha !== pr.head.sha) return;
+            core.setOutput('number', number);
+            if (pr.state === 'open' && !['MEMBER','COLLABORATOR','OWNER'].includes(pr.author_association)) {
+              core.setOutput('lookup', pr.user.login);
+            }
+  label:
+    permissions:
+      issues: write
+      pull-requests: write
+      checks: read
+    needs: resolve-pr
+    if: needs.resolve-pr.outputs.number != ''
+    concurrency:
+      group: pr-labels-${{ needs.resolve-pr.outputs.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        if: needs.resolve-pr.outputs.lookup != ''
+        id: app-token
+        with:
+          client-id: ${{ vars.ANSIBLE_ORG_MEMBERS_READ_ONLY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ANSIBLE_ORG_MEMBERS_READ_ONLY_APP_PRIVATE_KEY }}
+          owner: ansible
+          permission-members: read
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        if: needs.resolve-pr.outputs.lookup != ''
+        id: membership
+        env:
+          LOGIN: ${{ needs.resolve-pr.outputs.lookup }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            try {
+              const { status } = await github.rest.orgs.checkMembershipForUser({ org: 'ansible', username: process.env.LOGIN });
+              return status === 204;
+            } catch (e) {
+              if (e.status === 404) return false;
+              throw e;
+            }
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        id: labeler
+        env:
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
+          HAS_SONAR_TOKEN: ${{ secrets.CICD_ORG_SONAR_TOKEN_CICD_BOT != '' }}
+          ORG_MEMBER: ${{ steps.membership.outputs.result }}
+          USERNAME_MAPPING: ${{ secrets.USERNAME_MAPPING }}
+        with:
+          script: |
+            const LABELS = {
+              'Ready-for-review': { color: '0e8a16', description: 'PR is ready for review' },
+              'fix-ci': { color: 'd93f0b', description: 'CI is failing — fix before review' },
+              'blocked': { color: 'b60205', description: 'PR is blocked' },
+              'WIP': { color: 'fbca04', description: 'Work in progress' },
+              'Review-provided': { color: '1d76db', description: 'Review has been submitted' },
+              'Community': { color: '5319e7', description: 'Community contribution' },
+              'Ready-to-merge': { color: '0e8a16', description: 'PR is approved and CI is passing' },
+            };
+
+            const { owner, repo } = context.repo;
+
+            const prNumber = Number(process.env.PR_NUMBER);
+
+            // --- Fetch fresh PR data ---
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: prNumber,
+            });
+
+            // --- Merged / closed: remove all managed labels ---
+            if (pr.state !== 'open') {
+              const currentLabels = new Set(pr.labels.map(l => l.name.toLowerCase()));
+              for (const name of Object.keys(LABELS)) {
+                if (currentLabels.has(name.toLowerCase())) {
+                  try {
+                    await github.rest.issues.removeLabel({
+                      owner, repo, issue_number: prNumber, name,
+                    });
+                    core.info(`Removed label: ${name}`);
+                  } catch (e) {
+                    if (e.status !== 404) throw e;
+                  }
+                }
+              }
+              core.info('PR closed/merged — removed all managed labels');
+              return;
+            }
+
+            // --- Ensure labels exist ---
+            for (const [name, config] of Object.entries(LABELS)) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name });
+              } catch (e) {
+                if (e.status === 404) {
+                  try {
+                    await github.rest.issues.createLabel({
+                      owner, repo, name,
+                      color: config.color,
+                      description: config.description,
+                    });
+                    core.info(`Created label: ${name}`);
+                  } catch (createErr) {
+                    if (createErr.status !== 422) throw createErr;
+                    core.info(`Label ${name} already created by another run`);
+                  }
+                }
+              }
+            }
+
+            // --- Helpers ---
+            const currentLabels = new Set(pr.labels.map(l => l.name.toLowerCase()));
+
+            // --- Detect synchronize (new push) ---
+            const isSynchronize = context.eventName === 'pull_request_target'
+              && context.payload.action === 'synchronize';
+
+            // --- Detect manually changed labels ---
+            const managedLabelNames = new Set(Object.keys(LABELS).map(n => n.toLowerCase()));
+            const manualOverrides = new Set();
+
+            if (!isSynchronize) {
+              try {
+                const timelineEvents = await github.paginate(
+                  github.rest.issues.listEventsForTimeline,
+                  { owner, repo, issue_number: prNumber, per_page: 100 }
+                );
+                const lastActorByLabel = new Map();
+                for (const event of timelineEvents) {
+                  if ((event.event === 'labeled' || event.event === 'unlabeled')
+                      && event.label
+                      && managedLabelNames.has(event.label.name.toLowerCase())) {
+                    lastActorByLabel.set(event.label.name.toLowerCase(), event.actor?.login || '');
+                  }
+                }
+                for (const [labelName, actor] of lastActorByLabel) {
+                  if (actor && actor !== 'github-actions[bot]') {
+                    manualOverrides.add(labelName);
+                    core.info(`Label "${labelName}" last changed by ${actor} — skipping automation`);
+                  }
+                }
+              } catch (e) {
+                core.warning(`Failed to fetch timeline events: ${e.message}`);
+              }
+            }
+
+            function hasLabel(name) {
+              return currentLabels.has(name.toLowerCase());
+            }
+
+            async function addLabel(name) {
+              if (manualOverrides.has(name.toLowerCase())) {
+                core.info(`Skipping add "${name}" — manually overridden`);
+                return;
+              }
+              if (!hasLabel(name)) {
+                await github.rest.issues.addLabels({
+                  owner, repo, issue_number: prNumber, labels: [name],
+                });
+                currentLabels.add(name.toLowerCase());
+                core.info(`Added label: ${name}`);
+              }
+            }
+
+            async function removeLabel(name, { force = false } = {}) {
+              if (!force && manualOverrides.has(name.toLowerCase())) {
+                core.info(`Skipping remove "${name}" — manually overridden`);
+                return;
+              }
+              if (hasLabel(name)) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner, repo, issue_number: prNumber, name,
+                  });
+                  currentLabels.delete(name.toLowerCase());
+                  core.info(`Removed label: ${name}`);
+                } catch (e) {
+                  if (e.status !== 404) throw e;
+                }
+              }
+            }
+
+            // --- Parse username mapping from secret (if available) ---
+            let usernameMapping = {};
+            const mappingRaw = process.env.USERNAME_MAPPING;
+            if (mappingRaw) {
+              try {
+                usernameMapping = JSON.parse(mappingRaw);
+                core.info(`Username mapping loaded (${Object.keys(usernameMapping).length} entries)`);
+              } catch (e) {
+                core.warning(`Failed to parse USERNAME_MAPPING secret: ${e.message}`);
+              }
+            }
+
+            // --- Auto-assign author ---
+            if (context.payload.action === 'opened' && !pr.assignees.length) {
+              try {
+                const { status } = await github.request(
+                  'GET /repos/{owner}/{repo}/assignees/{assignee}',
+                  { owner, repo, assignee: pr.user.login }
+                );
+                if (status === 204) {
+                  await github.rest.issues.addAssignees({
+                    owner, repo, issue_number: prNumber,
+                    assignees: [pr.user.login],
+                  });
+                  core.info(`Assigned ${pr.user.login} to PR`);
+                }
+              } catch (e) {
+                core.warning(`Could not auto-assign ${pr.user.login}: ${e.message}`);
+              }
+            }
+
+            // --- WIP ---
+            const isWip = pr.draft || /\b(WIP|DRAFT)\b/i.test(pr.title);
+            if (isWip) {
+              await addLabel('WIP');
+              await removeLabel('Ready-for-review');
+            } else {
+              await removeLabel('WIP');
+            }
+
+            // --- Community ---
+            const internalAssociations = new Set(['MEMBER', 'COLLABORATOR', 'OWNER']);
+            let isInternal = internalAssociations.has(pr.author_association) || process.env.ORG_MEMBER === 'true';
+
+            if (!isInternal && Object.keys(usernameMapping).length > 0) {
+              const normalizedMapping = Object.fromEntries(
+                Object.entries(usernameMapping).map(([k, v]) => [k.toLowerCase(), v])
+              );
+              if (normalizedMapping[pr.user.login.toLowerCase()]) {
+                isInternal = true;
+                core.info(`${pr.user.login} found in USERNAME_MAPPING secret`);
+              }
+            }
+
+            if (!isInternal) {
+              await addLabel('Community');
+            } else {
+              await removeLabel('Community');
+            }
+
+            // --- Reviews (latest state per reviewer) ---
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner, repo, pull_number: prNumber, per_page: 100,
+            });
+            const latestByReviewer = new Map();
+            for (const r of reviews) {
+              if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state) && r.user && r.user.login !== pr.user.login) {
+                latestByReviewer.set(r.user.login, r.state);
+              }
+            }
+            const reviewStates = [...latestByReviewer.values()];
+            const hasReviews = reviewStates.some(state => state !== 'DISMISSED');
+            const hasApproval = reviewStates.includes('APPROVED');
+            const hasChangesRequested = reviewStates.includes('CHANGES_REQUESTED');
+
+            if (hasReviews) {
+              await addLabel('Review-provided');
+              await removeLabel('Ready-for-review');
+            } else {
+              await removeLabel('Review-provided');
+            }
+
+            // --- CI status ---
+            let ciPassed = false;
+
+            if (isSynchronize) {
+              await removeLabel('fix-ci');
+              await removeLabel('blocked');
+              await removeLabel('Ready-for-review');
+              await removeLabel('Ready-to-merge');
+              core.info('Cleared stale CI labels after new push');
+            } else {
+              const checks = await github.paginate(github.rest.checks.listForRef, {
+                owner, repo, ref: pr.head.sha, per_page: 100, filter: 'latest',
+              });
+              const tracked = checks.filter(cr => !['label', 'resolve-pr'].includes(cr.name));
+              const gating = tracked.filter(cr => !cr.name.endsWith('atf-tests-pull-request'));
+              const expected = new Map([['pr-checks', 'github-actions'], ['validate', 'github-actions']]);
+              if (pr.base.ref === 'devel') {
+                expected.set('pytest', 'github-actions');
+                // Pytest uploads Sonar input only when PR CI can access its secret.
+                if (process.env.HAS_SONAR_TOKEN === 'true' && pr.head.repo?.id === pr.base.repo.id
+                    && pr.user.login !== 'dependabot[bot]') {
+                  expected.set('SonarCloud Code Analysis', 'sonarqubecloud');
+                }
+              }
+              const required = cr => expected.has(cr.name) && expected.get(cr.name) === cr.app?.slug;
+              const missing = [...expected.keys()].filter(name => !gating.some(cr => required(cr) && cr.name === name));
+              const failed = gating.some(cr => cr.status === 'completed' &&
+                !(required(cr) ? ['success'] : ['success', 'neutral', 'skipped']).includes(cr.conclusion));
+              ciPassed = !failed && !missing.length && tracked.every(cr => cr.status === 'completed');
+              if (failed) {
+                await addLabel('fix-ci');
+                await addLabel('blocked');
+              } else if (ciPassed) {
+                await removeLabel('fix-ci');
+                await removeLabel('blocked');
+              } else {
+                core.info(`Waiting for CI. Missing required checks: ${missing.join(', ') || 'none'}`);
+              }
+              if (ciPassed && !isWip && !hasReviews) await addLabel('Ready-for-review');
+              else await removeLabel('Ready-for-review');
+            }
+
+            // --- Ready to merge ---
+            const alreadyReadyToMerge = hasLabel('Ready-to-merge');
+            const isBlockedByLabel = hasLabel('blocked') || hasLabel('do-not-merge');
+            let ready = hasApproval && !hasChangesRequested && ciPassed && !isWip && !isBlockedByLabel;
+            if (ready) {
+              // A submitted approval need not satisfy the base branch's review rules.
+              const { repository } = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) { pullRequest(number: $number) { reviewDecision } }
+                }`, { owner, repo, number: prNumber }
+              );
+              const decision = repository.pullRequest.reviewDecision;
+              ready = decision === null || decision === 'APPROVED';
+            }
+            if (ready) {
+              await addLabel('Ready-to-merge');
+              await removeLabel('Ready-for-review');
+
+              if (!alreadyReadyToMerge && hasLabel('Ready-to-merge')) {
+                const normalizedMappingForSlack = Object.fromEntries(
+                  Object.entries(usernameMapping).map(([k, v]) => [k.toLowerCase(), v])
+                );
+                let mention = '';
+                const authorSlackId = normalizedMappingForSlack[pr.user.login.toLowerCase()];
+                if (authorSlackId) {
+                  mention = `<@${authorSlackId}>`;
+                } else {
+                  const reviewers = pr.requested_reviewers || [];
+                  for (const reviewer of reviewers) {
+                    const reviewerSlackId = normalizedMappingForSlack[reviewer.login.toLowerCase()];
+                    if (reviewerSlackId) {
+                      mention = `<@${reviewerSlackId}>`;
+                      core.info(`Author not in USERNAME_MAPPING — mentioning reviewer ${reviewer.login}`);
+                      break;
+                    }
+                  }
+                  if (!mention) {
+                    mention = pr.user.login;
+                  }
+                }
+
+                core.setOutput('notify', 'true');
+                core.setOutput('slack_mention', mention);
+                core.setOutput('pr_url', pr.html_url);
+                const safeTitle = pr.title.replace(/[^\x20-\x7E]/g, '').slice(0, 200);
+                core.setOutput('pr_title', safeTitle);
+              }
+            } else {
+              // An explicit merge hold wins over even a manually added readiness label.
+              await removeLabel('Ready-to-merge', { force: isBlockedByLabel });
+            }
+
+      - name: Notify Slack
+        if: steps.labeler.outputs.notify == 'true'
+        continue-on-error: true
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL: ${{ secrets.SLACK_CHANNEL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_MENTION: ${{ steps.labeler.outputs.slack_mention }}
+          PR_URL: ${{ steps.labeler.outputs.pr_url }}
+          PR_TITLE: ${{ steps.labeler.outputs.pr_title }}
+        run: |
+          set -eo pipefail
+          if [ -n "$SLACK_WEBHOOK_URL" ]; then
+            SAFE_TITLE=$(echo "$PR_TITLE" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+            MESSAGE="${SLACK_MENTION} your PR is ready to merge: <${PR_URL}|${SAFE_TITLE}>"
+            PAYLOAD=$(jq -n --arg text "$MESSAGE" '{text: $text, unfurl_links: false}')
+            curl -sf -X POST "$SLACK_WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD"
+            exit $?
+          fi
+          if [ -z "$SLACK_BOT_TOKEN" ] || [ -z "$SLACK_CHANNEL" ]; then
+            echo "Slack not configured — set SLACK_WEBHOOK_URL or SLACK_BOT_TOKEN+SLACK_CHANNEL"
+            exit 0
+          fi
+          SAFE_TITLE=$(echo "$PR_TITLE" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+          MESSAGE="${SLACK_MENTION} your PR is ready to merge: <${PR_URL}|${SAFE_TITLE}>"
+          PAYLOAD=$(jq -n --arg channel "$SLACK_CHANNEL" --arg text "$MESSAGE" \
+            '{channel: $channel, text: $text, unfurl_links: false}')
+          curl -sf -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" | jq -e 'if .ok then true else error(.error) end'

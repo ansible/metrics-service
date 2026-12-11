@@ -311,7 +311,7 @@ if (env_settings := Path(apps_settings_dir / f"{environment}.py")).exists():
 
 # load local dev settings if exists
 if (dev_file := Path(BASE_DIR / "settings.local.py")).exists():
-    DYNACONF.load_file(dev_file)
+    DYNACONF.load_file(dev_file, run_hooks=False)
 
 # DAB default and DAB conditionals that needs to load after project and app settings.
 load_dab_settings(DYNACONF)
@@ -333,14 +333,23 @@ if not DYNACONF.get("IS_RUNNING_TESTS") and DYNACONF.get("DEBUG"):
         DYNACONF.set("MIDDLEWARE", "@merge_unique debug_toolbar.middleware.DebugToolbarMiddleware")
         DYNACONF.set("DEBUG_TOOLBAR_CONFIG", {"SHOW_TOOLBAR_CALLBACK": lambda request: True})
 
-# This executes the hooks deferred from application settings to execute later.
-# TODO(rochacbruno): Move this internally to DAB as a helper method.
+# Post hooks run after DAB and all override files. Register applications in a settings
+# file before this point so DAB can process their conditional defaults; post hooks are
+# for deriving or normalizing values from the completed settings.
+# Dynaconf 3.2 stores post hooks on Settings; Dynaconf 3.3 stores them on the core config.
+_post_hooks = getattr(DYNACONF, "_post_hooks", None)
+if _post_hooks is None:
+    _post_hooks = getattr(
+        getattr(getattr(DYNACONF, "__core__", None), "config", None),
+        "post_hooks",
+        [],
+    )
 execute_instance_hooks(
     DYNACONF,  # type: ignore
     "post",
     [
         _hook
-        for _hook in getattr(DYNACONF, "_post_hooks", [])
+        for _hook in _post_hooks
         if getattr(_hook, "_dynaconf_hook", False) is True and not getattr(_hook, "_called", False)
     ],
 )

@@ -8,11 +8,16 @@ Checks one UTC day and repairs what the hourly hooks missed:
    backfill path; extra local jobs are only reported.
 2. Host summaries: count per job; jobs that differ are re-synced through ``sync_dashboard_host_summaries``.
 3. Labels: count per job; jobs that differ get their labels re-synced from the Controller.
+
+In steps 2 and 3, a stored job that has no rows on the Controller counts as 0 and its local rows are deleted.
+This does not apply to extra local jobs (not on the Controller for that day): they keep their rows. Right before
+deleting, each batch of jobs is checked again to still be on the Controller, so a job deleted there during the run
+keeps its rows too.
 """
 
 import logging
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -273,22 +278,117 @@ def local_host_summary_counts(since: datetime, until: datetime) -> dict[int, int
     return dict(rows)
 
 
-def mismatched_count_jobs(controller: dict[int, int], local: dict[int, int]) -> list[int]:
-    """Return the jobs whose local count differs; only jobs with rows on the Controller are compared."""
-    return sorted(job_id for job_id, count in controller.items() if local.get(job_id, 0) != count)
+def mismatched_count_jobs(controller: dict[int, int], local: dict[int, int], extra: set[int]) -> list[int]:
+    """
+    Return the jobs whose local count differs from the Controller count.
+
+    A job missing from *controller* has no rows there (count 0). Local-only jobs in *extra* are not on the Controller
+    for that day, so they are not compared: extra local jobs are only reported. Every other stored job of the day is
+    a Controller job of that day, because the job reconciliation found the same job IDs on both sides (equal digests
+    in matching minutes, ``compare_jobs`` in the others).
+    """
+    job_ids = controller.keys() | (local.keys() - extra)
+    return sorted(job_id for job_id in job_ids if local.get(job_id, 0) != controller.get(job_id, 0))
+
+
+def still_on_controller(db_connection: Any, since: datetime, until: datetime, job_ids: list[int]) -> set[int]:
+    """
+    Return the stored jobs among *job_ids* that are still Controller jobs of the window, in the same finish minute.
+
+    Checked right before stale rows are deleted: a job deleted on the Controller after the job reconciliation has
+    no host summaries or labels there either, and must keep its local rows like an extra local job.
+    """
+    rows = (
+        _local_jobs(since, until)
+        .filter(job_id__in=job_ids)
+        .annotate(minute=TruncMinute("finished", tzinfo=UTC))
+        .values_list("job_id", "minute")
+    )
+    local = {job_id: _minute(minute) for job_id, minute in rows}
+    if not local:
+        return set()
+    controller = controller_job_minutes(db_connection, since, until, sorted(set(local.values())))
+    return {job_id for job_id, minute in local.items() if controller.get(job_id) == minute}
+
+
+def clear_stale_rows(
+    db_connection: Any,
+    day_label: str,
+    window: tuple[datetime, datetime],
+    job_ids: list[int],
+    model: type[JobHostSummary] | type[JobLabel],
+) -> Iterator[tuple[int, int]]:
+    """
+    Delete the local *model* rows of *job_ids*, jobs without such rows on the Controller.
+
+    Per batch, the jobs are checked with ``still_on_controller`` right before the delete; jobs that are not confirmed
+    keep their rows and are logged with their batch. Yields ``(jobs cleared, jobs failed)`` per batch; only jobs with
+    local rows are counted, unless the rows of the batch could not even be read: then all confirmed jobs of the batch
+    count as failed.
+    """
+    kind = "host summaries" if model is JobHostSummary else "labels"
+    for batch in _batches(sorted(job_ids)):
+        confirmed = sorted(still_on_controller(db_connection, *window, batch))
+        unconfirmed = sorted(set(batch) - set(confirmed))
+        if unconfirmed:
+            logger.warning(
+                "%s: %s stored job(s) of %s not on the Controller for that day in the same finish minute, their %s "
+                "are left as they are. First IDs: %s",
+                TASK_NAME,
+                len(unconfirmed),
+                day_label,
+                kind,
+                unconfirmed[:REPORTED_JOB_IDS],
+            )
+        with_rows: set[int] = set()
+        try:
+            with transaction.atomic():
+                rows = model.objects.filter(job_data__job_id__in=confirmed)
+                with_rows = set(rows.values_list("job_data__job_id", flat=True).distinct())
+                if with_rows:
+                    rows.delete()
+        except Exception:
+            failed = sorted(with_rows or confirmed)
+            logger.exception(
+                "%s: error clearing %s of %s job(s). First IDs: %s",
+                TASK_NAME,
+                kind,
+                len(failed),
+                failed[:REPORTED_JOB_IDS],
+            )
+            yield 0, len(failed)
+            continue
+        yield len(with_rows), 0
+
+
+def _warn_skipped(job_ids: list[int], kind: str) -> None:
+    """Log the jobs skipped by a re-sync: they had *kind* on the Controller when counted, but none when fetched."""
+    if job_ids:
+        logger.warning(
+            "%s: %s job(s) had %s on the Controller when counted but none when fetched (job or %s deleted "
+            "meanwhile), local ones are left as they are; the next run checks them again. First IDs: %s",
+            TASK_NAME,
+            len(job_ids),
+            kind,
+            kind,
+            job_ids[:REPORTED_JOB_IDS],
+        )
 
 
 def repair_host_summaries(db_connection: Any, job_ids: list[int], day: date) -> Iterator[tuple[int, int]]:
-    """Re-sync all host summaries of the stored jobs among *job_ids*. Yields ``(repaired, failed)`` per batch."""
+    """
+    Re-sync all host summaries of the stored jobs among *job_ids*. Yields ``(repaired, failed)`` per batch.
+
+    The jobs had host summaries on the Controller when counted. Jobs without host summaries in the fetch are skipped
+    and logged: they were deleted on the Controller meanwhile, or their host summaries were.
+    """
     for batch in _batches(sorted(job_ids)):
         stored = sorted(JobData.objects.filter(job_id__in=batch).values_list("job_id", flat=True))
         if not stored:
             continue
-        rows = [
-            {"job_remote_id": job_id, **summary}
-            for job_id, summaries in _fetch_host_summaries(db_connection, stored).items()
-            for summary in summaries
-        ]
+        fetched = _fetch_host_summaries(db_connection, stored)
+        _warn_skipped([job_id for job_id in stored if not fetched.get(job_id)], "host summaries")
+        rows = [{"job_remote_id": job_id, **summary} for job_id, summaries in fetched.items() for summary in summaries]
         if not rows:
             continue
         result = sync_dashboard_host_summaries(
@@ -331,7 +431,9 @@ def repair_labels(db_connection: Any, job_ids: list[int]) -> Iterator[tuple[int,
     """
     Re-sync the labels of the stored jobs among *job_ids*, one transaction per job. Yields ``(repaired, failed)``.
 
-    Duplicate local rows (JobLabel has no unique constraint) are removed too, otherwise the count never matches.
+    The jobs had labels on the Controller when counted. Jobs without labels in the fetch are skipped and logged: they
+    were deleted on the Controller meanwhile, or their labels were removed; the next run checks them again. Duplicate
+    local rows (JobLabel has no unique constraint) are removed too, otherwise the count never matches.
     """
     for batch in _batches(sorted(job_ids)):
         stored = {job.job_id: job for job in JobData.objects.filter(job_id__in=batch)}
@@ -346,13 +448,14 @@ def repair_labels(db_connection: Any, job_ids: list[int]) -> Iterator[tuple[int,
                 duplicates.setdefault(label.job_data.job_id, []).append(label.pk)
             else:
                 job_labels[label.label_id] = label
+        _warn_skipped(sorted(stored.keys() - labels.keys()), "labels")
         repaired = failed = 0
-        for job_id in sorted(stored):
+        for job_id in sorted(stored.keys() & labels.keys()):
             try:
                 with transaction.atomic():
                     if duplicates.get(job_id):
                         JobLabel.objects.filter(pk__in=duplicates[job_id]).delete()
-                    JobData._sync_labels(stored[job_id], labels.get(job_id, []), existing.get(job_id, {}))
+                    JobData._sync_labels(stored[job_id], labels[job_id], existing.get(job_id, {}))
                 repaired += 1
             except Exception:
                 logger.exception("%s: error syncing labels of job %s", TASK_NAME, job_id)
@@ -371,7 +474,8 @@ def unfinished_hook_tasks(day: date) -> int:
     return Task.objects.filter(names).filter(unfinished).count()
 
 
-def _reconcile_jobs(db_connection: Any, report: ReconcileReport, since: datetime, until: datetime) -> None:
+def _reconcile_jobs(db_connection: Any, report: ReconcileReport, since: datetime, until: datetime) -> set[int]:
+    """Compare and repair the jobs of the day; return all extra local job IDs (the report lists the first 100)."""
     controller = controller_minute_aggregate(db_connection, since, until)
     local = local_minute_aggregate(since, until)
     report.controller_job_count = sum(count for count, _ in controller.values())
@@ -380,7 +484,7 @@ def _reconcile_jobs(db_connection: Any, report: ReconcileReport, since: datetime
     minutes = mismatched_minutes(controller, local)
     report.mismatched_minutes = len(minutes)
     if not minutes:
-        return
+        return set()
 
     missing, extra = compare_jobs(
         controller_job_minutes(db_connection, since, until, minutes), local_job_minutes(since, until, minutes)
@@ -403,24 +507,60 @@ def _reconcile_jobs(db_connection: Any, report: ReconcileReport, since: datetime
         failed = sorted(failed + batch_failed)
         report.failed_job_count = len(failed)
         report.failed_jobs = failed[:REPORTED_JOB_IDS]
+    return set(extra)
 
 
-def _reconcile_host_summaries(db_connection: Any, report: ReconcileReport, since: datetime, until: datetime) -> None:
+def _repair_mismatched(
+    db_connection: Any,
+    day_label: str,
+    window: tuple[datetime, datetime],
+    controller: dict[int, int],
+    job_ids: list[int],
+    model: type[JobHostSummary] | type[JobLabel],
+    resync: Callable[[list[int]], Iterator[tuple[int, int]]],
+) -> Iterator[tuple[int, int]]:
+    """Clear jobs without rows on the Controller first, then re-sync the others. Yields ``(repaired, failed)``."""
+    yield from clear_stale_rows(
+        db_connection, day_label, window, [job_id for job_id in job_ids if job_id not in controller], model
+    )
+    yield from resync([job_id for job_id in job_ids if job_id in controller])
+
+
+def _reconcile_host_summaries(
+    db_connection: Any, report: ReconcileReport, since: datetime, until: datetime, extra: set[int]
+) -> None:
     controller = controller_host_summary_counts(db_connection, since, until)
-    local = local_host_summary_counts(since, until)
-    job_ids = mismatched_count_jobs(controller, local)
+    job_ids = mismatched_count_jobs(controller, local_host_summary_counts(since, until), extra)
     report.mismatched_host_summary_jobs = len(job_ids)
-    for repaired, failed in repair_host_summaries(db_connection, job_ids, date.fromisoformat(report.day)):
+    day = date.fromisoformat(report.day)
+    for repaired, failed in _repair_mismatched(
+        db_connection,
+        report.day,
+        (since, until),
+        controller,
+        job_ids,
+        JobHostSummary,
+        lambda ids: repair_host_summaries(db_connection, ids, day),
+    ):
         report.repaired_host_summary_jobs += repaired
         report.failed_host_summary_jobs += failed
 
 
-def _reconcile_labels(db_connection: Any, report: ReconcileReport, since: datetime, until: datetime) -> None:
-    job_ids = mismatched_count_jobs(
-        controller_label_counts(db_connection, since, until), local_label_counts(since, until)
-    )
+def _reconcile_labels(
+    db_connection: Any, report: ReconcileReport, since: datetime, until: datetime, extra: set[int]
+) -> None:
+    controller = controller_label_counts(db_connection, since, until)
+    job_ids = mismatched_count_jobs(controller, local_label_counts(since, until), extra)
     report.mismatched_label_jobs = len(job_ids)
-    for repaired, failed in repair_labels(db_connection, job_ids):
+    for repaired, failed in _repair_mismatched(
+        db_connection,
+        report.day,
+        (since, until),
+        controller,
+        job_ids,
+        JobLabel,
+        lambda ids: repair_labels(db_connection, ids),
+    ):
         report.repaired_label_jobs += repaired
         report.failed_label_jobs += failed
 
@@ -454,9 +594,9 @@ def _run(report: ReconcileReport) -> str | None:
             report.reconcile_status = SKIPPED
             return f"Reconciliation of {report.day} skipped: {report.skip_reason}; retrying later" if retry else None
         db_connection = get_db_connection("awx")
-        _reconcile_jobs(db_connection, report, since, until)
-        _reconcile_host_summaries(db_connection, report, since, until)
-        _reconcile_labels(db_connection, report, since, until)
+        extra = _reconcile_jobs(db_connection, report, since, until)
+        _reconcile_host_summaries(db_connection, report, since, until, extra)
+        _reconcile_labels(db_connection, report, since, until, extra)
     except Exception as e:
         logger.exception("%s: reconciliation of %s failed", TASK_NAME, report.day)
         report.reconcile_status = FAILED
