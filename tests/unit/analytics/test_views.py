@@ -154,6 +154,60 @@ def test_openapi_associates_every_enabled_collector_with_a_payload_schema():
     assert {parameter["name"] for parameter in operation["parameters"]} >= {"page", "page_size", "since", "until"}
 
 
+def test_openapi_omits_withheld_columns_from_collector_components():
+    """A column the API withholds must not be advertised by the component documenting it."""
+    from drf_spectacular.generators import SchemaGenerator
+
+    from apps.analytics.registry import enabled_collectors
+
+    components = SchemaGenerator().get_schema(request=None, public=True)["components"]["schemas"]
+    withholding = [entry for entry in enabled_collectors().values() if entry.exclude_columns]
+    assert withholding, "no collector withholds a column; this test would pass vacuously"
+
+    for entry in withholding:
+        # Only array payloads withhold anything today, and the other shapes name their record
+        # component differently - revisit this lookup if that changes.
+        assert entry.payload_shape == "array", entry.name
+        declared = set(components[entry.payload_schema.name]["properties"])
+        assert declared.isdisjoint(entry.exclude_columns), entry.name
+        # The schema still describes the collector's real output; only the component hides it.
+        assert set(entry.exclude_columns) <= {field.name for field in entry.payload_schema.item_fields}
+
+
+@pytest.mark.parametrize("shape", ("array", "object", "keyed_object"))
+def test_payload_field_omits_excluded_columns_at_record_level(shape):
+    """Serializer exclusions follow the record location for every supported payload shape."""
+    from apps.analytics.payload_schemas import PayloadField, PayloadSchema
+    from apps.analytics.v1.serializers import _payload_field
+
+    fields = (
+        PayloadField("visible", "string"),
+        PayloadField("withheld", "string"),
+    )
+    if shape == "array":
+        schema = PayloadSchema("SyntheticArrayPayload", "array", "array", item_fields=fields)
+        record_fields = schema.item_fields
+    elif shape == "object":
+        schema = PayloadSchema("SyntheticObjectPayload", "object", "object", fields=fields)
+        record_fields = schema.fields
+    else:
+        record = PayloadField("SyntheticRecord", "object", fields=fields)
+        schema = PayloadSchema(
+            "SyntheticKeyedPayload",
+            "object",
+            "keyed object",
+            additional_properties=record,
+            key_field="id",
+        )
+        record_fields = schema.additional_properties.fields
+
+    payload_field = _payload_field(schema, ("withheld",))
+    record_serializer = payload_field.child if shape != "object" else payload_field
+
+    assert set(record_serializer.fields) == {"visible"}
+    assert {field.name for field in record_fields} == {"visible", "withheld"}
+
+
 def test_rows_browsable_response_shows_field_description(authenticated_client):
     response = authenticated_client.get(f"{ROOT}{CONFIG}/", HTTP_ACCEPT="text/html")
 
