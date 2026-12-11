@@ -72,23 +72,6 @@ if flag_state_path not in paths:
     data["paths"] = paths = new_paths
     print("  [JSON] added feature_flags_state endpoint")
 
-# 3. Teams org disassociation: remove requestBody, simplify 200 response
-disassoc = "/api/v1/teams/{id}/organization/disassociate/"
-if disassoc in paths:
-    for method in ("post", "put", "patch"):
-        if method in paths[disassoc]:
-            op = paths[disassoc][method]
-            if op.pop("requestBody", None):
-                print(f"  [JSON] removed requestBody from {disassoc} [{method}]")
-            if "200" in op.get("responses", {}):
-                op["responses"]["200"] = {"description": "No response body"}
-                print(f"  [JSON] simplified 200 response for {disassoc} [{method}]")
-
-# 4. Remove OrganizationDisassociate component schemas (removed in DAB update)
-for key in ["OrganizationDisassociate", "OrganizationDisassociateRequest"]:
-    if data["components"]["schemas"].pop(key, None):
-        print(f"  [JSON] removed schema: {key}")
-
 # Write with spectacular's native format: indent=4, no trailing newline
 p.write_text(json.dumps(data, indent=4))
 print("JSON patches done.")
@@ -160,69 +143,6 @@ if "/api/v1/feature_flags_state/" not in content:
         print("  [YAML] added feature_flags_state endpoint")
     else:
         print("  [YAML] WARNING: could not find /api/v1/organizations/ anchor")
-
-# 3. Remove requestBody from teams org disassociation
-rb_pattern = (
-    r"      requestBody:\n"
-    r"        content:\n"
-    r"          application/json:\n"
-    r"            schema:\n"
-    r"              \$ref: '#/components/schemas/OrganizationDisassociateRequest'\n"
-    r"          application/x-www-form-urlencoded:\n"
-    r"            schema:\n"
-    r"              \$ref: '#/components/schemas/OrganizationDisassociateRequest'\n"
-    r"          multipart/form-data:\n"
-    r"            schema:\n"
-    r"              \$ref: '#/components/schemas/OrganizationDisassociateRequest'\n"
-    r"        required: true\n"
-)
-content, n = re.subn(rb_pattern, "", content)
-if n:
-    print(f"  [YAML] removed requestBody from org disassociation ({n})")
-
-resp_pattern = (
-    r"(        '200':\n)"
-    r"          content:\n"
-    r"            application/json:\n"
-    r"              schema:\n"
-    r"                \$ref: '#/components/schemas/OrganizationDisassociate'\n"
-    r"          description: ''\n"
-    r"(      x-ai-description: Disassociate organization from a team)"
-)
-content, n = re.subn(resp_pattern, r"\1          description: No response body\n\2", content)
-if n:
-    print(f"  [YAML] fixed 200 response for org disassociation ({n})")
-
-# 4. Remove OrganizationDisassociate component schemas
-schemas_pattern = (
-    r"    OrganizationDisassociate:\n"
-    r"      type: object\n"
-    r"      description: Serializer used for removing objects that are currently associated\n"
-    r"        via a many-to-many relationship\n"
-    r"      properties:\n"
-    r"        instances:\n"
-    r"          type: array\n"
-    r"          items:\n"
-    r"            type: integer\n"
-    r"          description: A list of organizations to remove from this relationship\.\n"
-    r"      required:\n"
-    r"      - instances\n"
-    r"    OrganizationDisassociateRequest:\n"
-    r"      type: object\n"
-    r"      description: Serializer used for removing objects that are currently associated\n"
-    r"        via a many-to-many relationship\n"
-    r"      properties:\n"
-    r"        instances:\n"
-    r"          type: array\n"
-    r"          items:\n"
-    r"            type: integer\n"
-    r"          description: A list of organizations to remove from this relationship\.\n"
-    r"      required:\n"
-    r"      - instances\n"
-)
-content, n = re.subn(schemas_pattern, "", content)
-if n:
-    print(f"  [YAML] removed OrganizationDisassociate schemas ({n})")
 
 yp.write_text(content)
 print("YAML patches done.")
