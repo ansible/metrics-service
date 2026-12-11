@@ -8,6 +8,18 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "aioodbc"
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyodbc" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/45/87/3a7580938f217212a574ba0d1af78203fc278fc439815f3fc515a7fdc12b/aioodbc-0.5.0.tar.gz", hash = "sha256:cbccd89ce595c033a49c9e6b4b55bbace7613a104b8a46e3d4c58c4bc4f25075", size = 41298, upload-time = "2023-10-28T21:37:29.966Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b0/80/4d1565bc16b53cd603c73dc4bc770e2e6418d957417e05031314760dc28c/aioodbc-0.5.0-py3-none-any.whl", hash = "sha256:bcaf16f007855fa4bf0ce6754b1f72c6c5a3d544188849577ddd55c5dc42985e", size = 19449, upload-time = "2023-10-28T21:37:28.51Z" },
+]
+
+[[package]]
 name = "alabaster"
 version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -57,30 +69,30 @@ wheels = [
 
 [[package]]
 name = "boto3"
-version = "1.35.96"
+version = "1.44.23"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
     { name = "jmespath" },
     { name = "s3transfer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fc/6c/ea481adf32791472885664224ac8e5269a4429db2e510d9fa56c493407e9/boto3-1.35.96.tar.gz", hash = "sha256:bace02ef2181d176cedc1f8f90c95c301bb7c555db124cf80bc193cbb52a7c64", size = 110999, upload-time = "2025-01-09T20:20:32.137Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3a/94/f7e2a3f9fa00a4e25d2e7be96ae13748c354713e88646a3d53295d009742/boto3-1.44.23.tar.gz", hash = "sha256:9f0b1f57a34c8d134fd2ad8913c143c9e9ba472cbe32259ae0a19b0fe67b003e", size = 113882, upload-time = "2026-12-10T20:18:23.209Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/17/07/a1da47e567f7550783a6def2b1840d1b69c1f0cd4933e6f1c5942ff4a6c6/boto3-1.35.96-py3-none-any.whl", hash = "sha256:e6acb2380791b13d8fd55062d9bbc6e27c3ddb3e73cff71c4ca02e6743780c67", size = 139181, upload-time = "2025-01-09T20:20:27.849Z" },
+    { url = "https://files.pythonhosted.org/packages/17/22/3ae62a38bd9a4399f3e52ad131548c0c5bf2f93ea1525aa2d5cce0529630/boto3-1.44.23-py3-none-any.whl", hash = "sha256:f26832f5e8cc798122c6933390256bf08c741e3b28ec58054dad1947b0d2364f", size = 140848, upload-time = "2026-12-10T20:18:21.659Z" },
 ]
 
 [[package]]
 name = "botocore"
-version = "1.35.96"
+version = "1.44.23"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jmespath" },
     { name = "python-dateutil" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d3/b2/9b2558e3f0094eb4829338bca777fc0747ad69fa8fe0b5f692d7e4e86bea/botocore-1.35.96.tar.gz", hash = "sha256:385fd406ed14bdd624e082d3e15dd6575d490d5d7374fb02f0a798c3ca9ea802", size = 13488154, upload-time = "2025-01-09T20:20:11.813Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7a/a0/ae8430c1282830e1e8dc23f34f56b15325389fec8ee0e975b44513c1b576/botocore-1.44.23.tar.gz", hash = "sha256:839b05f77d46b7c2fda003c7274ae55bc3751516ad6213b707abf1687c3a6f4b", size = 17889125, upload-time = "2026-12-10T20:18:18.268Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/65/bc/9ba93a90b3f53afdd5d27c4a0b7bc19b5b9d6ad0e1489b4c5cd47ef6fbe4/botocore-1.35.96-py3-none-any.whl", hash = "sha256:b5f4cf11372aeccf87bb0b6148a020212c4c42fb5bcdebb6590bb10f6612b98e", size = 13289712, upload-time = "2025-01-09T20:20:05.707Z" },
+    { url = "https://files.pythonhosted.org/packages/60/8a/c4f06447ec238413a350937f96ad88bd00f2b820a70a0e5a98f7a6f9f7b5/botocore-1.44.23-py3-none-any.whl", hash = "sha256:881ae605df66fd9e45da8c8147ca20807a553bdf253da7432321db5c51b4bac8", size = 17595107, upload-time = "2026-12-10T20:18:14.812Z" },
 ]
 
 [[package]]
@@ -246,14 +258,20 @@ wheels = [
 
 [[package]]
 name = "dispatcherd"
-version = "2026.1.27"
+version = "2026.11.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/c5/2bf9f3f1a6e4ace7854e23484b80a812daa5bb13ae178bf436c98dac4b48/dispatcherd-2026.1.27.tar.gz", hash = "sha256:3ddd9c29eb17ff3eff1c2ebff97563d943a302743f7be9653829303e284fddcc", size = 133398, upload-time = "2026-01-27T15:39:04.417Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f8/ce/c79ffe9b2187efb3cc70716fdcccefca8a473ab5426891a938a94ba05963/dispatcherd-2026.11.19.tar.gz", hash = "sha256:8866c3702ed2ccc4f812d681580e9577af83051b9bf722d5f0a22175517a3d28", size = 191593, upload-time = "2026-11-19T20:19:02.067Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/50/35b1ec36d3cd0f9f9af320173ad74830e16630d8e994a88dd702a3597cdf/dispatcherd-2026.1.27-py3-none-any.whl", hash = "sha256:27468085045a4c90e1b3c6e9fb21c988d6c055b8b8fa797c9805c9b1c6b4fcff", size = 84966, upload-time = "2026-01-27T15:39:03.243Z" },
+    { url = "https://files.pythonhosted.org/packages/83/18/04e680bfe266fdab500e7259e8029916ed90b8661dba2f5bc62919cf3ee1/dispatcherd-2026.11.19-py3-none-any.whl", hash = "sha256:f00ff48ab9b97ea777e33fd00844d202f2bcf5224d522ec04be08846cf88a89d", size = 99979, upload-time = "2026-11-19T20:19:00.538Z" },
+]
+
+[package.optional-dependencies]
+sqlserver = [
+    { name = "aioodbc" },
+    { name = "pyodbc" },
 ]
 
 [[package]]
@@ -290,8 +308,8 @@ wheels = [
 
 [[package]]
 name = "django-ansible-base"
-version = "2026.11.3.0.dev14+gbf4d98d3d"
-source = { git = "https://github.com/ansible/django-ansible-base?rev=bf4d98d3d15fbdbf265c182f26fcc7c00028fa15#bf4d98d3d15fbdbf265c182f26fcc7c00028fa15" }
+version = "2026.11.24.0.dev29+gdf413ee07"
+source = { git = "https://github.com/ansible/django-ansible-base?rev=df413ee07d41b209a75a2404261f4fe679a4e2e7#df413ee07d41b209a75a2404261f4fe679a4e2e7" }
 dependencies = [
     { name = "cryptography" },
     { name = "django" },
@@ -746,6 +764,10 @@ ldap = [
     { name = "ldap-filter" },
     { name = "python-ldap" },
 ]
+mssql = [
+    { name = "dispatcherd", extra = ["sqlserver"] },
+    { name = "mssql-django" },
+]
 test = [
     { name = "coverage" },
     { name = "factory-boy" },
@@ -780,9 +802,10 @@ requires-dist = [
     { name = "apscheduler", specifier = ">=3.10.0" },
     { name = "coverage", marker = "extra == 'test'", specifier = ">=7.3" },
     { name = "croniter", specifier = ">=6.2.2" },
-    { name = "dispatcherd", specifier = ">=2026.1.27" },
+    { name = "dispatcherd", specifier = ">=2026.11.19" },
+    { name = "dispatcherd", extras = ["sqlserver"], marker = "extra == 'mssql'", specifier = ">=2026.11.19" },
     { name = "django", specifier = "~=5.2.20" },
-    { name = "django-ansible-base", extras = ["rest-filters", "jwt-consumer", "resource-registry", "rbac", "feature-flags", "api-documentation"], git = "https://github.com/ansible/django-ansible-base?rev=bf4d98d3d15fbdbf265c182f26fcc7c00028fa15" },
+    { name = "django-ansible-base", extras = ["rest-filters", "jwt-consumer", "resource-registry", "rbac", "feature-flags", "api-documentation"], git = "https://github.com/ansible/django-ansible-base?rev=df413ee07d41b209a75a2404261f4fe679a4e2e7" },
     { name = "django-auth-ldap", marker = "extra == 'ldap'", specifier = ">=5.2.0" },
     { name = "django-extensions", specifier = ">=3.2" },
     { name = "django-generate-series", specifier = ">=2026.2.1" },
@@ -792,7 +815,8 @@ requires-dist = [
     { name = "factory-boy", marker = "extra == 'test'", specifier = ">=3.3" },
     { name = "gunicorn", specifier = ">=23.0" },
     { name = "ldap-filter", marker = "extra == 'ldap'", specifier = ">=1.0.1" },
-    { name = "metrics-utility", specifier = ">=0.8.20261206" },
+    { name = "metrics-utility", specifier = ">=0.8.20261211" },
+    { name = "mssql-django", marker = "extra == 'mssql'", specifier = "==1.7.4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.4" },
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1.4.0" },
@@ -804,7 +828,7 @@ requires-dist = [
     { name = "sphinx-rtd-theme", marker = "extra == 'docs'", specifier = ">=1.3" },
     { name = "whitenoise", specifier = ">=6.6" },
 ]
-provides-extras = ["ldap", "test", "docs"]
+provides-extras = ["mssql", "ldap", "test", "docs"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -828,7 +852,7 @@ dev = [
 
 [[package]]
 name = "metrics-utility"
-version = "0.8.20261206"
+version = "0.8.20261211"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
@@ -843,9 +867,23 @@ dependencies = [
     { name = "requests" },
     { name = "setuptools" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b4/06/320da40e17403a491076bd2d1e5c0b24658ad339fbac8c95fc8db0b5bd5f/metrics_utility-0.8.20261206.tar.gz", hash = "sha256:0d4dea44cee1579f965db32316adc89f8ed69529ca1ac4b30a6cfc63c8ecd046", size = 1269535, upload-time = "2026-12-06T02:16:12.423Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/31/07/8fb218655ba3e224d9cbbf74e610d421624caa97ad6b176cffdd10f64054/metrics_utility-0.8.20261211.tar.gz", hash = "sha256:5db6696ebd03e5373a29a9283d42baf42e8a77db20dc12f088d60dd74c074920", size = 1329812, upload-time = "2026-12-11T15:58:53.557Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/38/f7/4813cc2a232038633e5916176e67dfdbba94c989cb760646724e13933882/metrics_utility-0.8.20261206-py3-none-any.whl", hash = "sha256:bb31f5588906abbf181f051309f4a8c08717a6e162d4c000210f6edeb50a42f0", size = 682576, upload-time = "2026-12-06T02:16:10.678Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/d9/39a75b654fad7dd74177eb4c0b33af2171c35390226c1e937fbb6cb73308/metrics_utility-0.8.20261211-py3-none-any.whl", hash = "sha256:c26014835edc80ff96baa365a62950f66589588b439c5ccb578d5c1478c4cff5", size = 738993, upload-time = "2026-12-11T15:58:51.969Z" },
+]
+
+[[package]]
+name = "mssql-django"
+version = "1.7.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "django" },
+    { name = "pyodbc" },
+    { name = "pytz" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/78/bc/5fecd749eac8e6ef4a9bced920163dd045ab36caffbbb860b91d16ca3457/mssql_django-1.7.4.tar.gz", hash = "sha256:5c5d5aa8317c259470dac0cc92180c449e8201276a4f9b91b7037a0aa88c8c9e", size = 73129, upload-time = "2026-07-24T11:37:28.462Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/54/5b/af522470a71c2f72332ccdbd9fb8527efc502f342041524fa4805302f30f/mssql_django-1.7.4-py3-none-any.whl", hash = "sha256:97f34033834829ee3f1d846698424bdf3f654673331bd0a27c89b0ed6e3258f8", size = 75419, upload-time = "2026-07-24T11:37:29.669Z" },
 ]
 
 [[package]]
@@ -1212,6 +1250,23 @@ wheels = [
 ]
 
 [[package]]
+name = "pyodbc"
+version = "5.5.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/fb/59/f5ccca0627e6a17de95ed7689276efa172864314ead446f1d0290bf8ef03/pyodbc-5.5.0.tar.gz", hash = "sha256:7a78873cac66b2857bf490a24a3e3aada24f839534e97c67e177f691e7d701ac", size = 158895, upload-time = "2026-11-08T01:17:15.478Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/11/b9/4e81c771b795ee22c50eb5f14b64a54b7ca242517b660ce899240b22f455/pyodbc-5.5.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:e879cb593197bcea75984b48679e5d6ac027f6f65613a1b41e290e40fa2a4202", size = 90031, upload-time = "2026-11-08T01:16:08.445Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/d3/316d8d03dd5cac36692847eabeae3a20c6e447c3d69c5aeba58eaaceb40b/pyodbc-5.5.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:2ac1f04340d5e2b433234a6512519f76a3dc2a202ee173abbe81cd8aa8905217", size = 89357, upload-time = "2026-11-08T01:16:09.518Z" },
+    { url = "https://files.pythonhosted.org/packages/38/c7/137f545c5bcccb001cd722bd47f401d09aa0e2d778ba59f58993897fa70f/pyodbc-5.5.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3e4cd0c9909e79a0c2100f374a0d190abcd5546d9c03b3a728fc2d26adea488a", size = 408316, upload-time = "2026-11-08T01:16:10.493Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/d5/e7d282f48b384edfcbecd9b406316e84c2ab14cd126773896872e03a2740/pyodbc-5.5.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4ee64db80a3cdcf87be2234d3793833b324fbd11fbe738afdaba46ca478cac13", size = 417233, upload-time = "2026-11-08T01:16:11.698Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/ba/18bb6858b7826318fd281d47f8c583e634209d5fb812fb68dbfd9f782867/pyodbc-5.5.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:490a863524ff528594a565b29c80ad0fae57e7b3178a54f53fadfa50dbab2739", size = 1379989, upload-time = "2026-11-08T01:16:13.266Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/36/d91d9d51a35533b2b9b7b75cbe90f2047abb72d08d5dd9f2439f2daac4b1/pyodbc-5.5.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:8ca944a5a69c3507823cc110cc7d34018847e8b1d562e7061eb9936377161f9d", size = 1439813, upload-time = "2026-11-08T01:16:14.977Z" },
+    { url = "https://files.pythonhosted.org/packages/82/c9/0a0c888e157a4ca3ae7aea11a22682c34ba8b6105da6c8f38f0dc9263352/pyodbc-5.5.0-cp312-cp312-win32.whl", hash = "sha256:88bd0b5f65c8dab24fc63be3dc3a274c8ca4091eaab9de8a8210ea6d27f57f90", size = 265638, upload-time = "2026-11-08T01:16:16.471Z" },
+    { url = "https://files.pythonhosted.org/packages/00/f1/f4c9fc1b5ce362630596a64fe2bdb4e7c8ee712baf883ebe98d60876caac/pyodbc-5.5.0-cp312-cp312-win_amd64.whl", hash = "sha256:42093f86f5132eca861a21b01b3871c766973b569aeb5716b4ba4a48409228fa", size = 271546, upload-time = "2026-11-08T01:16:17.806Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/4e/58cd5ca7d4b4217fd2ab8c0004d20ae94b2d3051032ac97c5e834510d899/pyodbc-5.5.0-cp312-cp312-win_arm64.whl", hash = "sha256:611e423dedd674b50b45dbb645d386dd75164873ba32bcbdc66d97189ca226ca", size = 438197, upload-time = "2026-11-08T01:16:18.87Z" },
+]
+
+[[package]]
 name = "pytest"
 version = "8.4.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1287,6 +1342,15 @@ dependencies = [
     { name = "pyasn1-modules" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/fd/8b/1eeb4025dc1d3ac2f16678f38dec9ebdde6271c74955b72db5ce7a4dbfbd/python-ldap-3.4.4.tar.gz", hash = "sha256:7edb0accec4e037797705f3a05cbf36a9fde50d08c8f67f2aef99a2628fab828", size = 377889, upload-time = "2023-11-17T21:14:16.32Z" }
+
+[[package]]
+name = "pytz"
+version = "2026.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f5/b0/168030b0bfcc334cf09fa3313afdb888d892c8a0027324683d1de0ec277e/pytz-2026.6.tar.gz", hash = "sha256:3b0fc2727707663d6e517936f444fd8a8b240f1fc32f4bf7ee03274245945284", size = 318520, upload-time = "2026-10-29T09:05:47.011Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl", hash = "sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3", size = 506321, upload-time = "2026-10-29T09:05:45.14Z" },
+]
 
 [[package]]
 name = "pyyaml"
@@ -1430,14 +1494,14 @@ wheels = [
 
 [[package]]
 name = "s3transfer"
-version = "0.10.4"
+version = "0.19.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c0/0a/1cdbabf9edd0ea7747efdf6c9ab4e7061b085aa7f9bfc36bb1601563b069/s3transfer-0.10.4.tar.gz", hash = "sha256:29edc09801743c21eb5ecbc617a152df41d3c287f67b615f73e5f750583666a7", size = 145287, upload-time = "2024-11-20T21:06:05.981Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/49/c5/0a5ce655109cb96b8dfad36908a4e108d15f5dc2eff8fbc3146c4312e704/s3transfer-0.19.3.tar.gz", hash = "sha256:8326acc3d056d7f7b8a37110c7d2aea41f67e83f6ae79cd3b5fbcca34c726406", size = 166087, upload-time = "2026-10-19T19:19:49.751Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/66/05/7957af15543b8c9799209506df4660cba7afc4cf94bfb60513827e96bed6/s3transfer-0.10.4-py3-none-any.whl", hash = "sha256:244a76a24355363a68164241438de1b72f8781664920260c48465896b712a41e", size = 83175, upload-time = "2024-11-20T21:06:03.961Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/a4/88f9e10498759121060b8050a1554753dfc04df39bbbcc7aad9ecc8d9440/s3transfer-0.19.3-py3-none-any.whl", hash = "sha256:24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553", size = 90252, upload-time = "2026-10-19T19:19:48.309Z" },
 ]
 
 [[package]]

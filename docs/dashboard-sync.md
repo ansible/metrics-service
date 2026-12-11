@@ -288,6 +288,12 @@ Each run checks one UTC day (`00:00`–`24:00`), by default the previous one. Th
 `task_data.date` (at dispatch, or on the first attempt of a manual run), so retries check the same
 day. Another day can be checked by passing `date`.
 
+On Microsoft SQL Server (Technology Preview) the reconciliation schedule is not registered, and
+manual runs return `skipped` with the reason
+`reconciliation is not supported on Microsoft SQL Server in this Technology Preview`: the
+per-minute digest and its aggregation queries are PostgreSQL-specific. Hourly collection,
+backfill and the dashboard reports are unaffected.
+
 Retries: `max_attempts = 6`, `retry_delay_seconds = 1800` (30 min, 1 h, 2 h, 4 h, 8 h; about
 15.5 h in total).
 

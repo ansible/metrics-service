@@ -19,9 +19,21 @@ from typing import Any
 
 from django.conf import settings
 
+from apps.tasks.utils import default_database_is_sql_server
+
 SEGMENT_MAX_ATTEMPTS = 7  # Extended window for Segment transmission (~10.5h with exponential backoff)
 
 logger = logging.getLogger(__name__)
+
+
+def _supported_on_configured_database(task: dict[str, Any]) -> bool:
+    """
+    Return False for ``postgres_only`` tasks while the default database is Microsoft SQL Server.
+
+    Used by both the enabled-task view of a group and init-system-tasks registration, so a
+    ``postgres_only`` task is neither listed as active nor scheduled on SQL Server.
+    """
+    return not (task.get("postgres_only") and default_database_is_sql_server())
 
 
 def get_feature_enabled_from_db(setting_name: str, default: bool = False, *, raise_errors: bool = False) -> bool:
@@ -125,7 +137,8 @@ class TaskGroup:
         Get all tasks in this group that should be active.
 
         First checks the group-level feature flag (if present).
-        Then filters out tasks with enabled=False.
+        Then filters out tasks with enabled=False, and ``postgres_only`` tasks when the
+        default database is Microsoft SQL Server.
 
         Feature flag defaults are defined in Django settings (FEATURE dict).
 
@@ -137,7 +150,9 @@ class TaskGroup:
             return []
 
         # Filter tasks by their individual enabled field
-        enabled_tasks = [task for task in self.tasks if task.get("enabled", True)]
+        enabled_tasks = [
+            task for task in self.tasks if task.get("enabled", True) and _supported_on_configured_database(task)
+        ]
 
         return enabled_tasks
 
@@ -385,7 +400,13 @@ DASHBOARD_COLLECTION_GROUP = TaskGroup(
             },
             "max_attempts": 6,
             "enabled": True,
-            "description": "Check the previous UTC day of dashboard data against the Controller and repair gaps",
+            # Reconciliation (advisory lock, ordered aggregation, per-minute digests) is
+            # PostgreSQL-only; the schedule is not registered on Microsoft SQL Server.
+            "postgres_only": True,
+            "description": (
+                "Check the previous UTC day of dashboard data against the Controller and repair gaps "
+                "(PostgreSQL only — not available on Microsoft SQL Server in this Technology Preview)"
+            ),
         },
         {
             "task_id": "cleanup_dashboard_reports_old_data",
@@ -469,7 +490,8 @@ def get_all_tasks_for_init() -> dict[str, dict[str, Any]]:
     Get all tasks from all groups for use by init-system-tasks.
 
     This function does NOT evaluate group-level feature flags.
-    Every task that has enabled=True (or no enabled field) is included.
+    Every task that has enabled=True (or no enabled field) is included, except
+    ``postgres_only`` tasks while the default database is Microsoft SQL Server.
     The group's feature_flag is embedded in each task config.
 
     Returns:
@@ -480,7 +502,9 @@ def get_all_tasks_for_init() -> dict[str, dict[str, Any]]:
 
     for group in TASK_GROUPS:
         # Respect individual task enabled fields but ignore the group-level flag.
-        individually_enabled = [task for task in group.tasks if task.get("enabled", True)]
+        individually_enabled = [
+            task for task in group.tasks if task.get("enabled", True) and _supported_on_configured_database(task)
+        ]
         for task in individually_enabled:
             task_id = task["task_id"]
             task_config = task.copy()

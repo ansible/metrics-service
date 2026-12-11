@@ -13,9 +13,17 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from apps.tasks.retention import RETENTION_SETTINGS_QUERY
+from apps.tasks.retention import MSSQL_RETENTION_SETTINGS_QUERY, RETENTION_SETTINGS_QUERY
 
 logger = logging.getLogger(__name__)
+
+# The PostgreSQL and SQL Server job-types queries differ only in the WHERE tail:
+# PostgreSQL binds the id list as one = ANY(%s) parameter, while SQL Server needs
+# individual %s placeholders (batches stay under its 2,100-parameter limit).
+# The shared skeleton keeps structural edits flowing to both vendor queries.
+_JOB_TYPES_SKELETON = (
+    "SELECT uj.id, dct.model FROM main_unifiedjob uj JOIN django_content_type dct ON dct.id = uj.polymorphic_ctype_id"
+)
 
 
 class AWXQuery(enum.Enum):
@@ -27,12 +35,8 @@ class AWXQuery(enum.Enum):
         "FROM main_unifiedjobtemplate ujt "
         "JOIN main_jobtemplate jt on jt.unifiedjobtemplate_ptr_id = ujt.id"
     )
-    JOB_TYPES_FOR_IDS = (
-        "SELECT uj.id, dct.model "
-        "FROM main_unifiedjob uj "
-        "JOIN django_content_type dct ON dct.id = uj.polymorphic_ctype_id "
-        "WHERE uj.id = ANY(%s)"
-    )
+    JOB_TYPES_FOR_IDS = _JOB_TYPES_SKELETON + " WHERE uj.id = ANY(%s)"
+    JOB_TYPES_FOR_IDS_MSSQL = _JOB_TYPES_SKELETON + " WHERE uj.id IN ({placeholders})"
     PROJECTS = (
         "SELECT ujt.id, ujt.name "
         "FROM main_unifiedjobtemplate ujt "
@@ -81,6 +85,18 @@ _ORG_SCOPE_COLUMNS: dict[AWXQuery, str] = {
     AWXQuery.LABELS: "l.organization_id",
 }
 
+# SQL Server shapes of the org-registry queries above, derived from the PostgreSQL literals so the
+# two cannot drift: CAST instead of the ::text cast and one placeholder per UUID instead of a
+# single = ANY(%s) array bind (like MSSQL_RETENTION_SETTINGS_QUERY in apps/tasks/retention.py).
+MSSQL_ORGANIZATIONS_FOR_UUIDS = AWXQuery.ORGANIZATIONS_FOR_UUIDS.value.replace(
+    "o.id::text", "CAST(o.id AS NVARCHAR(30))"
+).replace("= ANY(%s)", "IN ({placeholders})")
+MSSQL_ORGANIZATION_DETAILS_FOR_UUIDS = (
+    AWXQuery.ORGANIZATION_DETAILS_FOR_UUIDS.value.replace("o.id::text", "CAST(o.id AS NVARCHAR(30))")
+    .replace("o2.id::text", "CAST(o2.id AS NVARCHAR(30))")
+    .replace("= ANY(%s)", "IN ({placeholders})")
+)
+
 
 def _normalize_allowed_organization_ids(value: Any) -> list[int] | None:
     """``None`` passes through; non-integer values raise ``ValueError`` (fail closed)."""
@@ -125,30 +141,51 @@ def _ilike_contains_pattern(search_str: str) -> str:
     return "%" + escaped + "%"
 
 
+def _sql_server_contains_pattern(search_str: str) -> str:
+    """Escape SQL Server's additional bracket wildcard as well as LIKE wildcards."""
+    return _ilike_contains_pattern(search_str).replace("[", "\\[")
+
+
 def _build_where_clause(
     join_alias: str,
     search_str: str | None,
     pk: Any,
     org_column: str | None = None,
     allowed_organization_ids: list[int] | None = None,
+    *,
+    vendor: str | None = None,
 ) -> tuple[str, list[Any]]:
     """Build WHERE clause and parameters for SQL query.
 
-    Scoping adds ``<org_column> = ANY(%s)``; NULL owners never match.
+    Scoping adds ``<org_column> = ANY(%s)`` (SQL Server: ``IN (...)``); NULL owners never match.
     """
     where_clauses: list[str] = []
     params: list[Any] = []
     if search_str:
-        where_clauses.append(f"{join_alias}name ilike %s ESCAPE E'\\\\'")
-        params.append(_ilike_contains_pattern(search_str))
+        if vendor == "microsoft":
+            where_clauses.append(f"LOWER({join_alias}name) LIKE LOWER(%s) ESCAPE '\\'")
+            params.append(_sql_server_contains_pattern(search_str))
+        else:
+            where_clauses.append(f"{join_alias}name ilike %s ESCAPE E'\\\\'")
+            params.append(_ilike_contains_pattern(search_str))
     if pk is not None:
         where_clauses.append(f"{join_alias}id = %s")
         params.append(pk)
     if allowed_organization_ids is not None:
         if not org_column:
             raise ValueError("org_column is required when allowed_organization_ids is set")
-        where_clauses.append(f"{org_column} = ANY(%s)")
-        params.append(list(allowed_organization_ids))
+        if vendor == "microsoft":
+            if allowed_organization_ids:
+                # SQL Server has no array binds; one placeholder per ID (scope lists stay small).
+                placeholders = ", ".join(["%s"] * len(allowed_organization_ids))
+                where_clauses.append(f"{org_column} IN ({placeholders})")
+                params.extend(allowed_organization_ids)
+            else:
+                # Call sites fail closed before an empty scope; keep that true here too.
+                where_clauses.append("1 = 0")
+        else:
+            where_clauses.append(f"{org_column} = ANY(%s)")
+            params.append(list(allowed_organization_ids))
     clause = " WHERE " + " AND ".join(where_clauses) if where_clauses else ""
     return clause, params
 
@@ -190,7 +227,16 @@ def fetch_organization_details_for_uuids(
     uuids = _normalize_allowed_organization_uuids(organization_ansible_ids)
     if not uuids:
         return []
-    _, rows = _execute_db_query(db_connection, AWXQuery.ORGANIZATION_DETAILS_FOR_UUIDS.value, [uuids])
+    if getattr(db_connection, "vendor", None) == "microsoft":
+        placeholders = ", ".join(["%s"] * len(uuids))
+        query = MSSQL_ORGANIZATION_DETAILS_FOR_UUIDS.format(placeholders=placeholders)
+        # SQL Server has no array binds; UUIDs go one per placeholder, as strings
+        # (uniqueidentifier columns convert implicitly; _as_uuid normalizes rows back).
+        params: list[Any] = [str(value) for value in uuids]
+    else:
+        query = AWXQuery.ORGANIZATION_DETAILS_FOR_UUIDS.value
+        params = [uuids]
+    _, rows = _execute_db_query(db_connection, query, params)
     unique = list(dict.fromkeys((int(row[0]), row[1], _as_uuid(row[2])) for row in rows))
     uuids_by_id: dict[int, set[uuid.UUID]] = {}
     ids_by_uuid: dict[uuid.UUID, set[int]] = {}
@@ -217,7 +263,15 @@ def fetch_allowed_organization_ids(db_connection, allowed_org_uuids: Sequence[An
     uuids = _normalize_allowed_organization_uuids(allowed_org_uuids)
     if not uuids:
         return []
-    _, rows = _execute_db_query(db_connection, AWXQuery.ORGANIZATIONS_FOR_UUIDS.value, [uuids])
+    if getattr(db_connection, "vendor", None) == "microsoft":
+        placeholders = ", ".join(["%s"] * len(uuids))
+        query = MSSQL_ORGANIZATIONS_FOR_UUIDS.format(placeholders=placeholders)
+        # One placeholder per UUID instead of a single array bind (see above).
+        params: list[Any] = [str(value) for value in uuids]
+    else:
+        query = AWXQuery.ORGANIZATIONS_FOR_UUIDS.value
+        params = [uuids]
+    _, rows = _execute_db_query(db_connection, query, params)
     return [row[0] for row in rows]
 
 
@@ -245,17 +299,33 @@ def fetch_data_from_db(awx_query: AWXQuery, join_alias: str = "", **kwargs: Any)
         return [], 0
     org_column = _org_scope_column(awx_query, allowed_organization_ids)
 
-    base_query = awx_query.value
+    vendor = getattr(db_connection, "vendor", None)
+    base_query = (
+        MSSQL_RETENTION_SETTINGS_QUERY
+        if vendor == "microsoft" and awx_query == AWXQuery.RETENTION_SETTINGS
+        else awx_query.value
+    )
     where_clause, params = _build_where_clause(
-        join_alias, search_str, pk, org_column=org_column, allowed_organization_ids=allowed_organization_ids
+        join_alias,
+        search_str,
+        pk,
+        org_column=org_column,
+        allowed_organization_ids=allowed_organization_ids,
+        vendor=vendor,
     )
     order_clause = f" ORDER BY {join_alias}name"
 
     if limit is not None:
         count_query = f"SELECT COUNT(*) FROM ({base_query}{where_clause}) AS _count_subq"  # noqa: S608 base_query is an AWXQuery enum value (hardcoded literal); where_clause uses %s placeholders
         total = _execute_count_query(db_connection, count_query, params)
-        query = base_query + where_clause + order_clause + " LIMIT %s OFFSET %s"
-        _, data = _execute_db_query(db_connection, query, params + [limit, offset])
+        if vendor == "microsoft":
+            if limit == 0:
+                return [], total
+            query = base_query + where_clause + order_clause + " OFFSET %s ROWS FETCH NEXT %s ROWS ONLY"
+            _, data = _execute_db_query(db_connection, query, params + [offset, limit])
+        else:
+            query = base_query + where_clause + order_clause + " LIMIT %s OFFSET %s"
+            _, data = _execute_db_query(db_connection, query, params + [limit, offset])
     else:
         query = base_query + where_clause + order_clause
         _, data = _execute_db_query(db_connection, query, params)
@@ -306,7 +376,16 @@ def _fetch_duplicate_label_names(
         return set()
     org_column = _ORG_SCOPE_COLUMNS[AWXQuery.LABELS] if ids is not None else None
     where_clause, params = _build_where_clause(
-        join_alias, search_str, pk, org_column=org_column, allowed_organization_ids=ids
+        join_alias,
+        search_str,
+        pk,
+        org_column=org_column,
+        allowed_organization_ids=ids,
+        # The PostgreSQL branch is selected by deliberate vendor absence:
+        # get_db_connection returns a raw psycopg connection there (no "vendor"
+        # attribute). If a wrapper is ever introduced for PostgreSQL, pass vendor
+        # explicitly instead of relying on this getattr.
+        vendor=getattr(db_connection, "vendor", None),
     )
     query = (
         f"SELECT name FROM ({AWXQuery.LABELS.value}{where_clause}) AS _dup_subq "  # noqa: S608 AWXQuery enum value is hardcoded; where_clause uses %s placeholders
@@ -354,8 +433,18 @@ def fetch_job_types_for_ids(db_connection, job_ids: list[int]) -> dict[int, str]
         return {}
     try:
         with db_connection.cursor() as cursor:
-            cursor.execute(AWXQuery.JOB_TYPES_FOR_IDS.value, [job_ids])
-            return {job_id: model for job_id, model in cursor.fetchall() if model}
+            if getattr(db_connection, "vendor", None) != "microsoft":
+                cursor.execute(AWXQuery.JOB_TYPES_FOR_IDS.value, [job_ids])
+                return {job_id: model for job_id, model in cursor.fetchall() if model}
+            result = {}
+            # SQL Server limits one statement to 2,100 parameters.
+            for start in range(0, len(job_ids), 2000):
+                batch = job_ids[start : start + 2000]
+                placeholders = ", ".join(["%s"] * len(batch))
+                query = AWXQuery.JOB_TYPES_FOR_IDS_MSSQL.value.format(placeholders=placeholders)
+                cursor.execute(query, batch)
+                result.update({job_id: model for job_id, model in cursor.fetchall() if model})
+            return result
     except Exception:
         logger.exception("Error fetching job types from AWX database")
         raise
@@ -452,6 +541,24 @@ def fetch_ids_matching_search(
         # Fail closed without querying.
         return set()
     awx_query = FILTER_FIELD_OPTION_QUERIES[field]
+    if getattr(db_connection, "vendor", None) == "microsoft":
+        # Scope the option query like the PostgreSQL branch below, but with SQL Server's
+        # one-placeholder-per-ID form (scope lists stay small; search terms are batched).
+        scope_clause = ""
+        scope_params: list[Any] = []
+        if allowed is not None:
+            placeholders = ", ".join(["%s"] * len(allowed))
+            scope_clause = f" WHERE {_ORG_SCOPE_COLUMNS[awx_query]} IN ({placeholders})"
+            scope_params.extend(allowed)
+        result = set()
+        for start in range(0, len(search_terms), 500):
+            batch = search_terms[start : start + 500]
+            clauses = " OR ".join(["LOWER(_options.name) LIKE LOWER(%s) ESCAPE '\\'"] * len(batch))
+            query = f"SELECT _options.id FROM ({awx_query.value}{scope_clause}) AS _options WHERE {clauses}"  # noqa: S608 hardcoded query and placeholders
+            patterns = [_sql_server_contains_pattern(term) for term in batch]
+            _, rows = _execute_db_query(db_connection, query, [*scope_params, *patterns])
+            result.update(row[0] for row in rows)
+        return result
     # ILIKE ANY takes no ESCAPE clause; Postgres' default LIKE escape character is the backslash, the
     # same one the option endpoints set explicitly (ESCAPE E'\\'), so each pattern matches identically.
     patterns = [_ilike_contains_pattern(term) for term in search_terms]
