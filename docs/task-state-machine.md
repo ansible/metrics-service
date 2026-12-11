@@ -368,10 +368,18 @@ The cleanup API preserves recurring schedule definitions; scheduled
 The latter supports explicitly opting out of that protection. Both paths always
 preserve task-group one-shot system tasks.
 
-Cleanup only selects terminal Task rows, so it does not delete in-progress
-tasks or their running executions. When an eligible Task is deleted, scheduled
+Cleanup only selects terminal Task rows, so it never deletes a `pending` or
+`running` task. One exception follows from §4: a cancelled Task is terminal yet
+can still own a `running` execution, so cleanup past the retention window does
+delete that attempt row. With the default five-day window and a one-hour
+`TASK_TIMEOUT`, recovery has already failed such an attempt long before it
+becomes eligible.
+
+When an eligible Task is deleted, scheduled
 cleanup deletes its related TaskExecution rows by default as part of task-history
 retention (and the Task foreign key cascades them when `include_executions=False`).
+Both cleanup paths lock Task rows before deleting executions, matching the
+lifecycle lock order in §7 so history deletion cannot deadlock against recovery.
 Collected data is independent: its execution references use `SET_NULL`, so
 hourly collections, daily summaries, and anonymized payloads survive execution
 history cleanup, but the deleted execution row is no longer available for audit.
@@ -403,8 +411,9 @@ flowchart LR
 ```
 
 Non-terminal states all have a periodic sync handler that drives them
-toward resolution. Terminal Task states are preserved; overdue running executions
-of cancelled Tasks are still reconciled as described in §4.
+toward resolution. Terminal states are preserved. A cancelled Task may still own a
+non-terminal *attempt* until the worker or timeout recovery closes it (§4) — that is
+a `running → failed` transition on the execution row, not a rewrite of a terminal one.
 
 ## 9. Design Invariants
 
@@ -415,9 +424,10 @@ The `/state-machine-review` skill checks these automatically.
 2. **`retry()` is an atomic state writer** — conditional `UPDATE WHERE status='failed'`, never calls submit, never touches TaskExecution
 3. **Periodic sync is the sole automatic retry** — `execute_claimed` and `execute_db_task` never call retry
 4. **`attempts` increments exactly once per attempt** — in `_claim_task` (atomic) or `handle_task_error` (pre-claim failure)
-5. **Terminal Task states are never overwritten** — `_claim_task` filters `status='pending'`; timeout recovery changes only running Tasks, while separately finalizing overdue running executions of cancelled Tasks.
+5. **Terminal states are never overwritten** — in either model. `_claim_task` filters `status='pending'`; every lifecycle write is conditional on the row it targets still being non-terminal: worker results require `Task.status='running'` plus a live claim, timeout recovery requires `TaskExecution.status='running'`, and `cancel()` requires `pending`/`running`.
 6. **All retry callers go through `task.retry()`** — API, CLI, and periodic scheduler; no manual field setting
 7. **Only `_claim_task` sets `running`** — `update_task_status` requires the claimed `TaskExecution` and raises `ValueError` on `status="running"` or an omitted claim; the `pending → running` transition (set `started_at`, increment `attempts`) is owned exclusively by `_claim_task`, atomically
 8. **Status writes are conditional on the current state** — cancellation updates only pending/running tasks; worker completion/failure updates only while its own `TaskExecution` is still running. The first atomic update wins, and a late worker cannot overwrite cancellation or a newer retry. Rejected writes are logged, not raised.
 9. **Every terminal state records `completed_at`** — including `cancel()`, since a worker finishing after cancellation no longer writes to the task and cleanup selects on `completed_at`
-10. **One lock order for lifecycle writers** — lock Task before checking its live claim or writing TaskExecution, including both scheduler and request-driven timeout recovery.
+10. **One lock order for lifecycle writers** — lock Task before checking its live claim or writing TaskExecution, including scheduler and request-driven timeout recovery and both history-cleanup paths. A bare cascade delete takes the locks in the opposite order.
+11. **A Task's terminal state does not finalize its attempts** — cancelling a Task cannot stop its worker. The attempt is closed by whichever arrives first: the worker's real result, or timeout recovery measured from the execution's own `started_at`. Neither touches the cancelled parent.
