@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from django.test import TestCase
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -17,7 +19,8 @@ class TestHealthEndpoint(TestCase):
     def setUp(self):
         self.client = APIClient()
 
-    def test_health_returns_good(self):
+    @patch("apps.core.views.health.close_old_connections")
+    def test_health_returns_good(self, mock_close):
         response = self.client.get("/health/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         data = response.json()

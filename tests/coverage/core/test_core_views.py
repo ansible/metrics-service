@@ -45,7 +45,8 @@ def test_ping_returns_pong(anon_client):
 # ---------------------------------------------------------------------------
 @pytest.mark.unit
 @pytest.mark.django_db
-def test_health_db_ok(anon_client):
+@patch("apps.core.views.health.close_old_connections")
+def test_health_db_ok(mock_close, anon_client):
     response = anon_client.get("/health/")
     data = response.json()
     assert "checks" in data
