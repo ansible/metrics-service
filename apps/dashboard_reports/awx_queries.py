@@ -56,9 +56,7 @@ class AWXQuery(enum.Enum):
         "JOIN dab_resource_registry_resource r ON r.content_type_id = dct.id AND r.object_id = o.id::text "
         "WHERE r.ansible_id = ANY(%s)"
     )
-    # Paired detail lookup for the same binding. Returns every registry row for any Controller
-    # organization that has at least one bound ansible_id (not just the bound rows) so that a
-    # Controller organization carrying additional, unrequested ansible_ids is detected as ambiguous.
+    # Like ORGANIZATIONS_FOR_UUIDS, but returns all registry rows for matched orgs (to catch extra ansible_ids).
     ORGANIZATION_DETAILS_FOR_UUIDS = (
         "SELECT o.id, o.name, r.ansible_id "
         "FROM main_organization o "
@@ -184,13 +182,10 @@ def _as_uuid(value: Any) -> uuid.UUID:
 def fetch_organization_details_for_uuids(
     db_connection, organization_ansible_ids: Sequence[Any]
 ) -> list[tuple[int, str, uuid.UUID]]:
-    """Bound org ansible_ids → ``(id, name, ansible_id)`` tuples for the Controller organizations that carry them.
+    """Bound org ansible_ids → ``(id, name, ansible_id)`` tuples for the matching Controller organizations.
 
-    Single read-only query bound to ``organization_ansible_ids`` (empty → no query, ``[]``). Returns
-    every registry row for any Controller organization with at least one bound ansible_id, so ambiguity
-    is rejected in both directions (``ValueError``): one Controller organization carrying distinct
-    ansible_ids (including unrequested/unauthorized ones), or one ansible_id carried by multiple
-    Controller organizations. Identical rows are deduplicated; result is ordered by organization id.
+    Returns every registry row for matched organizations, so ambiguity is rejected in both directions
+    (``ValueError``). Empty input → no query, ``[]``.
     """
     uuids = _normalize_allowed_organization_uuids(organization_ansible_ids)
     if not uuids:

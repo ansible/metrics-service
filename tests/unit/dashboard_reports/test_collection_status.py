@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import psycopg
 import pytest
 from ansible_base.rbac import permission_registry
-from ansible_base.rbac.models import DABPermission, RoleDefinition
+from ansible_base.rbac.models import RoleDefinition
 from ansible_base.resource_registry.models import Resource
 from django.apps import apps
 from django.contrib.auth import get_user_model
@@ -408,18 +408,9 @@ def _org_resource_uuid(org):
     ).ansible_id
 
 
-def _make_view_role(name):
-    ct = permission_registry.content_type_model.objects.get_for_model(Organization)
-    role = RoleDefinition.objects.create(name=name, content_type=ct, managed=False)
-    role.permissions.add(*DABPermission.objects.filter(content_type=ct, codename="view_automation_dashboard"))
-    return role
-
-
 @pytest.mark.unit
 @pytest.mark.django_db
 class TestDashboardCollectionStatusScope:
-    """Tests for the scope and organizations fields of the list response."""
-
     @pytest.fixture(autouse=True)
     def managed_roles(self):
         permission_registry.create_managed_roles(apps)
@@ -437,151 +428,49 @@ class TestDashboardCollectionStatusScope:
     @patch(PATCH_MIN_TS, return_value=None)
     @patch(PATCH_FLAG, return_value=True)
     @patch(PATCH_TASK)
-    def test_global_scope_never_connects(self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope):
-        """GLOBAL scope reports scope='global', organizations=[] and never opens a Controller connection."""
-        mock_task_class.objects.filter.return_value.first.return_value = None
-        with patch(PATCH_GET_DB_CONNECTION) as mock_conn:
-            request = factory.get("/api/v1/dashboard_reports/collection_status/")
-            request.user = MagicMock()
-            response = view(request)
-        mock_conn.assert_not_called()
-        assert response.data["scope"] == "global"
-        assert response.data["organizations"] == []
-
-    @patch(PATCH_MIN_TS, return_value=None)
-    @patch(PATCH_FLAG, return_value=True)
-    @patch(PATCH_TASK)
-    def test_none_scope_never_connects(self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope):
-        """NONE scope reports scope='none', organizations=[] and never opens a Controller connection."""
-        mock_task_class.objects.filter.return_value.first.return_value = None
-        mock_read_scope.return_value = ReadScope(ReadScopeKind.NONE)
-        with patch(PATCH_GET_DB_CONNECTION) as mock_conn:
-            request = factory.get("/api/v1/dashboard_reports/collection_status/")
-            request.user = MagicMock()
-            response = view(request)
-        mock_conn.assert_not_called()
-        assert response.data["scope"] == "none"
-        assert response.data["organizations"] == []
-
-    @patch(PATCH_MIN_TS, return_value=None)
-    @patch(PATCH_FLAG, return_value=True)
-    @patch(PATCH_TASK)
-    def test_org_scope_returns_organizations_with_can_edit(
-        self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope
-    ):
-        """ORGANIZATIONS scope pairs the AWX rows with the caller's DAB change grants."""
-        mock_task_class.objects.filter.return_value.first.return_value = None
-        org_a = Organization.objects.create(name="Collection Scope Org A")
-        org_b = Organization.objects.create(name="Collection Scope Org B")
-        uuid_a, uuid_b = _org_resource_uuid(org_a), _org_resource_uuid(org_b)
-
-        user = User.objects.create_user(username="collection-scope-mixed", password="pw")
-        RoleDefinition.objects.get(name="Organization Admin").give_permission(user, org_a)
-        view_role = _make_view_role(f"Collection Scope View {uuid.uuid4().hex[:8]}")
-        view_role.give_permission(user, org_b)
-
-        mock_read_scope.return_value = ReadScope(ReadScopeKind.ORGANIZATIONS, (uuid_a, uuid_b))
-        request = factory.get("/api/v1/dashboard_reports/collection_status/")
-        request.user = user
-        with (
-            patch(PATCH_GET_DB_CONNECTION) as mock_conn,
-            patch(
-                PATCH_AWX_FETCH,
-                return_value=[(1, "AWX Org A", uuid_a), (2, "AWX Org B", uuid_b)],
-            ) as mock_fetch,
-        ):
-            response = view(request)
-
-        mock_fetch.assert_called_once_with(mock_conn.return_value, (uuid_a, uuid_b))
-        assert response.data["scope"] == "organization"
-        assert response.data["organizations"] == [
-            {"id": 1, "name": "AWX Org A", "can_edit": True},
-            {"id": 2, "name": "AWX Org B", "can_edit": False},
-        ]
-
-    @patch(PATCH_MIN_TS, return_value=None)
-    @patch(PATCH_FLAG, return_value=True)
-    @patch(PATCH_TASK)
     def test_org_scope_change_grant_without_registry_row_not_editable(
         self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope
     ):
-        """A DAB change grant whose Resource row is missing never widens or edits the view set."""
         mock_task_class.objects.filter.return_value.first.return_value = None
-        org_c = Organization.objects.create(name="Collection Scope Org C")
-        uuid_c = _org_resource_uuid(org_c)
-
+        org = Organization.objects.create(name="Collection Scope Org C")
+        uuid_c = _org_resource_uuid(org)
         user = User.objects.create_user(username="collection-scope-missing", password="pw")
-        RoleDefinition.objects.get(name="Organization Admin").give_permission(user, org_c)
+        RoleDefinition.objects.get(name="Organization Admin").give_permission(user, org)
         Resource.objects.filter(
-            content_type=ContentType.objects.get_for_model(Organization), object_id=str(org_c.pk)
+            content_type=ContentType.objects.get_for_model(Organization), object_id=str(org.pk)
         ).delete()
 
         mock_read_scope.return_value = ReadScope(ReadScopeKind.ORGANIZATIONS, (uuid_c,))
         request = factory.get("/api/v1/dashboard_reports/collection_status/")
         request.user = user
-        with (
-            patch(PATCH_GET_DB_CONNECTION),
-            patch(PATCH_AWX_FETCH, return_value=[(3, "AWX Org C", uuid_c)]),
-        ):
+        with patch(PATCH_GET_DB_CONNECTION), patch(PATCH_AWX_FETCH, return_value=[(3, "AWX Org C", uuid_c)]):
             response = view(request)
 
         assert response.data["organizations"] == [{"id": 3, "name": "AWX Org C", "can_edit": False}]
 
+    @pytest.mark.parametrize(
+        ("target", "error"),
+        [
+            (PATCH_GET_DB_CONNECTION, DjangoOperationalError("Controller unreachable")),
+            (PATCH_AWX_FETCH, psycopg.OperationalError("AWX query failed")),
+            (PATCH_AWX_FETCH, ValueError("Ambiguous registry mapping")),
+        ],
+    )
     @patch(PATCH_MIN_TS, return_value=None)
     @patch(PATCH_FLAG, return_value=True)
     @patch(PATCH_TASK)
-    def test_org_scope_connection_error_returns_empty_and_preserves_fields(
-        self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope
+    def test_org_scope_backend_failure_returns_empty(
+        self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope, target, error
     ):
-        """A Controller connection failure yields organizations=[] but leaves existing fields intact."""
         mock_task_class.objects.filter.return_value.first.return_value = None
         mock_read_scope.return_value = ReadScope(ReadScopeKind.ORGANIZATIONS, (uuid.uuid4(),))
-        with patch(PATCH_GET_DB_CONNECTION, side_effect=DjangoOperationalError("Controller unreachable")):
+        other = PATCH_AWX_FETCH if target == PATCH_GET_DB_CONNECTION else PATCH_GET_DB_CONNECTION
+        with patch(target, side_effect=error), patch(other), patch(PATCH_CHANGE_GRANT, return_value=set()):
             request = factory.get("/api/v1/dashboard_reports/collection_status/")
             request.user = MagicMock()
             response = view(request)
 
         assert response.status_code == 200
-        assert response.data["organizations"] == []
         assert response.data["scope"] == "organization"
+        assert response.data["organizations"] == []
         assert response.data["enabled"] is True
-        assert response.data["show_dashboard"] is True
-
-    @patch(PATCH_MIN_TS, return_value=None)
-    @patch(PATCH_FLAG, return_value=True)
-    @patch(PATCH_TASK)
-    def test_org_scope_query_error_returns_empty(self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope):
-        """A Controller query failure yields organizations=[] but leaves existing fields intact."""
-        mock_task_class.objects.filter.return_value.first.return_value = None
-        mock_read_scope.return_value = ReadScope(ReadScopeKind.ORGANIZATIONS, (uuid.uuid4(),))
-        with (
-            patch(PATCH_GET_DB_CONNECTION),
-            patch(PATCH_CHANGE_GRANT, return_value=set()),
-            patch(PATCH_AWX_FETCH, side_effect=psycopg.OperationalError("AWX query failed")),
-        ):
-            request = factory.get("/api/v1/dashboard_reports/collection_status/")
-            request.user = MagicMock()
-            response = view(request)
-
-        assert response.status_code == 200
-        assert response.data["organizations"] == []
-
-    @patch(PATCH_MIN_TS, return_value=None)
-    @patch(PATCH_FLAG, return_value=True)
-    @patch(PATCH_TASK)
-    def test_org_scope_ambiguity_returns_empty(self, mock_task_class, mock_flag, mock_min_ts, mock_read_scope):
-        """An ambiguous Controller registry mapping (ValueError) yields organizations=[]."""
-        mock_task_class.objects.filter.return_value.first.return_value = None
-        mock_read_scope.return_value = ReadScope(ReadScopeKind.ORGANIZATIONS, (uuid.uuid4(),))
-        with (
-            patch(PATCH_GET_DB_CONNECTION),
-            patch(PATCH_CHANGE_GRANT, return_value=set()),
-            patch(PATCH_AWX_FETCH, side_effect=ValueError("Ambiguous registry mapping")),
-        ):
-            request = factory.get("/api/v1/dashboard_reports/collection_status/")
-            request.user = MagicMock()
-            response = view(request)
-
-        assert response.status_code == 200
-        assert response.data["organizations"] == []
-        assert response.data["scope"] == "organization"

@@ -735,18 +735,18 @@ class TestFetchOrganizationDetailsForUuidsOnPostgres:
         assert awx_queries.fetch_organization_details_for_uuids(mock_conn, []) == []
         mock_conn.cursor.assert_not_called()
 
-    def test_requested_org_with_unrequested_uuid_rejects(self, awx_option_tables):
+    @pytest.mark.parametrize(
+        ("row", "match"),
+        [
+            ((1, "1", UUID_C), "multiple ansible_ids"),
+            ((1, "3", UUID_A), "multiple Controller organizations"),
+        ],
+    )
+    def test_ambiguity_rejects_both_directions(self, awx_option_tables, row, match):
         with awx_option_tables.cursor() as cursor:
-            cursor.execute("INSERT INTO dab_resource_registry_resource VALUES (1, '1', %s)", [UUID_C])
+            cursor.execute("INSERT INTO dab_resource_registry_resource VALUES (%s, %s, %s)", list(row))
 
-        with pytest.raises(ValueError, match="multiple ansible_ids"):
-            awx_queries.fetch_organization_details_for_uuids(awx_option_tables, [UUID_A])
-
-    def test_uuid_mapped_to_multiple_organizations_rejects(self, awx_option_tables):
-        with awx_option_tables.cursor() as cursor:
-            cursor.execute("INSERT INTO dab_resource_registry_resource VALUES (1, '3', %s)", [UUID_A])
-
-        with pytest.raises(ValueError, match="multiple Controller organizations"):
+        with pytest.raises(ValueError, match=match):
             awx_queries.fetch_organization_details_for_uuids(awx_option_tables, [UUID_A])
 
     def test_identical_duplicate_rows_are_deduplicated(self, awx_option_tables):
