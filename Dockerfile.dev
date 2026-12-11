@@ -14,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Minimal runtime deps only (psycopg needs libpq at runtime). No gcc/rust/-devel.
 USER root
-RUN dnf install -y postgresql-libs && \
+RUN dnf install -y postgresql-libs unixODBC && \
     dnf clean all && \
     rm -rf /var/cache/dnf && \
     mkdir -p /app && \
@@ -33,7 +33,7 @@ USER 1001
 # Create virtual environment and install packages there
 RUN pip install --no-cache-dir uv && \
     uv venv --python python3.12 /app/.venv && \
-    uv pip install --python /app/.venv/bin/python --no-cache .
+    uv sync --locked --no-dev --extra mssql
 
 USER root
 COPY --chown=1001:1001 scripts/docker-entrypoint.sh /usr/local/bin/

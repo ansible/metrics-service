@@ -12,6 +12,36 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+MSSQL_ENGINE = "ansible_base.backends.mssql"
+
+
+def pyodbc_connection_from_django(using: str = "default", **kwargs: Any) -> Any:
+    """Borrow Django's SQL Server connection for transactional publication."""
+    import pyodbc
+    from ansible_base.lib.mssql.vendor import is_mssql
+    from django.db import connections
+
+    database = connections[using]
+    database.validate_thread_sharing()
+    database.ensure_connection()
+    database.validate_no_broken_transaction()
+    if not is_mssql(database) or not isinstance(database.connection, pyodbc.Connection):
+        raise TypeError("SQL Server publishing requires a Django-managed pyodbc connection")
+    return database.connection
+
+
+def _configure_sql_server_broker(config: dict[str, Any], db_config: dict[str, Any]) -> None:
+    """Configure Service Broker with the same channels as the PostgreSQL broker."""
+    from ansible_base.lib.mssql.notify import sql_server_conn_string_from_settings_dict
+
+    brokers = config.setdefault("brokers", {})
+    broker = brokers.pop("pg_notify", {})
+    broker.update(brokers.get("sqlserver", {}))
+    broker["config"] = {"connection_string": sql_server_conn_string_from_settings_dict(db_config)}
+    broker["sync_connection_factory"] = "apps.tasks.dispatcherd_config.pyodbc_connection_from_django"
+    brokers["sqlserver"] = broker
+    config.setdefault("publish", {})["default_broker"] = "sqlserver"
+
 
 def get_config_file_path() -> Path:
     """Get the path to the dispatcherd configuration file."""
@@ -114,6 +144,14 @@ def _load_config_with_django_db(config_file: Path) -> dict[str, Any]:
     # Get database configuration from Django settings
     db_config = django_settings.DATABASES["default"]
 
+    if db_config.get("ENGINE") == MSSQL_ENGINE:
+        _configure_sql_server_broker(config, db_config)
+        config.setdefault("service", {}).setdefault("task_settings", {})["default_timeout"] = (
+            django_settings.TASK_TIMEOUT
+        )
+        logger.info("Configured dispatcherd with the SQL Server database settings")
+        return config
+
     # Build PostgreSQL connection config from Django settings
     pg_config = _postgres_connection_config(db_config)
 
@@ -149,6 +187,19 @@ def build_config_from_django_settings() -> dict[str, Any]:
 
         # Get database configuration
         db_config = django_settings.DATABASES["default"]
+
+        if db_config.get("ENGINE") == MSSQL_ENGINE:
+            config = {
+                "version": 2,
+                "brokers": {"pg_notify": {"channels": ["dashboard", "maintenance", "metrics"]}},
+                "service": {
+                    "pool_kwargs": {"max_workers": 4},
+                    "task_settings": {"default_timeout": django_settings.TASK_TIMEOUT},
+                },
+            }
+            _configure_sql_server_broker(config, db_config)
+            logger.info("Built dispatcherd config for the SQL Server database")
+            return config
 
         # Create PostgreSQL connection config
         pg_config = _postgres_connection_config(db_config)

@@ -9,6 +9,7 @@ import logging
 import threading
 from datetime import timedelta
 
+from ansible_base.lib.mssql.vendor import is_mssql
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -86,6 +87,9 @@ class UnifiedTaskScheduler:
 
         # Cached advisory lock IDs (hashtext of TASK_LOCKS), resolved lazily once per instance
         self._lock_ids: list[int] | None = None
+
+        # SQL Server: stale-lock cleanup is unsupported; report it once, not every tick
+        self._stale_lock_cleanup_warned = False
 
     def _check_db_readiness_and_log(self) -> bool:
         """
@@ -308,7 +312,21 @@ class UnifiedTaskScheduler:
                 )
 
             # Clean up advisory locks held by sessions that outlived their process
-            self._cleanup_stale_advisory_locks()
+            from django.db import connection
+
+            if is_mssql(connection):
+                # SQL Server application locks are session-owned and cannot be released
+                # by the scheduler, so the PostgreSQL-only cleanup does not apply. Report
+                # the limitation once instead of raising into the catch-all below, which
+                # logged "Error in periodic database sync" on every 30-second tick.
+                if not self._stale_lock_cleanup_warned:
+                    logger.warning(
+                        "SQL Server stale advisory lock cleanup is unsupported and will not run; "
+                        "stale locks may block task retries and must be released through the documented DBA procedure"
+                    )
+                    self._stale_lock_cleanup_warned = True
+            else:
+                self._cleanup_stale_advisory_locks()
 
         except Exception as e:
             logger.exception(f"Error in periodic database sync: {e}")
@@ -351,7 +369,7 @@ class UnifiedTaskScheduler:
             _schedule_retry(task)
 
     def _cleanup_stale_advisory_locks(self):
-        """Terminate database sessions holding advisory locks that appear stale.
+        """Terminate PostgreSQL sessions holding advisory locks that appear stale.
 
         A session is considered stale when it has been idle longer than the task
         timeout — at that point the corresponding Task has already been marked
@@ -360,8 +378,18 @@ class UnifiedTaskScheduler:
 
         Only cleans up locks matching TASK_LOCKS function names, not arbitrary
         advisory locks that other applications might hold.
+
+        SQL Server session-owned application locks cannot be released by this
+        scheduler connection. Fail visibly rather than terminate other sessions
+        or silently leave stale locks blocking task retries.
         """
         from django.db import connection
+
+        if is_mssql(connection):
+            raise RuntimeError(
+                "SQL Server stale advisory lock recovery is unsupported: session-owned application locks "
+                "cannot safely be released by the scheduler; stale locks may block task retries"
+            )
 
         from .tasks import TASK_LOCKS
 
