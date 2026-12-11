@@ -281,3 +281,17 @@ class TestFetchJobTypesForIds:
         assert "JOIN django_content_type dct" in query
         assert "uj.polymorphic_ctype_id" in query
         assert "WHERE uj.id = ANY(%s)" in query
+
+    def test_mssql_job_types_constant_shares_the_postgresql_skeleton(self):
+        """The SQL Server variant is built from the same query skeleton.
+
+        The relational assertion is the structural pin: reverting to two independent
+        literal constants would pass any fragment test while drifting, but an edit
+        to one side of a shared skeleton immediately fails here.
+        """
+        pg = AWXQuery.JOB_TYPES_FOR_IDS.value
+        mssql = AWXQuery.JOB_TYPES_FOR_IDS_MSSQL.value
+
+        assert pg[: pg.rindex(" WHERE ")] == mssql[: mssql.rindex(" WHERE ")]
+        assert mssql.endswith("WHERE uj.id IN ({placeholders})")
+        assert "= ANY(%s)" not in mssql

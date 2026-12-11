@@ -5,9 +5,10 @@ from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from django.db import models
-from django.db.models import Count, Q
-from django.db.models.functions import TruncDate
+from ansible_base.lib.mssql.vendor import is_mssql
+from django.db import connections, models
+from django.db.models import Count, F, Q, Window
+from django.db.models.functions import RowNumber, TruncDate
 from drf_spectacular.helpers import forced_singular_serializer
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
@@ -391,12 +392,18 @@ def _build_activity_levels(
     )
     # Latest known username per user. Identity is by id; the name only breaks
     # ties, so it is needed for every ranked user, not just the visible top 10.
-    usernames_by_id: dict[int, str | None] = dict(
-        successful_runs.filter(launched_by_id__isnull=False)
-        .order_by("launched_by_id", "-finished")
-        .distinct("launched_by_id")
-        .values_list("launched_by_id", "launched_by_username")
-    )
+    username_runs = successful_runs.filter(launched_by_id__isnull=False).order_by("launched_by_id", "-finished")
+    if is_mssql(connections[successful_runs.db]):
+        # DISTINCT ON is PostgreSQL-specific. As with the PostgreSQL query,
+        # equal finish times deliberately have no secondary ordering.
+        username_runs = username_runs.alias(
+            _username_rank=Window(
+                expression=RowNumber(), partition_by=[F("launched_by_id")], order_by=F("finished").desc()
+            )
+        ).filter(_username_rank=1)
+    else:
+        username_runs = username_runs.distinct("launched_by_id")
+    usernames_by_id: dict[int, str | None] = dict(username_runs.values_list("launched_by_id", "launched_by_username"))
 
     def _rank_key(row: dict[str, Any], metric: str) -> tuple[int, bool, str, str, int]:
         """Sort key: ``metric`` descending, then username, then id.

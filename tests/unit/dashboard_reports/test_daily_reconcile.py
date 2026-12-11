@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 from django.db import connection
+from django.test import override_settings
 from django.utils import timezone
 from metrics_utility.library.collectors.dashboard import job_ids_digest
 
@@ -991,6 +992,51 @@ class TestDailyReconcile:
         assert result["reconcile_status"] == "skipped"
         assert result["skip_reason"] == "DASHBOARD_COLLECTION is disabled"
 
+    def test_sql_server_run_is_skipped_before_the_lock(self, controller):
+        """A manual invocation on SQL Server ends skipped without touching the lock or any Controller query.
+
+        The reconciliation path (advisory lock, ordered aggregation, per-minute digest) is
+        PostgreSQL-only, so the guard must fire before the first lock statement.
+        """
+        in_sync(controller, 1, at(0, 1))
+
+        with (
+            patch.object(reconcile, "default_database_is_sql_server", return_value=True),
+            patch.object(reconcile, "lock") as lock,
+        ):
+            result = run()
+
+        lock.assert_not_called()
+        assert controller.fetched_job_ids == []
+        assert result["status"] == "success"
+        assert result["reconcile_status"] == "skipped"
+        assert (
+            result["skip_reason"]
+            == "reconciliation is not supported on Microsoft SQL Server in this Technology Preview"
+        )
+        assert result["day"] == DAY.isoformat()
+        assert DashboardTelemetry.objects.get(task_name="daily_reconcile_dashboard_data").success is True
+
+    def test_postgres_run_still_takes_the_lock(self, controller):
+        """The SQL Server guard is inert on PostgreSQL: the run takes the day-keyed lock and reconciles."""
+        in_sync(controller, 1, at(0, 1))
+        keys = []
+
+        @contextmanager
+        def recording(key, *_args, **_kwargs):
+            keys.append(key)
+            yield True
+
+        with (
+            patch.object(reconcile, "default_database_is_sql_server", return_value=False),
+            patch.object(reconcile, "lock", recording),
+        ):
+            result = run()
+
+        assert keys == [f"daily_reconcile_dashboard_data_{DAY}"]
+        assert result["status"] == "success"
+        assert result["reconcile_status"] == "completed"
+
     def test_controller_error_fails_without_writing(self, controller):
         with patch.object(reconcile, "controller_minute_aggregate", side_effect=RuntimeError("connection refused")):
             result = run()
@@ -1382,6 +1428,23 @@ class TestDailyReconcile:
         telemetry = DashboardTelemetry.objects.get(task_name="daily_reconcile_dashboard_data")
         assert telemetry.success is True
         assert telemetry.number_of_records_processed == 3
+
+
+@pytest.mark.unit
+def test_sql_server_settings_skip_the_task_before_any_database_work():
+    """The configured engine alone must skip the task before the lock — no DB round-trip or SQL."""
+    with (
+        override_settings(DATABASES={"default": {"ENGINE": "ansible_base.backends.mssql"}}),
+        patch.object(reconcile, "lock") as lock,
+        patch.object(reconcile, "_save_telemetry_details") as telemetry,
+    ):
+        result = daily_reconcile_dashboard_data(date=DAY.isoformat())
+
+    lock.assert_not_called()
+    assert telemetry.call_args.args[1] is True
+    assert result["status"] == "success"
+    assert result["reconcile_status"] == "skipped"
+    assert result["skip_reason"] == "reconciliation is not supported on Microsoft SQL Server in this Technology Preview"
 
 
 @pytest.mark.unit

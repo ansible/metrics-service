@@ -9,9 +9,17 @@ import enum
 import logging
 from typing import Any
 
-from apps.tasks.retention import RETENTION_SETTINGS_QUERY
+from apps.tasks.retention import MSSQL_RETENTION_SETTINGS_QUERY, RETENTION_SETTINGS_QUERY
 
 logger = logging.getLogger(__name__)
+
+# The PostgreSQL and SQL Server job-types queries differ only in the WHERE tail:
+# PostgreSQL binds the id list as one = ANY(%s) parameter, while SQL Server needs
+# individual %s placeholders (batches stay under its 2,100-parameter limit).
+# The shared skeleton keeps structural edits flowing to both vendor queries.
+_JOB_TYPES_SKELETON = (
+    "SELECT uj.id, dct.model FROM main_unifiedjob uj JOIN django_content_type dct ON dct.id = uj.polymorphic_ctype_id"
+)
 
 
 class AWXQuery(enum.Enum):
@@ -23,12 +31,8 @@ class AWXQuery(enum.Enum):
         "FROM main_unifiedjobtemplate ujt "
         "JOIN main_jobtemplate jt on jt.unifiedjobtemplate_ptr_id = ujt.id"
     )
-    JOB_TYPES_FOR_IDS = (
-        "SELECT uj.id, dct.model "
-        "FROM main_unifiedjob uj "
-        "JOIN django_content_type dct ON dct.id = uj.polymorphic_ctype_id "
-        "WHERE uj.id = ANY(%s)"
-    )
+    JOB_TYPES_FOR_IDS = _JOB_TYPES_SKELETON + " WHERE uj.id = ANY(%s)"
+    JOB_TYPES_FOR_IDS_MSSQL = _JOB_TYPES_SKELETON + " WHERE uj.id IN ({placeholders})"
     PROJECTS = (
         "SELECT ujt.id, ujt.name "
         "FROM main_unifiedjobtemplate ujt "
@@ -53,13 +57,24 @@ def _ilike_contains_pattern(search_str: str) -> str:
     return "%" + escaped + "%"
 
 
-def _build_where_clause(join_alias: str, search_str: str | None, pk: Any) -> tuple[str, list[Any]]:
+def _sql_server_contains_pattern(search_str: str) -> str:
+    """Escape SQL Server's additional bracket wildcard as well as LIKE wildcards."""
+    return _ilike_contains_pattern(search_str).replace("[", "\\[")
+
+
+def _build_where_clause(
+    join_alias: str, search_str: str | None, pk: Any, *, vendor: str | None = None
+) -> tuple[str, list[Any]]:
     """Build WHERE clause and parameters for SQL query."""
     where_clauses = []
     params = []
     if search_str:
-        where_clauses.append(f"{join_alias}name ilike %s ESCAPE E'\\\\'")
-        params.append(_ilike_contains_pattern(search_str))
+        if vendor == "microsoft":
+            where_clauses.append(f"LOWER({join_alias}name) LIKE LOWER(%s) ESCAPE '\\'")
+            params.append(_sql_server_contains_pattern(search_str))
+        else:
+            where_clauses.append(f"{join_alias}name ilike %s ESCAPE E'\\\\'")
+            params.append(_ilike_contains_pattern(search_str))
     if pk is not None:
         where_clauses.append(f"{join_alias}id = %s")
         params.append(pk)
@@ -100,15 +115,26 @@ def fetch_data_from_db(awx_query: AWXQuery, join_alias: str = "", **kwargs: Any)
     limit = kwargs.get("limit")
     offset = kwargs.get("offset", 0)
 
-    base_query = awx_query.value
-    where_clause, params = _build_where_clause(join_alias, search_str, pk)
+    vendor = getattr(db_connection, "vendor", None)
+    base_query = (
+        MSSQL_RETENTION_SETTINGS_QUERY
+        if vendor == "microsoft" and awx_query == AWXQuery.RETENTION_SETTINGS
+        else awx_query.value
+    )
+    where_clause, params = _build_where_clause(join_alias, search_str, pk, vendor=vendor)
     order_clause = f" ORDER BY {join_alias}name"
 
     if limit is not None:
         count_query = f"SELECT COUNT(*) FROM ({base_query}{where_clause}) AS _count_subq"  # noqa: S608 base_query is an AWXQuery enum value (hardcoded literal); where_clause uses %s placeholders
         total = _execute_count_query(db_connection, count_query, params)
-        query = base_query + where_clause + order_clause + " LIMIT %s OFFSET %s"
-        _, data = _execute_db_query(db_connection, query, params + [limit, offset])
+        if vendor == "microsoft":
+            if limit == 0:
+                return [], total
+            query = base_query + where_clause + order_clause + " OFFSET %s ROWS FETCH NEXT %s ROWS ONLY"
+            _, data = _execute_db_query(db_connection, query, params + [offset, limit])
+        else:
+            query = base_query + where_clause + order_clause + " LIMIT %s OFFSET %s"
+            _, data = _execute_db_query(db_connection, query, params + [limit, offset])
     else:
         query = base_query + where_clause + order_clause
         _, data = _execute_db_query(db_connection, query, params)
@@ -147,7 +173,16 @@ def _fetch_duplicate_label_names(db_connection, join_alias: str, search_str: str
     Uses the same WHERE filters (search/pk) as the main label query but ignores LIMIT/OFFSET, so
     that duplicate detection is correct even when results are paginated.
     """
-    where_clause, params = _build_where_clause(join_alias, search_str, pk)
+    where_clause, params = _build_where_clause(
+        join_alias,
+        search_str,
+        pk,
+        # The PostgreSQL branch is selected by deliberate vendor absence:
+        # get_db_connection returns a raw psycopg connection there (no "vendor"
+        # attribute). If a wrapper is ever introduced for PostgreSQL, pass vendor
+        # explicitly instead of relying on this getattr.
+        vendor=getattr(db_connection, "vendor", None),
+    )
     query = (
         f"SELECT name FROM ({AWXQuery.LABELS.value}{where_clause}) AS _dup_subq "  # noqa: S608 AWXQuery enum value is hardcoded; where_clause uses %s placeholders
         "GROUP BY name HAVING COUNT(*) > 1"
@@ -192,8 +227,18 @@ def fetch_job_types_for_ids(db_connection, job_ids: list[int]) -> dict[int, str]
         return {}
     try:
         with db_connection.cursor() as cursor:
-            cursor.execute(AWXQuery.JOB_TYPES_FOR_IDS.value, [job_ids])
-            return {job_id: model for job_id, model in cursor.fetchall() if model}
+            if getattr(db_connection, "vendor", None) != "microsoft":
+                cursor.execute(AWXQuery.JOB_TYPES_FOR_IDS.value, [job_ids])
+                return {job_id: model for job_id, model in cursor.fetchall() if model}
+            result = {}
+            # SQL Server limits one statement to 2,100 parameters.
+            for start in range(0, len(job_ids), 2000):
+                batch = job_ids[start : start + 2000]
+                placeholders = ", ".join(["%s"] * len(batch))
+                query = AWXQuery.JOB_TYPES_FOR_IDS_MSSQL.value.format(placeholders=placeholders)
+                cursor.execute(query, batch)
+                result.update({job_id: model for job_id, model in cursor.fetchall() if model})
+            return result
     except Exception:
         logger.exception("Error fetching job types from AWX database")
         raise
@@ -273,6 +318,15 @@ def fetch_ids_matching_search(field: str, search_terms: list[str], db_connection
     if not search_terms:
         return set()
     awx_query = FILTER_FIELD_OPTION_QUERIES[field]
+    if getattr(db_connection, "vendor", None) == "microsoft":
+        result = set()
+        for start in range(0, len(search_terms), 500):
+            batch = search_terms[start : start + 500]
+            clauses = " OR ".join(["LOWER(_options.name) LIKE LOWER(%s) ESCAPE '\\'"] * len(batch))
+            query = f"SELECT _options.id FROM ({awx_query.value}) AS _options WHERE {clauses}"  # noqa: S608 hardcoded query and placeholders
+            _, rows = _execute_db_query(db_connection, query, [_sql_server_contains_pattern(term) for term in batch])
+            result.update(row[0] for row in rows)
+        return result
     # ILIKE ANY takes no ESCAPE clause; Postgres' default LIKE escape character is the backslash, the
     # same one the option endpoints set explicitly (ESCAPE E'\\'), so each pattern matches identically.
     query = f"SELECT _options.id FROM ({awx_query.value}) AS _options WHERE _options.name ILIKE ANY(%s)"  # noqa: S608 awx_query is an AWXQuery enum value (hardcoded literal); the patterns are a bound parameter

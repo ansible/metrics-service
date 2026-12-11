@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from apps.analytics.models import AnalyticsPayload
-from apps.analytics.persist import persist_analytics_payload
+from apps.analytics.persist import _get_cluster_id, persist_analytics_payload
 from tests.test_utils import _times
 
 pytestmark = [pytest.mark.unit, pytest.mark.django_db]
@@ -64,6 +64,22 @@ def test_persist_reads_install_uuid_as_cluster_id():
     row = AnalyticsPayload.objects.get(collector="controller.config")
     assert row.cluster_id == "2aebf27a-42ee-4e15-93d0-8bd5f9b52219"
     cursor.execute.assert_called_once_with("SELECT value FROM conf_setting WHERE key = %s", ["INSTALL_UUID"])
+
+
+def test_sql_server_install_uuid_lookup_quotes_reserved_key():
+    database = MagicMock()
+    database.vendor = "microsoft"
+    cursor = database.cursor.return_value.__enter__.return_value
+
+    def execute(query, params):
+        if "WHERE [key] = %s" not in query:
+            raise ValueError("SQL Server requires the reserved column name to be quoted")
+        assert params == ["INSTALL_UUID"]
+
+    cursor.execute.side_effect = execute
+    cursor.fetchone.return_value = ('"fixture-cluster-id"',)
+
+    assert _get_cluster_id(database) == "fixture-cluster-id"
 
 
 def test_persist_when_install_uuid_lookup_fails_keeps_payload():

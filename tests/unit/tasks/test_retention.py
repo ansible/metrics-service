@@ -1,4 +1,8 @@
+import json
+import sqlite3
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -91,3 +95,43 @@ def test_retention_query_returns_raw_days_text():
     assert _fetch_retention_settings(connection) == [{"retention_days": "30"}]
     assert "->> 'days' AS retention_days" in RETENTION_SETTINGS_QUERY
     assert "::int" not in RETENTION_SETTINGS_QUERY
+
+
+@pytest.mark.unit
+def test_sql_server_retention_query_reads_configured_days():
+    """Execute the SQL Server query against a small Controller-shaped database."""
+    from apps.tasks.retention import _fetch_retention_settings
+
+    db = sqlite3.connect(":memory:")
+    db.create_function("JSON_VALUE", 2, lambda value, path: str(json.loads(value)["days"]) if value else None)
+    db.executescript(
+        """
+        CREATE TABLE main_systemjobtemplate (job_type TEXT, unifiedjobtemplate_ptr_id INTEGER);
+        CREATE TABLE main_unifiedjobtemplate (id INTEGER, name TEXT);
+        CREATE TABLE main_schedule (unified_job_template_id INTEGER, name TEXT, enabled INTEGER,
+                                    rrule TEXT, next_run TEXT, extra_data TEXT);
+        INSERT INTO main_unifiedjobtemplate VALUES (1, 'Cleanup');
+        INSERT INTO main_systemjobtemplate VALUES ('cleanup_jobs', 1);
+        INSERT INTO main_schedule VALUES (1, 'Daily', 1, '', NULL, '{"days": 30}');
+        """
+    )
+
+    class Database:
+        @contextmanager
+        def cursor(self):
+            cursor = db.cursor()
+            try:
+                yield cursor
+            finally:
+                cursor.close()
+
+    try:
+        rows = _fetch_retention_settings(Database(), vendor="microsoft")
+        assert resolve_retention_days(rows) == 30
+        with (
+            patch("apps.tasks.retention.connections", {"awx": SimpleNamespace(vendor="microsoft")}),
+            patch("apps.tasks.retention.get_db_connection", return_value=Database()),
+        ):
+            assert get_controller_retention_days() == 30
+    finally:
+        db.close()
