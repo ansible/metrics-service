@@ -13,6 +13,9 @@ Covers:
 from types import SimpleNamespace
 
 import pytest
+from ansible_base.rbac import permission_registry
+from ansible_base.rbac.models import DABPermission, RoleDefinition
+from django.apps import apps
 from django.test import TestCase
 from django.urls import resolve, reverse
 from rest_framework import status
@@ -33,12 +36,29 @@ _FILTERS_A = {"organization_id": [1], "date_range": "last_30_days"}
 _FILTERS_B = {"organization_id": [2], "date_range": "last_7_days"}
 
 
+@pytest.fixture(autouse=True)
+def managed_roles(db):
+    permission_registry.create_managed_roles(apps)
+
+
+def _grant_global_change(user: User) -> None:
+    """Give the user a global change role (global change bypasses the organization coverage gate)."""
+    rd, _ = RoleDefinition.objects.get_or_create(
+        name="FilterSets Test Global Change", defaults={"content_type": None, "managed": False}
+    )
+    if not rd.permissions.exists():
+        rd.permissions.add(*DABPermission.objects.filter(codename="change_automation_dashboard"))
+    rd.give_global_permission(user)
+
+
 def _create_user(username: str = "user_a", superuser: bool = False) -> User:
     if superuser:
         return User.objects.create_superuser(
             username=username, email=f"{username}@example.com", password=get_test_password()
         )
-    return User.objects.create_user(username=username, email=f"{username}@example.com", password=get_test_password())
+    user = User.objects.create_user(username=username, email=f"{username}@example.com", password=get_test_password())
+    _grant_global_change(user)
+    return user
 
 
 def _create_filter_set(
