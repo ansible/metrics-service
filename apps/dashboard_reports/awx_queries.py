@@ -56,6 +56,23 @@ class AWXQuery(enum.Enum):
         "JOIN dab_resource_registry_resource r ON r.content_type_id = dct.id AND r.object_id = o.id::text "
         "WHERE r.ansible_id = ANY(%s)"
     )
+    # Paired detail lookup for the same binding. Returns every registry row for any Controller
+    # organization that has at least one bound ansible_id (not just the bound rows) so that a
+    # Controller organization carrying additional, unrequested ansible_ids is detected as ambiguous.
+    ORGANIZATION_DETAILS_FOR_UUIDS = (
+        "SELECT o.id, o.name, r.ansible_id "
+        "FROM main_organization o "
+        "JOIN django_content_type dct ON dct.app_label = 'main' AND dct.model = 'organization' "
+        "JOIN dab_resource_registry_resource r ON r.content_type_id = dct.id AND r.object_id = o.id::text "
+        "WHERE o.id IN ("
+        "SELECT o2.id "
+        "FROM main_organization o2 "
+        "JOIN django_content_type dct2 ON dct2.app_label = 'main' AND dct2.model = 'organization' "
+        "JOIN dab_resource_registry_resource r2 ON r2.content_type_id = dct2.id AND r2.object_id = o2.id::text "
+        "WHERE r2.ansible_id = ANY(%s)"
+        ") "
+        "ORDER BY o.id, r.ansible_id"
+    )
 
 
 # Owning-organization column per filter-option query; NULL-owner rows never match (fail closed).
@@ -152,6 +169,50 @@ def _execute_count_query(db_connection, count_query: str, params: list[Any]) -> 
     with db_connection.cursor() as cursor:
         cursor.execute(count_query, params)
         return cursor.fetchone()[0]
+
+
+def _as_uuid(value: Any) -> uuid.UUID:
+    """Normalize a database UUID value; anything else raises ``ValueError``."""
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"organization ansible_id from registry is not a UUID, got {value!r}") from exc
+
+
+def fetch_organization_details_for_uuids(
+    db_connection, organization_ansible_ids: Sequence[Any]
+) -> list[tuple[int, str, uuid.UUID]]:
+    """Bound org ansible_ids → ``(id, name, ansible_id)`` tuples for the Controller organizations that carry them.
+
+    Single read-only query bound to ``organization_ansible_ids`` (empty → no query, ``[]``). Returns
+    every registry row for any Controller organization with at least one bound ansible_id, so ambiguity
+    is rejected in both directions (``ValueError``): one Controller organization carrying distinct
+    ansible_ids (including unrequested/unauthorized ones), or one ansible_id carried by multiple
+    Controller organizations. Identical rows are deduplicated; result is ordered by organization id.
+    """
+    uuids = _normalize_allowed_organization_uuids(organization_ansible_ids)
+    if not uuids:
+        return []
+    _, rows = _execute_db_query(db_connection, AWXQuery.ORGANIZATION_DETAILS_FOR_UUIDS.value, [uuids])
+    unique = list(dict.fromkeys((int(row[0]), row[1], _as_uuid(row[2])) for row in rows))
+    uuids_by_id: dict[int, set[uuid.UUID]] = {}
+    ids_by_uuid: dict[uuid.UUID, set[int]] = {}
+    for org_id, _name, ansible_id in unique:
+        uuids_by_id.setdefault(org_id, set()).add(ansible_id)
+        ids_by_uuid.setdefault(ansible_id, set()).add(org_id)
+    for org_id in sorted(uuids_by_id):
+        if len(uuids_by_id[org_id]) > 1:
+            raise ValueError(
+                f"Ambiguous registry mapping: Controller organization {org_id} carries multiple ansible_ids"
+            )
+    for ansible_id in sorted(ids_by_uuid):
+        if len(ids_by_uuid[ansible_id]) > 1:
+            raise ValueError(
+                f"Ambiguous registry mapping: ansible_id {ansible_id} maps to multiple Controller organizations"
+            )
+    return sorted(unique, key=lambda row: (row[0], row[2]))
 
 
 def fetch_allowed_organization_ids(db_connection, allowed_org_uuids: Sequence[Any] | None) -> list[int] | None:

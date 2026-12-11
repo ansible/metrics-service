@@ -2,16 +2,24 @@
 GET/POST /api/v1/dashboard_reports/collection_status/."""
 
 import json
+import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from ansible_base.rbac import permission_registry
+from ansible_base.rbac.models import DABPermission, RoleDefinition
+from ansible_base.resource_registry.models import Resource
+from django.apps import apps
 from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
+from django.db import connection
 from django.test import TestCase
 from django.urls import resolve
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.core.models import Organization
 from apps.dashboard_reports.models import JobData
 from apps.dynamic_settings.models import Setting
 from apps.tasks.cleanup.cleanup_old_tasks import cleanup_old_tasks
@@ -305,3 +313,145 @@ class TestCollectionStatusLastSync(TestCase):
         self.client.force_authenticate(user=self.admin)
         response = self.client.post(COLLECTION_STATUS_ENDPOINT, {}, format="json")
         assert response.status_code == 400
+
+
+AWX_ORG_A, AWX_ORG_B, AWX_ORG_C = 1, 2, 3
+
+
+@pytest.fixture
+def managed_roles_scope(db):
+    permission_registry.create_managed_roles(apps)
+
+
+@pytest.fixture
+def scope_orgs(db):
+    org_a = Organization.objects.create(name="Collection Scope Org A")
+    org_b = Organization.objects.create(name="Collection Scope Org B")
+    return org_a, org_b
+
+
+def _shared_org_uuid(org):
+    return Resource.objects.get(
+        content_type=ContentType.objects.get_for_model(Organization), object_id=str(org.pk)
+    ).ansible_id
+
+
+@pytest.fixture
+def awx_scope_tables(db, scope_orgs):
+    """TEMP copy of main_organization + the registry, binding AWX orgs 1/2 to the DAB orgs' shared UUIDs."""
+    org_a, org_b = scope_orgs
+    uuid_a, uuid_b = _shared_org_uuid(org_a), _shared_org_uuid(org_b)
+    main_ct, _ = ContentType.objects.get_or_create(app_label="main", model="organization")
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TEMP TABLE IF NOT EXISTS main_organization (id integer PRIMARY KEY, name text NOT NULL)")
+        cursor.execute("DELETE FROM main_organization")
+        cursor.execute(
+            "SELECT table_schema FROM information_schema.tables "
+            "WHERE table_name = 'dab_resource_registry_resource' "
+            "AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1 LIMIT 1"
+        )
+        schema = cursor.fetchone()[0]
+        cursor.execute(
+            f"CREATE TEMP TABLE IF NOT EXISTS dab_resource_registry_resource "
+            f'(LIKE "{schema}".dab_resource_registry_resource INCLUDING IDENTITY INCLUDING DEFAULTS EXCLUDING CONSTRAINTS)'
+        )
+        cursor.execute(
+            f'INSERT INTO dab_resource_registry_resource SELECT * FROM "{schema}".dab_resource_registry_resource '  # noqa: S608 schema discovered from information_schema
+            "ON CONFLICT DO NOTHING"
+        )
+        cursor.execute(
+            "DELETE FROM dab_resource_registry_resource WHERE object_id IN (%s, %s)", [str(AWX_ORG_A), str(AWX_ORG_B)]
+        )
+        cursor.execute(
+            "INSERT INTO dab_resource_registry_resource (object_id, service_id, ansible_id, content_type_id, is_partially_migrated) "
+            "VALUES (%s, %s, %s, %s, false), (%s, %s, %s, %s, false)",
+            [str(AWX_ORG_A), uuid.uuid4(), uuid_a, main_ct.id, str(AWX_ORG_B), uuid.uuid4(), uuid_b, main_ct.id],
+        )
+        cursor.execute(
+            "INSERT INTO main_organization VALUES (%s, 'AWX Org A'), (%s, 'AWX Org B'), (%s, 'AWX Org C')",
+            [AWX_ORG_A, AWX_ORG_B, AWX_ORG_C],
+        )
+    return connection
+
+
+@pytest.mark.integration
+@pytest.mark.django_db
+class TestCollectionStatusScope:
+    """Integration tests for the scope/organizations fields, backed by real DAB grants and TEMP AWX tables."""
+
+    def _client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def test_org_scoped_user_sees_only_authorized_orgs_with_can_edit(
+        self, managed_roles_scope, scope_orgs, awx_scope_tables
+    ):
+        org_a, org_b = scope_orgs
+        user = User.objects.create_user(
+            username="collection-scope-mixed",
+            email="collection-scope-mixed@example.com",
+            password=get_test_password(),
+        )
+        # Organization Admin on org_a (view + change); a custom view-only role on org_b.
+        RoleDefinition.objects.get(name="Organization Admin").give_permission(user, org_a)
+        org_ct = permission_registry.content_type_model.objects.get_for_model(Organization)
+        view_role = RoleDefinition.objects.create(
+            name=f"Collection Scope View {uuid.uuid4().hex[:8]}", content_type=org_ct, managed=False
+        )
+        view_role.permissions.add(
+            *DABPermission.objects.filter(content_type=org_ct, codename="view_automation_dashboard")
+        )
+        view_role.give_permission(user, org_b)
+
+        client = self._client_for(user)
+        with patch(
+            "apps.dashboard_reports.viewsets.collection_status.get_db_connection",
+            return_value=awx_scope_tables,
+        ):
+            response = client.get(COLLECTION_STATUS_ENDPOINT)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["scope"] == "organization"
+        # Org C (no grant) is never listed; can_edit reflects the per-org DAB change grant.
+        assert body["organizations"] == [
+            {"id": AWX_ORG_A, "name": "AWX Org A", "can_edit": True},
+            {"id": AWX_ORG_B, "name": "AWX Org B", "can_edit": False},
+        ]
+
+    def test_global_admin_response_reports_global_scope_and_never_connects(self, managed_roles_scope, db):
+        admin = User.objects.create_superuser(
+            username="collection-scope-admin",
+            email="collection-scope-admin@example.com",
+            password=get_test_password(),
+        )
+        client = self._client_for(admin)
+        with patch(
+            "apps.dashboard_reports.viewsets.collection_status.get_db_connection",
+            side_effect=Exception("Controller must not be queried for global scope"),
+        ):
+            response = client.get(COLLECTION_STATUS_ENDPOINT)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["scope"] == "global"
+        assert body["organizations"] == []
+
+    def test_unassigned_user_response_reports_none_scope_and_never_connects(self, managed_roles_scope, db):
+        user = User.objects.create_user(
+            username="collection-scope-unassigned",
+            email="collection-scope-unassigned@example.com",
+            password=get_test_password(),
+        )
+        client = self._client_for(user)
+        with patch(
+            "apps.dashboard_reports.viewsets.collection_status.get_db_connection",
+            side_effect=Exception("Controller must not be queried for none scope"),
+        ):
+            response = client.get(COLLECTION_STATUS_ENDPOINT)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["scope"] == "none"
+        assert body["organizations"] == []

@@ -622,6 +622,7 @@ SCOPED_TEMP_TABLE_NAMES = [
 UUID_A = uuid.UUID("11111111-1111-1111-1111-111111111111")
 UUID_B = uuid.UUID("22222222-2222-2222-2222-222222222222")
 UUID_WRONG_TYPE = uuid.UUID("33333333-3333-3333-3333-333333333333")
+UUID_C = uuid.UUID("44444444-4444-4444-4444-444444444444")
 
 
 @pytest.fixture
@@ -723,3 +724,33 @@ class TestOrgScopingOnPostgres:
         ids = awx_queries.fetch_ids_matching_search("label", ["prod"], awx_option_tables, allowed_organization_ids=[3])
 
         assert ids == {2}
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestFetchOrganizationDetailsForUuidsOnPostgres:
+    def test_empty_uuid_list_skips_query(self):
+        mock_conn = MagicMock()
+
+        assert awx_queries.fetch_organization_details_for_uuids(mock_conn, []) == []
+        mock_conn.cursor.assert_not_called()
+
+    def test_requested_org_with_unrequested_uuid_rejects(self, awx_option_tables):
+        with awx_option_tables.cursor() as cursor:
+            cursor.execute("INSERT INTO dab_resource_registry_resource VALUES (1, '1', %s)", [UUID_C])
+
+        with pytest.raises(ValueError, match="multiple ansible_ids"):
+            awx_queries.fetch_organization_details_for_uuids(awx_option_tables, [UUID_A])
+
+    def test_uuid_mapped_to_multiple_organizations_rejects(self, awx_option_tables):
+        with awx_option_tables.cursor() as cursor:
+            cursor.execute("INSERT INTO dab_resource_registry_resource VALUES (1, '3', %s)", [UUID_A])
+
+        with pytest.raises(ValueError, match="multiple Controller organizations"):
+            awx_queries.fetch_organization_details_for_uuids(awx_option_tables, [UUID_A])
+
+    def test_identical_duplicate_rows_are_deduplicated(self, awx_option_tables):
+        with awx_option_tables.cursor() as cursor:
+            cursor.execute("INSERT INTO dab_resource_registry_resource VALUES (1, '1', %s)", [UUID_A])
+
+        assert awx_queries.fetch_organization_details_for_uuids(awx_option_tables, [UUID_A]) == [(1, "Org A", UUID_A)]
