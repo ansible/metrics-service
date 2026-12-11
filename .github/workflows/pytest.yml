@@ -91,12 +91,15 @@ jobs:
           uv run pytest -s -v --cov --cov-branch --cov-report=xml
 
       - name: "Upload code coverage report"
-        if: github.event_name == 'pull_request' && env.HAS_SONAR_TOKEN == 'true'
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: coverage-report
           path: coverage.xml
+          if-no-files-found: error
 
+      # The workflow_run receiver on devel still needs this artifact to scan
+      # the PR that introduces the new receiver. Forks do not need it.
       - name: "Save off PR number"
         if: github.event_name == 'pull_request' && env.HAS_SONAR_TOKEN == 'true'
         env:
