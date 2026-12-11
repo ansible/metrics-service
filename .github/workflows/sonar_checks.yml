@@ -1,12 +1,20 @@
 name: SonarCloud Static Scans (PR)
-run-name: SonarCloud for Pytest run ${{ github.event.workflow_run.id }}
 
 on:
-  workflow_run:
-    workflows:
-      - Pytest tests
-    types:
-      - completed
+  workflow_call:
+    secrets:
+      CICD_ORG_SONAR_TOKEN_CICD_BOT:
+        required: false
+  workflow_dispatch:
+    inputs:
+      pytest_run_id:
+        description: Successful upstream PR Pytest run ID
+        required: true
+        type: string
+      reviewed_sha:
+        description: Full PR head SHA you reviewed and trust for scanning
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,160 +22,106 @@ permissions:
   actions: read
 
 jobs:
-  check_artifacts:
-    name: Check SonarCloud artifacts
-    runs-on: ubuntu-latest
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'
-    outputs:
-      artifacts_available: ${{ steps.artifact_check.outputs.artifacts_available }}
-
-    steps:
-      - name: Check for coverage and PR artifacts
-        id: artifact_check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          artifact_names=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
-            --jq '[.artifacts[] | select(.expired == false) | .name]')
-          echo "Available artifacts: $artifact_names"
-
-          if jq -e 'index("coverage-report") != null and index("pr_number") != null' <<< "$artifact_names" > /dev/null; then
-            echo "Required SonarCloud artifacts are available"
-            echo "artifacts_available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Required SonarCloud artifacts are missing; skipping scan"
-            echo "artifacts_available=false" >> "$GITHUB_OUTPUT"
-          fi
-
   sonarcloud:
     name: SonarCloud Static Scans (PR)
     runs-on: ubuntu-latest
-    needs: check_artifacts
-    if: needs.check_artifacts.outputs.artifacts_available == 'true'
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+       github.event.pull_request.user.login != 'dependabot[bot]') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/devel')
     env:
       HAS_SONAR_TOKEN: ${{ secrets.CICD_ORG_SONAR_TOKEN_CICD_BOT != '' }}
 
     steps:
-      - name: Checkout Code
+      - name: Check upstream Sonar configuration
+        if: github.event_name == 'workflow_dispatch' && env.HAS_SONAR_TOKEN != 'true'
+        run: |
+          echo '::error::The upstream Sonar token is not configured.'
+          exit 1
+
+      - name: Resolve open PR for the tested revision
+        if: env.HAS_SONAR_TOKEN == 'true'
+        id: pr
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          PYTEST_RUN_ID: ${{ inputs.pytest_run_id }}
+        with:
+          script: |
+            const manual = context.eventName === 'workflow_dispatch';
+            const id = manual ? process.env.PYTEST_RUN_ID : context.runId;
+            const sha = manual ? process.env.REVIEWED_SHA : context.payload.pull_request.head.sha;
+            if (!/^[1-9]\d*$/.test(id) || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Expected a numeric Pytest run ID and full 40-character commit SHA.');
+            }
+            const { data: run } = await github.rest.actions.getWorkflowRun({...context.repo, run_id: id});
+            if (run.event !== 'pull_request' || run.path !== '.github/workflows/pytest.yml'
+                || run.head_sha !== sha || (manual && run.conclusion !== 'success')) {
+              throw new Error('Pytest run does not match the requested revision or did not succeed.');
+            }
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...context.repo, state: 'open', base: 'devel',
+              head: `${run.head_repository.full_name.split('/')[0]}:${run.head_branch}`,
+            });
+            const matching = pulls.filter(pr => pr.head.sha === run.head_sha
+              && pr.head.repo?.id === run.head_repository.id && pr.head.ref === run.head_branch);
+            if (matching.length !== 1) {
+              if (manual) throw new Error('Reviewed SHA is no longer the head of a unique open PR to devel.');
+              core.info('No unique open PR at the tested revision; skipping scan.');
+              return;
+            }
+            core.setOutput('number', matching[0].number);
+            core.setOutput('base_sha', matching[0].base.sha);
+            core.setOutput('sha', sha);
+            core.setOutput('branch', run.head_branch);
+            core.setOutput('run_id', id);
+
+      - name: Checkout tested source for static analysis
+        if: steps.pr.outputs.number != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.pr.outputs.sha }}
+          path: source
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Fetch Code Coverage Report
+      - name: Fetch coverage from the triggering Pytest run
+        if: steps.pr.outputs.number != ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: coverage-report
-          path: coverage-artifact
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ github.event.workflow_run.id }}
+          path: ${{ runner.temp }}/sonar-coverage
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.pr.outputs.run_id }}
 
-      - name: Fetch PR Number
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          name: pr_number
-          path: pr-artifact
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ github.event.workflow_run.id }}
-
-      - name: Extract and validate PR Number
-        run: |
-          cat pr-artifact/pr_number.txt
-          VALID_PR=$(head -n1 pr-artifact/pr_number.txt | awk '{print $2}' | grep -E '^[0-9]+$') || true
-          if [ -z "$VALID_PR" ]; then
-            echo "Invalid PR number (must be a single integer)"
-            exit 1
-          fi
-          echo "PR_NUMBER=$VALID_PR" >> $GITHUB_ENV
-
-      - name: Check if PR is open and validate
-        id: pr_check
+      - name: Prepare trusted scanner settings
+        if: steps.pr.outputs.number != ''
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ env.PR_NUMBER }}
-          GITHUB_REPO: ${{ github.repository }}
-          WORKFLOW_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          WORKFLOW_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          PR_BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
-          HTTP_CODE=$(curl -s -w "%{http_code}" -o pr_response.json -H "Authorization: token $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$GITHUB_REPO/pulls/$PR_NUMBER")
-
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "Error: GitHub API returned HTTP $HTTP_CODE when checking PR state" >&2
-            cat pr_response.json >&2
-            exit 1
-          fi
-
-          PR_STATE=$(jq -r '.state // "not_found"' pr_response.json)
-          echo "PR $PR_NUMBER state: $PR_STATE"
-
-          if [ "$PR_STATE" = "not_found" ]; then
-            echo "Cannot determine PR state from API response" >&2
-            exit 1
-          fi
-
-          if [ "$PR_STATE" != "open" ]; then
-            echo "PR is not open (state: $PR_STATE) - skipping SonarCloud scan"
-            echo "should_scan=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          PR_HEAD_BRANCH=$(jq -r '.head.ref' pr_response.json)
-          PR_HEAD_SHA=$(jq -r '.head.sha' pr_response.json)
-          PR_HEAD_REPO=$(jq -r '.head.repo.full_name' pr_response.json)
-          PR_BASE_BRANCH=$(jq -r '.base.ref' pr_response.json)
-
-          echo "PR head branch: $PR_HEAD_BRANCH"
-          echo "PR head SHA: $PR_HEAD_SHA"
-          echo "PR head repo: $PR_HEAD_REPO"
-          echo "Workflow run branch: $WORKFLOW_BRANCH"
-          echo "Workflow run SHA: $WORKFLOW_HEAD_SHA"
-          echo "Workflow run repo: $WORKFLOW_HEAD_REPO"
-
-          if [ "$PR_HEAD_BRANCH" != "$WORKFLOW_BRANCH" ] || \
-             [ "$PR_HEAD_SHA" != "$WORKFLOW_HEAD_SHA" ] || \
-             [ "$PR_HEAD_REPO" != "$WORKFLOW_HEAD_REPO" ]; then
-            echo "Error: Workflow run no longer matches PR #$PR_NUMBER head (branch/SHA/repo mismatch)" >&2
-            echo "should_scan=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          echo "Validation successful: PR $PR_NUMBER matches workflow run (branch, SHA, repo)"
-          echo "should_scan=true" >> $GITHUB_OUTPUT
-
-          delim=$(openssl rand -hex 16)
-          echo "PR_BASE<<${delim}" >> $GITHUB_ENV
-          printf '%s\n' "$PR_BASE_BRANCH" >> $GITHUB_ENV
-          echo "${delim}" >> $GITHUB_ENV
-          delim=$(openssl rand -hex 16)
-          echo "PR_HEAD<<${delim}" >> $GITHUB_ENV
-          printf '%s\n' "$PR_HEAD_BRANCH" >> $GITHUB_ENV
-          echo "${delim}" >> $GITHUB_ENV
-
-      - name: Checkout Code for PR
-        if: steps.pr_check.outputs.should_scan == 'true'
-        run: |
-          gh pr checkout "$PR_NUMBER"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ env.PR_NUMBER }}
+          test -s "$RUNNER_TEMP/sonar-coverage/coverage.xml"
+          # Treat PR files as analysis input only. Do not follow links out of
+          # the checkout or let PR-supplied settings configure the scanner.
+          find source -name .git -prune -o -type l -exec rm -- {} +
+          git -C source show "$BASE_SHA:sonar-project.properties" > source/sonar-project.properties
+          # Git refs cannot contain newlines or backslashes. Write the branch
+          # as a property value rather than interpolating it into CLI args.
+          printf '\nsonar.pullrequest.branch=%s\n' "$PR_BRANCH" >> source/sonar-project.properties
 
       - name: SonarCloud Scan
-        if: steps.pr_check.outputs.should_scan == 'true' && env.HAS_SONAR_TOKEN == 'true'
+        if: steps.pr.outputs.number != ''
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_HOST_URL: https://sonarcloud.io
-          SONAR_ORGANIZATION: ansible
-          SONAR_PROJECT_KEY: ansible_metrics-service
           SONAR_TOKEN: ${{ secrets.CICD_ORG_SONAR_TOKEN_CICD_BOT }}
         with:
-          projectBaseDir: .
+          projectBaseDir: source
           args: >
-            -Dsonar.python.coverage.reportPaths=coverage-artifact/coverage.xml
-            -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
-            -Dsonar.pullrequest.key=${{ env.PR_NUMBER }}
-            -Dsonar.pullrequest.branch=${{ env.PR_HEAD }}
-            -Dsonar.pullrequest.base=${{ env.PR_BASE }}
+            -Dsonar.working.directory=${{ runner.temp }}/sonar-work
+            -Dsonar.python.coverage.reportPaths=${{ runner.temp }}/sonar-coverage/coverage.xml
+            -Dsonar.scm.revision=${{ steps.pr.outputs.sha }}
+            -Dsonar.pullrequest.key=${{ steps.pr.outputs.number }}
+            -Dsonar.pullrequest.base=devel
             -Dsonar.pullrequest.provider=github

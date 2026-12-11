@@ -335,9 +335,8 @@ jobs:
               const expected = new Map([['pr-checks', 'github-actions'], ['validate', 'github-actions']]);
               if (pr.base.ref === 'devel') {
                 expected.set('pytest', 'github-actions');
-                // Pytest uploads Sonar input only when PR CI can access its secret.
-                if (process.env.HAS_SONAR_TOKEN === 'true' && pr.head.repo?.id === pr.base.repo.id
-                    && pr.user.login !== 'dependabot[bot]') {
+                // Fork and Dependabot PRs get their scan after maintainer dispatch.
+                if (process.env.HAS_SONAR_TOKEN === 'true') {
                   expected.set('SonarCloud Code Analysis', 'sonarqubecloud');
                 }
               }

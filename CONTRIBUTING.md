@@ -39,6 +39,35 @@ question or are unsure if a contribution is wanted, please join us in
 forum using the TBD tag if you prefer asynchronous discussion.
 Open a GitHub issue to report bugs or request features.
 
+### SonarCloud on fork and Dependabot PRs
+
+For PRs targeting `devel`, use the PR sidebar to request a scan:
+
+1. Review the latest commit and confirm that **Pytest tests** passed for that
+   commit. Applying the label authorizes the scanner to process that revision
+   with the upstream Sonar credential.
+2. In the PR sidebar, open **Labels** and select **`run-sonar`**. A maintainer
+   with write access must apply the label. GitHub finds the matching Pytest
+   run; you do not need to look up a run ID.
+3. In the PR's checks, open **SonarCloud Code Analysis** to see the quality
+   gate result. If the check does not appear, open **Actions → Request
+   SonarCloud scan by label** to see whether the request was dispatched.
+
+**New push or label applied too early?** A label already on the PR does not
+trigger another scan. Review the latest commit, wait for its Pytest run to
+pass, then remove and reapply `run-sonar`. Other same-repository PRs scan
+automatically after Pytest.
+
+**Manual alternative:** From **Actions → SonarCloud Static Scans (PR) →
+Run workflow**, select `devel` and enter the
+successful Pytest run ID (the number after `/actions/runs/` in its URL) and
+the full reviewed commit SHA. The CLI equivalent is:
+
+```sh
+gh workflow run sonar_checks.yml --repo ansible/metrics-service --ref devel \
+  -f pytest_run_id=RUN_ID -f reviewed_sha=FULL_REVIEWED_SHA
+```
+
 ## Governance
 
 The Metrics Service project uses the following governance model:

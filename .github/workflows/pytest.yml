@@ -11,6 +11,20 @@ permissions:
   contents: read
 
 jobs:
+  scan-upstream-pr:
+    needs: pytest
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/sonar_checks.yml
+    secrets:
+      CICD_ORG_SONAR_TOKEN_CICD_BOT: ${{ secrets.CICD_ORG_SONAR_TOKEN_CICD_BOT }}
+
   pytest:
     runs-on: ubuntu-latest
     env:
@@ -36,10 +50,7 @@ jobs:
       - name: "Checkout repository"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Explicitly checkout the PR HEAD (not the GitHub-created merge commit) so that
-          # coverage.xml line numbers match exactly what sonar_checks.yml checks out via
-          # `gh pr checkout`. Without this, files modified in devel after the PR was branched
-          # will have different line counts between the coverage and the sonar scan.
+          # Test the PR head so coverage and the Sonar scan refer to the same lines.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
@@ -91,12 +102,15 @@ jobs:
           uv run pytest -s -v --cov --cov-branch --cov-report=xml
 
       - name: "Upload code coverage report"
-        if: github.event_name == 'pull_request' && env.HAS_SONAR_TOKEN == 'true'
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: coverage-report
           path: coverage.xml
+          if-no-files-found: error
 
+      # The workflow_run receiver on devel still needs this artifact to scan
+      # the PR that introduces the new receiver. Forks do not need it.
       - name: "Save off PR number"
         if: github.event_name == 'pull_request' && env.HAS_SONAR_TOKEN == 'true'
         env:
