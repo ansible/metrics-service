@@ -17,6 +17,7 @@ from apps.dashboard_reports.models import JobData
 from apps.dashboard_reports.read_scope import (
     ReadScope,
     ReadScopeKind,
+    allowed_organization_ids_for_request,
     apply_read_scope,
     request_read_scope,
     resolve_read_scope,
@@ -308,3 +309,41 @@ def test_request_read_scope_resolves_and_caches_on_request():
         assert request_read_scope(request) is resolved
     resolve.assert_called_once_with(request.user)
     assert request._read_scope is resolved
+
+
+@pytest.mark.unit
+def test_allowed_organization_ids_global_returns_none_without_querying():
+    request = _mock_request(ReadScope(ReadScopeKind.GLOBAL))
+    with patch("apps.dashboard_reports.read_scope.fetch_allowed_organization_ids") as fetch:
+        assert allowed_organization_ids_for_request(request, MagicMock()) is None
+        assert allowed_organization_ids_for_request(request, MagicMock()) is None
+    fetch.assert_not_called()
+
+
+@pytest.mark.unit
+def test_allowed_organization_ids_none_scope_denies_without_querying():
+    request = _mock_request(ReadScope())
+    with patch("apps.dashboard_reports.read_scope.fetch_allowed_organization_ids") as fetch:
+        assert allowed_organization_ids_for_request(request, MagicMock()) == []
+        assert allowed_organization_ids_for_request(request, MagicMock()) == []
+    fetch.assert_not_called()
+
+
+@pytest.mark.unit
+def test_allowed_organization_ids_org_scope_maps_uuids_and_caches():
+    org_uuid = uuid.uuid4()
+    request = _mock_request(ReadScope(ReadScopeKind.ORGANIZATIONS, (org_uuid,)))
+    connection = MagicMock()
+    with patch("apps.dashboard_reports.read_scope.fetch_allowed_organization_ids", return_value=[7, 9]) as fetch:
+        assert allowed_organization_ids_for_request(request, connection) == [7, 9]
+        assert allowed_organization_ids_for_request(request, connection) == [7, 9]
+    fetch.assert_called_once_with(connection, (org_uuid,))
+
+
+@pytest.mark.unit
+def test_allowed_organization_ids_empty_resolution_is_cached():
+    request = _mock_request(ReadScope(ReadScopeKind.ORGANIZATIONS, (uuid.uuid4(),)))
+    with patch("apps.dashboard_reports.read_scope.fetch_allowed_organization_ids", return_value=[]) as fetch:
+        assert allowed_organization_ids_for_request(request, MagicMock()) == []
+        assert allowed_organization_ids_for_request(request, MagicMock()) == []
+    fetch.assert_called_once()
