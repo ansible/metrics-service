@@ -15,6 +15,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db.models import QuerySet
 
 from apps.core.models import Organization
+from apps.dashboard_reports.awx_queries import fetch_allowed_organization_ids
 
 GLOBAL_VIEW_CODENAME = "view"
 ORG_VIEW_CODENAME = "view_automation_dashboard"
@@ -58,6 +59,9 @@ def resolve_read_scope(user) -> ReadScope:
     return ReadScope(ReadScopeKind.ORGANIZATIONS, ansible_ids)
 
 
+_UNSET = object()
+
+
 def request_read_scope(request: Any) -> ReadScope:
     """Return the caller's read scope, resolving and caching it on the request."""
     cached = getattr(request, "_read_scope", None)
@@ -66,6 +70,22 @@ def request_read_scope(request: Any) -> ReadScope:
     scope = resolve_read_scope(getattr(request, "user", None))
     request._read_scope = scope
     return scope
+
+
+def allowed_organization_ids_for_request(request: Any, db_connection: Any) -> list[int] | None:
+    """Controller org IDs for the caller: ``None`` = global, ``[]`` = deny."""
+    cached = getattr(request, "_allowed_organization_ids", _UNSET)
+    if cached is None or isinstance(cached, list):
+        return cached
+    scope = request_read_scope(request)
+    if scope.kind is ReadScopeKind.GLOBAL:
+        ids: list[int] | None = None
+    elif scope.kind is ReadScopeKind.NONE:
+        ids = []
+    else:
+        ids = fetch_allowed_organization_ids(db_connection, scope.organization_ansible_ids)
+    request._allowed_organization_ids = ids
+    return ids
 
 
 def apply_read_scope[QS: QuerySet](queryset: QS, scope: ReadScope) -> QS:

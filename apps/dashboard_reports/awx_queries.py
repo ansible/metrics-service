@@ -3,10 +3,14 @@ AWX database query helpers for dashboard reports filter dropdowns.
 
 Provides low-level SQL helpers and higher-level fetch functions for retrieving
 organizations, job templates, projects, and labels directly from the AWX database.
+
+``allowed_organization_ids``: ``None`` = global (unscoped); empty = fail closed (no query).
 """
 
 import enum
 import logging
+import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from apps.tasks.retention import RETENTION_SETTINGS_QUERY
@@ -44,6 +48,59 @@ class AWXQuery(enum.Enum):
     )
 
     RETENTION_SETTINGS = RETENTION_SETTINGS_QUERY
+    # dab_resource_registry_resource.object_id is text, so compare against o.id::text.
+    ORGANIZATIONS_FOR_UUIDS = (
+        "SELECT o.id "
+        "FROM main_organization o "
+        "JOIN django_content_type dct ON dct.app_label = 'main' AND dct.model = 'organization' "
+        "JOIN dab_resource_registry_resource r ON r.content_type_id = dct.id AND r.object_id = o.id::text "
+        "WHERE r.ansible_id = ANY(%s)"
+    )
+
+
+# Owning-organization column per filter-option query; NULL-owner rows never match (fail closed).
+_ORG_SCOPE_COLUMNS: dict[AWXQuery, str] = {
+    AWXQuery.ORGANIZATIONS: "id",
+    AWXQuery.TEMPLATES: "ujt.organization_id",
+    AWXQuery.PROJECTS: "ujt.organization_id",
+    AWXQuery.LABELS: "l.organization_id",
+}
+
+
+def _normalize_allowed_organization_ids(value: Any) -> list[int] | None:
+    """``None`` passes through; non-integer values raise ``ValueError`` (fail closed)."""
+    if value is None:
+        return None
+    try:
+        ids = [int(item) for item in value]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"allowed_organization_ids must be a sequence of integers, got {value!r}") from exc
+    return list(dict.fromkeys(ids))
+
+
+def _normalize_allowed_organization_uuids(value: Sequence[Any]) -> list[uuid.UUID]:
+    """Accept UUID instances/strings; anything else raises ``ValueError`` (fail closed)."""
+    uuids: list[uuid.UUID] = []
+    for item in value:
+        if isinstance(item, uuid.UUID):
+            parsed = item
+        else:
+            try:
+                parsed = uuid.UUID(str(item))
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ValueError(f"allowed_organization_uuids must contain UUID values, got {item!r}") from exc
+        uuids.append(parsed)
+    return list(dict.fromkeys(uuids))
+
+
+def _org_scope_column(awx_query: AWXQuery, allowed_organization_ids: list[int] | None) -> str | None:
+    """Owner column for ``awx_query``; unscoped returns ``None``, unknown query raises ``ValueError``."""
+    if allowed_organization_ids is None:
+        return None
+    column = _ORG_SCOPE_COLUMNS.get(awx_query)
+    if column is None:
+        raise ValueError(f"Organization scoping is not supported for {awx_query.name}")
+    return column
 
 
 def _ilike_contains_pattern(search_str: str) -> str:
@@ -53,16 +110,30 @@ def _ilike_contains_pattern(search_str: str) -> str:
     return "%" + escaped + "%"
 
 
-def _build_where_clause(join_alias: str, search_str: str | None, pk: Any) -> tuple[str, list[Any]]:
-    """Build WHERE clause and parameters for SQL query."""
-    where_clauses = []
-    params = []
+def _build_where_clause(
+    join_alias: str,
+    search_str: str | None,
+    pk: Any,
+    org_column: str | None = None,
+    allowed_organization_ids: list[int] | None = None,
+) -> tuple[str, list[Any]]:
+    """Build WHERE clause and parameters for SQL query.
+
+    Scoping adds ``<org_column> = ANY(%s)``; NULL owners never match.
+    """
+    where_clauses: list[str] = []
+    params: list[Any] = []
     if search_str:
         where_clauses.append(f"{join_alias}name ilike %s ESCAPE E'\\\\'")
         params.append(_ilike_contains_pattern(search_str))
     if pk is not None:
         where_clauses.append(f"{join_alias}id = %s")
         params.append(pk)
+    if allowed_organization_ids is not None:
+        if not org_column:
+            raise ValueError("org_column is required when allowed_organization_ids is set")
+        where_clauses.append(f"{org_column} = ANY(%s)")
+        params.append(list(allowed_organization_ids))
     clause = " WHERE " + " AND ".join(where_clauses) if where_clauses else ""
     return clause, params
 
@@ -83,6 +154,17 @@ def _execute_count_query(db_connection, count_query: str, params: list[Any]) -> 
         return cursor.fetchone()[0]
 
 
+def fetch_allowed_organization_ids(db_connection, allowed_org_uuids: Sequence[Any] | None) -> list[int] | None:
+    """Server-derived shared org UUIDs → Controller org IDs; ``None`` = unscoped, empty = ``[]``."""
+    if allowed_org_uuids is None:
+        return None
+    uuids = _normalize_allowed_organization_uuids(allowed_org_uuids)
+    if not uuids:
+        return []
+    _, rows = _execute_db_query(db_connection, AWXQuery.ORGANIZATIONS_FOR_UUIDS.value, [uuids])
+    return [row[0] for row in rows]
+
+
 def fetch_data_from_db(awx_query: AWXQuery, join_alias: str = "", **kwargs: Any) -> tuple[list[Any], int]:
     """
     Execute a parameterized SQL query against the AWX database with optional search, pk, limit, and offset filters.
@@ -92,6 +174,8 @@ def fetch_data_from_db(awx_query: AWXQuery, join_alias: str = "", **kwargs: Any)
     When ``limit`` is omitted (e.g. single-row retrieve by pk), returns all matching rows and derives
     the total from the result length.
 
+    ``allowed_organization_ids``: ``None`` = global; empty = ``([], 0)`` (no query).
+
     Returns ``(rows, total_count)``.
     """
     db_connection = kwargs.get("db_connection")
@@ -99,9 +183,16 @@ def fetch_data_from_db(awx_query: AWXQuery, join_alias: str = "", **kwargs: Any)
     pk = kwargs.get("pk")
     limit = kwargs.get("limit")
     offset = kwargs.get("offset", 0)
+    allowed_organization_ids = _normalize_allowed_organization_ids(kwargs.get("allowed_organization_ids"))
+    if allowed_organization_ids is not None and not allowed_organization_ids:
+        # Fail closed without touching the database.
+        return [], 0
+    org_column = _org_scope_column(awx_query, allowed_organization_ids)
 
     base_query = awx_query.value
-    where_clause, params = _build_where_clause(join_alias, search_str, pk)
+    where_clause, params = _build_where_clause(
+        join_alias, search_str, pk, org_column=org_column, allowed_organization_ids=allowed_organization_ids
+    )
     order_clause = f" ORDER BY {join_alias}name"
 
     if limit is not None:
@@ -140,14 +231,27 @@ def format_label_rows(rows: list[Any], duplicate_names: set[str]) -> list[dict[s
     return items
 
 
-def _fetch_duplicate_label_names(db_connection, join_alias: str, search_str: str | None, pk: Any) -> set[str]:
+def _fetch_duplicate_label_names(
+    db_connection,
+    join_alias: str,
+    search_str: str | None,
+    pk: Any,
+    allowed_organization_ids: Any = None,
+) -> set[str]:
     """
     Return the set of label names that occur more than once across the *complete* matching dataset.
 
-    Uses the same WHERE filters (search/pk) as the main label query but ignores LIMIT/OFFSET, so
-    that duplicate detection is correct even when results are paginated.
+    Uses the same WHERE filters (search/pk) as the main label query but ignores LIMIT/OFFSET,
+    so duplicate detection is correct even when paginated. Scoped with
+    ``allowed_organization_ids`` too (empty list → no duplicates, no query).
     """
-    where_clause, params = _build_where_clause(join_alias, search_str, pk)
+    ids = _normalize_allowed_organization_ids(allowed_organization_ids)
+    if ids is not None and not ids:
+        return set()
+    org_column = _ORG_SCOPE_COLUMNS[AWXQuery.LABELS] if ids is not None else None
+    where_clause, params = _build_where_clause(
+        join_alias, search_str, pk, org_column=org_column, allowed_organization_ids=ids
+    )
     query = (
         f"SELECT name FROM ({AWXQuery.LABELS.value}{where_clause}) AS _dup_subq "  # noqa: S608 AWXQuery enum value is hardcoded; where_clause uses %s placeholders
         "GROUP BY name HAVING COUNT(*) > 1"
@@ -165,6 +269,8 @@ def fetch_id_name(
 
     ``total_count`` is the DB-level COUNT when pagination params (``limit``/``offset``) are supplied,
     or the length of the result set otherwise.  Raises the underlying exception after logging on failure.
+
+    ``allowed_organization_ids``: ``None`` = global; empty = ``([], 0)`` (no query).
     """
     try:
         rows, total = fetch_data_from_db(awx_query, join_alias=join_alias, **kwargs)
@@ -215,12 +321,18 @@ def fetch_labels(**kwargs) -> tuple[list[dict[str, Any]], int]:
     the organization name, e.g. "production (Org A)", "production (Org B)". Duplicate detection is
     computed against the full matching dataset (ignoring limit/offset) so a name split across pages
     is still disambiguated consistently.
+
+    ``allowed_organization_ids``: ``None`` = global; empty = ``([], 0)`` (no query).
     """
     join_alias = "l."
     try:
         rows, total = fetch_data_from_db(AWXQuery.LABELS, join_alias=join_alias, **kwargs)
         duplicate_names = _fetch_duplicate_label_names(
-            kwargs.get("db_connection"), join_alias, kwargs.get("search_str"), kwargs.get("pk")
+            kwargs.get("db_connection"),
+            join_alias,
+            kwargs.get("search_str"),
+            kwargs.get("pk"),
+            allowed_organization_ids=kwargs.get("allowed_organization_ids"),
         )
     except Exception:
         logger.exception("Error fetching labels from AWX database")
@@ -262,20 +374,36 @@ FILTER_FIELD_OPTION_QUERIES: dict[str, AWXQuery] = {
 }
 
 
-def fetch_ids_matching_search(field: str, search_terms: list[str], db_connection: Any) -> set[int]:
+def fetch_ids_matching_search(
+    field: str,
+    search_terms: list[str],
+    db_connection: Any,
+    allowed_organization_ids: Sequence[int] | None = None,
+) -> set[int]:
     """
     Return the AWX IDs of every ``field`` option whose name matches any of the search terms.
 
     Uses the filter option query of the field and the same name matching as the option endpoints
     (name ILIKE '%term%', with backslash, % and _ escaped), so a search term selects exactly the
     options the user saw in the filter dropdown. All terms are resolved in one query.
+
+    ``allowed_organization_ids``: ``None`` = global; empty = empty set (no query).
     """
     if not search_terms:
+        return set()
+    allowed = _normalize_allowed_organization_ids(allowed_organization_ids)
+    if allowed is not None and not allowed:
+        # Fail closed without querying.
         return set()
     awx_query = FILTER_FIELD_OPTION_QUERIES[field]
     # ILIKE ANY takes no ESCAPE clause; Postgres' default LIKE escape character is the backslash, the
     # same one the option endpoints set explicitly (ESCAPE E'\\'), so each pattern matches identically.
-    query = f"SELECT _options.id FROM ({awx_query.value}) AS _options WHERE _options.name ILIKE ANY(%s)"  # noqa: S608 awx_query is an AWXQuery enum value (hardcoded literal); the patterns are a bound parameter
     patterns = [_ilike_contains_pattern(term) for term in search_terms]
-    _, rows = _execute_db_query(db_connection, query, [patterns])
+    base_query = awx_query.value
+    scope_params: list[Any] = []
+    if allowed is not None:
+        base_query += f" WHERE {_ORG_SCOPE_COLUMNS[awx_query]} = ANY(%s)"
+        scope_params.append(list(allowed))
+    query = f"SELECT _options.id FROM ({base_query}) AS _options WHERE _options.name ILIKE ANY(%s)"  # noqa: S608 awx_query is an AWXQuery enum value (hardcoded literal); the patterns are a bound parameter
+    _, rows = _execute_db_query(db_connection, query, [*scope_params, patterns])
     return {row[0] for row in rows}
