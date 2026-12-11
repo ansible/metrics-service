@@ -2,8 +2,14 @@
 
 import json
 import logging
+import uuid
 
+import psycopg
 from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
+from ansible_base.resource_registry.models import Resource
+from django.contrib.contenttypes.models import ContentType
+from django.db import InterfaceError as DjangoInterfaceError
+from django.db import OperationalError as DjangoOperationalError
 from drf_spectacular.utils import extend_schema, extend_schema_view, inline_serializer
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -12,12 +18,65 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
+from apps.core.models import Organization
+from apps.dashboard_reports.awx_queries import fetch_organization_details_for_uuids
 from apps.dashboard_reports.models import JobData
+from apps.dashboard_reports.read_scope import ReadScope, ReadScopeKind, request_read_scope
 from apps.dynamic_settings.models import Setting
 from apps.tasks.models import Task, TaskExecution
 from apps.tasks.task_groups import get_feature_enabled_from_db
+from apps.tasks.utils import get_db_connection
 
 logger = logging.getLogger(__name__)
+
+CHANGE_ORG_CODENAME = "change_automation_dashboard"
+
+_SCOPE_LABELS = {
+    ReadScopeKind.GLOBAL: "global",
+    ReadScopeKind.ORGANIZATIONS: "organization",
+    ReadScopeKind.NONE: "none",
+}
+
+
+def _change_grant_ansible_ids(user) -> set[uuid.UUID]:
+    """Ansible IDs of DAB organizations where ``user`` holds change_automation_dashboard."""
+    org_ids = list(Organization.access_qs(user, CHANGE_ORG_CODENAME).values_list("id", flat=True))
+    if not org_ids:
+        return set()
+    content_type = ContentType.objects.get_for_model(Organization)
+    return set(
+        Resource.objects.filter(content_type=content_type, object_id__in=[str(org_id) for org_id in org_ids])
+        .values_list("ansible_id", flat=True)
+        .iterator()
+    )
+
+
+# Expected backend failures for org access lookup; anything else is a bug and stays a 500.
+_EXPECTED_ACCESS_ERRORS = (
+    DjangoOperationalError,
+    DjangoInterfaceError,
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    ValueError,
+)
+
+
+def _organization_access(request: Request, scope: ReadScope) -> list[dict]:
+    """Per-organization view/edit access; [] for GLOBAL/NONE or expected backend/mapping failures."""
+    if scope.kind is not ReadScopeKind.ORGANIZATIONS:
+        return []
+    try:
+        db_connection = get_db_connection("awx")
+        editable_ids = _change_grant_ansible_ids(request.user)
+        return [
+            {"id": org_id, "name": name, "can_edit": ansible_id in editable_ids}
+            for org_id, name, ansible_id in fetch_organization_details_for_uuids(
+                db_connection, scope.organization_ansible_ids
+            )
+        ]
+    except _EXPECTED_ACCESS_ERRORS:
+        logger.exception("Failed to resolve organization access for collection status")
+        return []
 
 
 @extend_schema_view(
@@ -54,6 +113,16 @@ logger = logging.getLogger(__name__)
                     "min_collection_timestamp": serializers.DateTimeField(allow_null=True),
                     "show_leaderboard": serializers.BooleanField(),
                     "show_dashboard": serializers.BooleanField(),
+                    "scope": serializers.ChoiceField(choices=["global", "organization", "none"]),
+                    "organizations": inline_serializer(
+                        name="DashboardCollectionOrganizationAccess",
+                        many=True,
+                        fields={
+                            "id": serializers.IntegerField(),
+                            "name": serializers.CharField(allow_null=True),
+                            "can_edit": serializers.BooleanField(),
+                        },
+                    ),
                 },
             ),
         },
@@ -112,6 +181,9 @@ class DashboardCollectionStatusViewSet(ViewSet):
         enabled = get_feature_enabled_from_db("DASHBOARD_COLLECTION", default=True)
         show_leaderboard = get_feature_enabled_from_db("SHOW_LEADERBOARD", default=True)
         show_dashboard = get_feature_enabled_from_db("SHOW_DASHBOARD", default=True) and is_system_admin_or_auditor
+        scope = request_read_scope(request)
+        scope_label = _SCOPE_LABELS.get(scope.kind, "none")
+        organizations = _organization_access(request, scope)
         last_sync = None
 
         next_run = None
@@ -154,5 +226,7 @@ class DashboardCollectionStatusViewSet(ViewSet):
                 "min_collection_timestamp": min_collection_timestamp,
                 "show_leaderboard": show_leaderboard,  # toggle-able by admins/system-auditors
                 "show_dashboard": show_dashboard,  # only if user == admin
+                "scope": scope_label,
+                "organizations": organizations,
             }
         )

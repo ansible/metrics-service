@@ -11458,14 +11458,44 @@ components:
           type: boolean
         show_dashboard:
           type: boolean
+        scope:
+          enum:
+          - global
+          - organization
+          - none
+          type: string
+          description: |-
+            * `global` - global
+            * `organization` - organization
+            * `none` - none
+        organizations:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardCollectionOrganizationAccess'
       required:
       - enabled
       - initial_collection_status
       - last_sync
       - min_collection_timestamp
       - next_run
+      - organizations
+      - scope
       - show_dashboard
       - show_leaderboard
+    DashboardCollectionOrganizationAccess:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+          nullable: true
+        can_edit:
+          type: boolean
+      required:
+      - can_edit
+      - id
+      - name
     DashboardCollectionPostRequestRequest:
       type: object
       properties:
