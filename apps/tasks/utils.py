@@ -6,6 +6,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Exists, F, Q, QuerySet, Value
 from django.db.models.functions import Extract
@@ -65,6 +66,20 @@ def fail_stuck_tasks(
     if cancelled_ids:
         logger.warning("Reconciled overdue executions for cancelled tasks: %s", cancelled_ids)
     return failed_ids
+
+
+def _refresh_if_present(instance: Any) -> None:
+    """Refresh a lifecycle row, tolerating one deleted while the worker was running."""
+    if instance is None:
+        return
+    try:
+        instance.refresh_from_db()
+    except ObjectDoesNotExist:
+        logger.warning(
+            "%s %s was deleted while its task was being finalized; in-memory state is stale",
+            type(instance).__name__,
+            instance.pk,
+        )
 
 
 def _lock_task_row(task_pk: int) -> None:
@@ -374,9 +389,11 @@ def update_task_status(
                 status="running",
             ).update(**execution_updates)
 
-    task_instance.refresh_from_db()
-    if execution_instance:
-        execution_instance.refresh_from_db()
+    # A lifecycle row can be deleted underneath a live worker (history cleanup, or the
+    # system-admin DELETE on /tasks/executions/{id}/). Losing the claim is already logged
+    # as a dropped write; it must not turn a finished task into an unhandled exception.
+    _refresh_if_present(task_instance)
+    _refresh_if_present(execution_instance)
 
     _log_dropped_writes(
         status,

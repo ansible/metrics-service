@@ -455,3 +455,21 @@ def test_result_preserved_in_execution_does_not_warn(parent_status: str, caplog:
     assert task.status == parent_status
     assert execution.status == "completed"
     assert execution.result_data == {"recorded": True}
+
+
+def test_finalizing_survives_an_execution_deleted_under_the_worker() -> None:
+    """Losing the claim row must not turn a finished task into an unhandled exception.
+
+    The execution row is the claim identity, and DELETE /api/v1/tasks/executions/{id}/
+    stays available to system admins. Deleting a running one makes the worker's result
+    unstorable, which is already reported as a dropped write; it must not additionally
+    raise out of update_task_status and leave the task stranded as running.
+    """
+    task, execution = _claimed_task()
+    TaskExecution.objects.filter(pk=execution.pk).delete()
+
+    update_task_status(task, execution, "completed", result_data={"recorded": True})
+
+    task.refresh_from_db()
+    assert task.status == "running"
+    assert not TaskExecution.objects.filter(pk=execution.pk).exists()
