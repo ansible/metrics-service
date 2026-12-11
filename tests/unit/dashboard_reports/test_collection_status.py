@@ -52,7 +52,13 @@ class TestDashboardCollectionStatusViewSet:
     @patch(PATCH_FLAG, return_value=False)
     @patch(PATCH_TASK)
     def test_flag_disabled_returns_nulls(self, mock_task_class, mock_flag):
-        """When disabled, all fields except enabled are null and DB is not queried."""
+        """When disabled, timing fields are null.
+
+        No Task/JobData tables are queried. The request user is a mocked
+        superuser, so the RBAC scope evaluation is short-circuited too and the
+        scope triple reports 'all'/'all'; see the integration suite for the
+        org-scoped disabled-flag path. The scope fields are always present.
+        """
         response = self._get()
         assert response.status_code == 200
         assert response.data == {

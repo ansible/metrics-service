@@ -92,6 +92,31 @@ class TestCollectionStatusEndpoint(TestCase):
         assert body["dashboard_organizations"] == [{"id": org.id, "name": org.name, "can_change": True}]
         assert body["show_dashboard"] is True
 
+    def test_get_as_org_admin_with_collection_disabled_still_reports_scope(self):
+        """Disabled DASHBOARD_COLLECTION: data fields are null, scope is still reported."""
+        Setting.objects.update_or_create(setting_key="DASHBOARD_COLLECTION", defaults={"current_value": "false"})
+        org = Organization.objects.create(name="Disabled Collection Scoped Org")
+        org_user = User.objects.create_user(
+            username="collection_status_disabled_org_admin",
+            email="collection_status_disabled_org_admin@example.com",
+            password=get_test_password(),
+        )
+        RoleDefinition.objects.get(name="Organization Admin").give_permission(org_user, org)
+
+        self.client.force_authenticate(user=org_user)
+        response = self.client.get(COLLECTION_STATUS_ENDPOINT)
+        body = response.json()
+        assert response.status_code == 200
+        assert body["enabled"] is False
+        assert body["next_run"] is None
+        assert body["last_sync"] is None
+        assert body["initial_collection_status"] is None
+        assert body["min_collection_timestamp"] is None
+        assert body["dashboard_view_scope"] == "organizations"
+        assert body["dashboard_change_scope"] == "organizations"
+        assert body["dashboard_organizations"] == [{"id": org.id, "name": org.name, "can_change": True}]
+        assert body["show_dashboard"] is True
+
     def test_get_as_regular_user_reports_no_access(self):
         """Users without dashboard permissions get dashboard scope 'none' and no navigation access."""
         self.client.force_authenticate(user=self.regular_user)
