@@ -12096,12 +12096,12 @@ components:
       properties:
         status:
           enum:
-          - healthy
-          - unhealthy
+          - good
+          - degraded
           type: string
           description: |-
-            * `healthy` - healthy
-            * `unhealthy` - unhealthy
+            * `good` - good
+            * `degraded` - degraded
         checks:
           $ref: '#/components/schemas/Checks'
       required:
