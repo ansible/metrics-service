@@ -427,6 +427,42 @@ def _fetch_labels(db_connection: Any, job_ids: list[int]) -> dict[int, list[int]
     return labels
 
 
+def _collect_existing_labels(
+    stored: dict[int, Any],
+) -> tuple[dict[int, dict], dict[int, list[int]]]:
+    """Return ``(existing, duplicates)`` from the local JobLabel rows of *stored* jobs."""
+    existing: dict[int, dict] = {}
+    duplicates: dict[int, list[int]] = {}
+    for label in JobLabel.objects.filter(job_data__job_id__in=stored).select_related("job_data").order_by("pk"):
+        job_labels = existing.setdefault(label.job_data.job_id, {})
+        if label.label_id in job_labels:
+            duplicates.setdefault(label.job_data.job_id, []).append(label.pk)
+        else:
+            job_labels[label.label_id] = label
+    return existing, duplicates
+
+
+def _sync_labels_for_batch(
+    stored: dict[int, Any],
+    labels: dict[int, list[int]],
+    existing: dict[int, dict],
+    duplicates: dict[int, list[int]],
+) -> tuple[int, int]:
+    """Sync labels for one batch; returns ``(repaired, failed)``."""
+    repaired = failed = 0
+    for job_id in sorted(stored.keys() & labels.keys()):
+        try:
+            with transaction.atomic():
+                if duplicates.get(job_id):
+                    JobLabel.objects.filter(pk__in=duplicates[job_id]).delete()
+                JobData._sync_labels(stored[job_id], labels[job_id], existing.get(job_id, {}))
+            repaired += 1
+        except Exception:
+            logger.exception("%s: error syncing labels of job %s", TASK_NAME, job_id)
+            failed += 1
+    return repaired, failed
+
+
 def repair_labels(db_connection: Any, job_ids: list[int]) -> Iterator[tuple[int, int]]:
     """
     Re-sync the labels of the stored jobs among *job_ids*, one transaction per job. Yields ``(repaired, failed)``.
@@ -440,27 +476,9 @@ def repair_labels(db_connection: Any, job_ids: list[int]) -> Iterator[tuple[int,
         if not stored:
             continue
         labels = _fetch_labels(db_connection, sorted(stored))
-        existing: dict[int, dict] = {}
-        duplicates: dict[int, list[int]] = {}
-        for label in JobLabel.objects.filter(job_data__job_id__in=stored).select_related("job_data").order_by("pk"):
-            job_labels = existing.setdefault(label.job_data.job_id, {})
-            if label.label_id in job_labels:
-                duplicates.setdefault(label.job_data.job_id, []).append(label.pk)
-            else:
-                job_labels[label.label_id] = label
+        existing, duplicates = _collect_existing_labels(stored)
         _warn_skipped(sorted(stored.keys() - labels.keys()), "labels")
-        repaired = failed = 0
-        for job_id in sorted(stored.keys() & labels.keys()):
-            try:
-                with transaction.atomic():
-                    if duplicates.get(job_id):
-                        JobLabel.objects.filter(pk__in=duplicates[job_id]).delete()
-                    JobData._sync_labels(stored[job_id], labels[job_id], existing.get(job_id, {}))
-                repaired += 1
-            except Exception:
-                logger.exception("%s: error syncing labels of job %s", TASK_NAME, job_id)
-                failed += 1
-        yield repaired, failed
+        yield _sync_labels_for_batch(stored, labels, existing, duplicates)
 
 
 def unfinished_hook_tasks(day: date) -> int:

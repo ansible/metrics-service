@@ -38,6 +38,8 @@ DEFAULT_BACKFILL_BATCH_SIZE = 5_000
 
 logger = logging.getLogger(__name__)
 
+_LOG_FORMAT_FAILED = "%s: failed"
+
 
 class _PartialSyncRollbackError(Exception):
     """Sentinel raised inside a transaction.atomic() block to roll back all saves when any job fails to sync."""
@@ -666,7 +668,7 @@ def backfill_dashboard_job_types(**kwargs: Any) -> dict[str, Any]:
         )
     except Exception as e:
         duration_ms = (time.monotonic() - started_at) * 1000
-        logger.exception("%s: failed", task_name)
+        logger.exception(_LOG_FORMAT_FAILED, task_name)
         msg = f"Job type reconciliation failed: {e}"
         log_task_execution(task_name=task_name, operation="failed", details=msg)
         _save_telemetry_details(
@@ -732,7 +734,7 @@ def repair_dashboard_template_metadata_links(**kwargs: Any) -> dict[str, Any]:
                 details=f"Re-linked {updated_records} JobData rows (cursor pk: {last_pk})",
             )
     except Exception as e:
-        logger.exception("%s: failed", task_name)
+        logger.exception(_LOG_FORMAT_FAILED, task_name)
         msg = f"Repairing template metadata links failed: {e}"
         log_task_execution(task_name=task_name, operation="failed", details=msg)
         return create_task_result("error", error=msg)
@@ -807,7 +809,7 @@ def update_dashboard_job_definition(**kwargs: Any) -> dict[str, Any]:
                 ),
             )
     except Exception as e:
-        logger.exception("%s: failed", task_name)
+        logger.exception(_LOG_FORMAT_FAILED, task_name)
         error = f"Updating dashboard job definition failed: {e}"
     if totals["failed"]:
         error = error or f"Failed to store {totals['failed']} job(s); rerun the task to retry them"
