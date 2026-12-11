@@ -41,9 +41,13 @@ Open a GitHub issue to report bugs or request features.
 
 ### SonarCloud on fork and Dependabot PRs
 
-After **Pytest tests** passes, a maintainer with write access can request the
-Sonar check. Review the exact PR head you intend to authorize: the scanner
-will process that revision with the upstream Sonar credential. From **Actions →
+After **Pytest tests** passes, review the current PR head and apply the
+**`run-sonar`** label in the PR sidebar. This authorizes the scanner to process
+that commit with the upstream Sonar credential. The label must be applied by
+a maintainer with write access. If the contributor pushes again, review the new
+head and remove and reapply the label after Pytest passes.
+
+Alternatively, from **Actions →
 SonarCloud Static Scans (PR) → Run workflow**, select `devel` and enter the
 successful Pytest run ID (the number after `/actions/runs/` in its URL) and
 the full reviewed commit SHA. The CLI equivalent is:
