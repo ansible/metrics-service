@@ -12,7 +12,10 @@ import logging
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
+
+if TYPE_CHECKING:
+    from apps.dashboard_reports.read_scope import ReadScope
 
 from django.conf import settings
 from django.core.validators import MinValueValidator
@@ -180,7 +183,7 @@ class SubscriptionCost(CommonModel):
         return decimal.Decimal(str(self.engineer_avg_hourly_rate)) / decimal.Decimal(60)
 
     def per_second_subscription_cost(
-        self, start: datetime | None = None, end: datetime | None = None
+        self, start: datetime | None = None, end: datetime | None = None, *, scope: "ReadScope | None" = None
     ) -> decimal.Decimal:
         """
         Calculates the weighted subscription cost per elapsed second for a given date range.
@@ -192,6 +195,8 @@ class SubscriptionCost(CommonModel):
 
         Formula: cost_per_elapsed_second = period_cost / sum(elapsed_seconds_in_period)
         Verification: sum(job.elapsed * cost_per_elapsed_second) == period_cost
+
+        ``scope`` narrows the denominator to readable rows; ``None``/global = previous behavior; deny = near-zero sentinel.
         """
         monthly_cost = decimal.Decimal(str(self.monthly_subscription_cost))
 
@@ -209,12 +214,17 @@ class SubscriptionCost(CommonModel):
 
         # Only jobs the reports show count: hidden launch types and non-job models (workflow jobs
         # double-count their children) must not dilute the rate.
-        elapsed_result = JobData.objects.filter(
+        elapsed_queryset = JobData.objects.filter(
             dashboard_visibility_filter(),
             status__in=[JobStatusChoices.SUCCESSFUL, JobStatusChoices.FAILED],
             finished__gte=start,
             finished__lte=end,
-        ).aggregate(total_seconds=Sum("elapsed"))
+        )
+        if scope is not None:
+            from apps.dashboard_reports.read_scope import apply_read_scope
+
+            elapsed_queryset = apply_read_scope(elapsed_queryset, scope)
+        elapsed_result = elapsed_queryset.aggregate(total_seconds=Sum("elapsed"))
 
         total_elapsed_raw = elapsed_result["total_seconds"]
         if total_elapsed_raw is None or total_elapsed_raw == 0:
