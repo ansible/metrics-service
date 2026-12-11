@@ -19,6 +19,7 @@ from apps.dashboard_reports.awx_queries import fetch_allowed_organization_ids
 
 GLOBAL_VIEW_CODENAME = "view"
 ORG_VIEW_CODENAME = "view_automation_dashboard"
+CHANGE_CODENAME = "change_automation_dashboard"
 
 
 class ReadScopeKind(enum.StrEnum):
@@ -37,26 +38,57 @@ class ReadScope:
     organization_ansible_ids: tuple[uuid.UUID, ...] = ()
 
 
-def resolve_read_scope(user) -> ReadScope:
-    """Resolve the read scope for ``user``, defaulting to deny."""
-    if user is None or isinstance(user, AnonymousUser) or not getattr(user, "is_authenticated", False):
-        return ReadScope()
-    # Mirror IsSystemAdminOrAuditor's safe-method check so global reads keep their semantics.
-    if has_super_permission(user, GLOBAL_VIEW_CODENAME):
-        return ReadScope(ReadScopeKind.GLOBAL)
-    org_ids = list(Organization.access_qs(user, ORG_VIEW_CODENAME).values_list("id", flat=True))
+def _is_authenticated(user) -> bool:
+    return user is not None and not isinstance(user, AnonymousUser) and getattr(user, "is_authenticated", False)
+
+
+def _org_ids(user, *codenames) -> list[int]:
+    ids: set[int] = set()
+    for codename in codenames:
+        ids.update(Organization.access_qs(user, codename).values_list("id", flat=True))
+    return sorted(ids)
+
+
+def _ansible_ids(org_ids) -> tuple[uuid.UUID, ...]:
     if not org_ids:
-        return ReadScope()
+        return ()
     content_type = ContentType.objects.get_for_model(Organization)
-    ansible_ids = tuple(
+    return tuple(
         Resource.objects.filter(
             content_type=content_type, object_id__in=[str(org_id) for org_id in org_ids]
         ).values_list("ansible_id", flat=True)
     )
+
+
+def _resolve_org_scope(user, *codenames) -> ReadScope:
+    ansible_ids = _ansible_ids(_org_ids(user, *codenames))
     if not ansible_ids:
         # Orgs are visible but have no shared ansible_id yet; rows store the shared id, so deny.
         return ReadScope()
     return ReadScope(ReadScopeKind.ORGANIZATIONS, ansible_ids)
+
+
+def resolve_read_scope(user) -> ReadScope:
+    """Resolve the read scope for ``user``, defaulting to deny."""
+    if not _is_authenticated(user):
+        return ReadScope()
+    # Mirror IsSystemAdminOrAuditor's safe-method check so global reads keep their semantics.
+    if has_super_permission(user, GLOBAL_VIEW_CODENAME):
+        return ReadScope(ReadScopeKind.GLOBAL)
+    # Explicit global change implies global view (Hunter #660).
+    if has_super_permission(user, CHANGE_CODENAME):
+        return ReadScope(ReadScopeKind.GLOBAL)
+    # Change implies view at the org level too.
+    return _resolve_org_scope(user, ORG_VIEW_CODENAME, CHANGE_CODENAME)
+
+
+def resolve_change_scope(user) -> ReadScope:
+    """Resolve the change scope for ``user``; change never derives from view."""
+    if not _is_authenticated(user):
+        return ReadScope()
+    if has_super_permission(user, CHANGE_CODENAME):
+        return ReadScope(ReadScopeKind.GLOBAL)
+    return _resolve_org_scope(user, CHANGE_CODENAME)
 
 
 _UNSET = object()
