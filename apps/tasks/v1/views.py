@@ -31,6 +31,7 @@ from datetime import timedelta
 from typing import Any
 
 from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
+from django.db import transaction
 from django.db.models import Count
 from django.http import HttpRequest
 from django.utils import timezone
@@ -351,7 +352,16 @@ class TaskViewSet(BaseViewSet):
                 }
             )
         else:
-            old_tasks.delete()
+            with transaction.atomic():
+                # Same protocol as cleanup_old_tasks: recovery locks Task before TaskExecution,
+                # so take the parent locks before any execution row is touched. A bare cascade
+                # deletes execution rows first and can deadlock against overdue-execution
+                # recovery holding the parent lock.
+                task_ids = list(old_tasks.order_by("pk").select_for_update().values_list("pk", flat=True))
+                count = len(task_ids)
+                TaskExecution.objects.filter(task_id__in=task_ids).delete()
+                Task.objects.filter(pk__in=task_ids).delete()
+
             return Response({"message": f"Deleted {count} old tasks", "count": count})
 
     @extend_schema(

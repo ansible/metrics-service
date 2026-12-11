@@ -99,6 +99,16 @@ def test_scheduled_cleanup_keeps_recent_cancelled_history(legacy: bool) -> None:
     assert Task.objects.filter(pk=task.pk).exists()
 
 
+def _assert_task_locked_before_execution_delete(queries: CaptureQueriesContext) -> None:
+    """Assert the captured statements take Task locks before touching execution rows."""
+    statements = [query["sql"].lower() for query in queries.captured_queries]
+    task_lock = next(
+        index for index, sql in enumerate(statements) if 'from "tasks_task"' in sql and "for update" in sql
+    )
+    execution_delete = next(index for index, sql in enumerate(statements) if 'delete from "tasks_taskexecution"' in sql)
+    assert task_lock < execution_delete
+
+
 def test_scheduled_cleanup_locks_tasks_before_deleting_executions() -> None:
     """History deletion follows the lifecycle Task -> TaskExecution lock order."""
     task = _old_cancelled_task()
@@ -108,9 +118,27 @@ def test_scheduled_cleanup_locks_tasks_before_deleting_executions() -> None:
         result = cleanup_old_tasks(days_old=30)
 
     assert result["tasks_deleted"] == 1
-    statements = [query["sql"].lower() for query in queries.captured_queries]
-    task_lock = next(
-        index for index, sql in enumerate(statements) if 'from "tasks_task"' in sql and "for update" in sql
-    )
-    execution_delete = next(index for index, sql in enumerate(statements) if 'delete from "tasks_taskexecution"' in sql)
-    assert task_lock < execution_delete
+    _assert_task_locked_before_execution_delete(queries)
+
+
+def test_cleanup_api_locks_tasks_before_deleting_executions(authenticated_client: APIClient) -> None:
+    """The API path must not invert the lock order via a bare cascade delete.
+
+    A bare queryset delete() lets Django's collector delete TaskExecution rows first,
+    taking the locks opposite to timeout recovery (Task, then its running executions).
+    Cancelled parents are eligible for cleanup and are exactly the rows recovery holds,
+    so the inverted order can deadlock one side out.
+    """
+    task = _old_cancelled_task()
+    execution = TaskExecution.objects.create(task=task, status="running")
+
+    with CaptureQueriesContext(connection) as queries:
+        response = authenticated_client.post(
+            reverse("tasks:v1:task-cleanup"), {"days": 30, "dry_run": False}, format="json"
+        )
+
+    assert response.status_code == 200
+    assert response.data["count"] == 1
+    assert not Task.objects.filter(pk=task.pk).exists()
+    assert not TaskExecution.objects.filter(pk=execution.pk).exists()
+    _assert_task_locked_before_execution_delete(queries)
