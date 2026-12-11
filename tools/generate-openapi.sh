@@ -44,35 +44,7 @@ for path, method in [
                 param.pop("description", None)
                 print(f"  [JSON] fixed path param type: {path} [{method}]")
 
-# 2. Add /api/v1/feature_flags_state/ endpoint (added in DAB; absent on some envs)
-flag_state_path = "/api/v1/feature_flags_state/"
-if flag_state_path not in paths:
-    entry = {"get": {
-        "operationId": "feature_flags_state_retrieve",
-        "description": "A view class for displaying feature flags",
-        "tags": ["feature_flags_state"],
-        "security": [{"cookieAuth": []}, {"basicAuth": []}],
-        "responses": {"200": {
-            "content": {"application/json": {
-                "schema": {"type": "object", "additionalProperties": {}},
-                "examples": {"Featureflags": {
-                    "value": {"FLAG1": True, "FLAG2": False},
-                    "summary": "featureflags"
-                }}
-            }},
-            "description": ""
-        }},
-        "x-ai-description": "Retrieve single feature flags state"
-    }}
-    new_paths = {}
-    for k, v in paths.items():
-        new_paths[k] = v
-        if k == "/api/v1/feature_flags/states/{id}/":
-            new_paths[flag_state_path] = entry
-    data["paths"] = paths = new_paths
-    print("  [JSON] added feature_flags_state endpoint")
-
-# 3. Teams org disassociation: remove requestBody, simplify 200 response
+# 2. Teams org disassociation: remove requestBody, simplify 200 response
 disassoc = "/api/v1/teams/{id}/organization/disassociate/"
 if disassoc in paths:
     for method in ("post", "put", "patch"):
@@ -84,7 +56,7 @@ if disassoc in paths:
                 op["responses"]["200"] = {"description": "No response body"}
                 print(f"  [JSON] simplified 200 response for {disassoc} [{method}]")
 
-# 4. Remove OrganizationDisassociate component schemas (removed in DAB update)
+# 3. Remove OrganizationDisassociate component schemas (removed in DAB update)
 for key in ["OrganizationDisassociate", "OrganizationDisassociateRequest"]:
     if data["components"]["schemas"].pop(key, None):
         print(f"  [JSON] removed schema: {key}")
@@ -125,43 +97,7 @@ for op_id, desc in op_id_fixes.items():
         content = content[:patch_idx] + new_block + content[patch_idx + len(old_block):]
         print(f"  [YAML] fixed path param type: {op_id}")
 
-# 2. Add feature_flags_state endpoint — insert immediately before /api/v1/organizations/
-if "/api/v1/feature_flags_state/" not in content:
-    new_block = (
-        "  /api/v1/feature_flags_state/:\n"
-        "    get:\n"
-        "      operationId: feature_flags_state_retrieve\n"
-        "      description: A view class for displaying feature flags\n"
-        "      tags:\n"
-        "      - feature_flags_state\n"
-        "      security:\n"
-        "      - cookieAuth: []\n"
-        "      - basicAuth: []\n"
-        "      responses:\n"
-        "        '200':\n"
-        "          content:\n"
-        "            application/json:\n"
-        "              schema:\n"
-        "                type: object\n"
-        "                additionalProperties: {}\n"
-        "              examples:\n"
-        "                Featureflags:\n"
-        "                  value:\n"
-        "                    FLAG1: true\n"
-        "                    FLAG2: false\n"
-        "                  summary: featureflags\n"
-        "          description: ''\n"
-        "      x-ai-description: Retrieve single feature flags state\n"
-    )
-    trigger = "  /api/v1/organizations/:\n"
-    idx = content.find(trigger)
-    if idx != -1:
-        content = content[:idx] + new_block + content[idx:]
-        print("  [YAML] added feature_flags_state endpoint")
-    else:
-        print("  [YAML] WARNING: could not find /api/v1/organizations/ anchor")
-
-# 3. Remove requestBody from teams org disassociation
+# 2. Remove requestBody from teams org disassociation
 rb_pattern = (
     r"      requestBody:\n"
     r"        content:\n"
@@ -193,7 +129,7 @@ content, n = re.subn(resp_pattern, r"\1          description: No response body\n
 if n:
     print(f"  [YAML] fixed 200 response for org disassociation ({n})")
 
-# 4. Remove OrganizationDisassociate component schemas
+# 3. Remove OrganizationDisassociate component schemas
 schemas_pattern = (
     r"    OrganizationDisassociate:\n"
     r"      type: object\n"
