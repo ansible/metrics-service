@@ -1,10 +1,20 @@
 name: SonarCloud Static Scans (PR)
-run-name: SonarCloud for Pytest run ${{ github.event.workflow_run.id }}
 
 on:
-  workflow_run:
-    workflows: [Pytest tests]
-    types: [completed]
+  workflow_call:
+    secrets:
+      CICD_ORG_SONAR_TOKEN_CICD_BOT:
+        required: false
+  workflow_dispatch:
+    inputs:
+      pytest_run_id:
+        description: Successful upstream PR Pytest run ID
+        required: true
+        type: string
+      reviewed_sha:
+        description: Full PR head SHA you reviewed and trust for scanning
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,22 +26,40 @@ jobs:
     name: SonarCloud Static Scans (PR)
     runs-on: ubuntu-latest
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.path == '.github/workflows/pytest.yml'
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+       github.event.pull_request.user.login != 'dependabot[bot]') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/devel')
     env:
       HAS_SONAR_TOKEN: ${{ secrets.CICD_ORG_SONAR_TOKEN_CICD_BOT != '' }}
 
     steps:
+      - name: Check upstream Sonar configuration
+        if: github.event_name == 'workflow_dispatch' && env.HAS_SONAR_TOKEN != 'true'
+        run: |
+          echo '::error::The upstream Sonar token is not configured.'
+          exit 1
+
       - name: Resolve open PR for the tested revision
         if: env.HAS_SONAR_TOKEN == 'true'
         id: pr
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          PYTEST_RUN_ID: ${{ inputs.pytest_run_id }}
         with:
           script: |
-            const run = context.payload.workflow_run;
-            // workflow_run.pull_requests can be empty for a fork. Use GitHub's
-            // run metadata, not a PR number supplied by the untrusted artifact.
+            const manual = context.eventName === 'workflow_dispatch';
+            const id = manual ? process.env.PYTEST_RUN_ID : context.runId;
+            const sha = manual ? process.env.REVIEWED_SHA : context.payload.pull_request.head.sha;
+            if (!/^[1-9]\d*$/.test(id) || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Expected a numeric Pytest run ID and full 40-character commit SHA.');
+            }
+            const { data: run } = await github.rest.actions.getWorkflowRun({...context.repo, run_id: id});
+            if (run.event !== 'pull_request' || run.path !== '.github/workflows/pytest.yml'
+                || run.head_sha !== sha || (manual && run.conclusion !== 'success')) {
+              throw new Error('Pytest run does not match the requested revision or did not succeed.');
+            }
             const pulls = await github.paginate(github.rest.pulls.list, {
               ...context.repo, state: 'open', base: 'devel',
               head: `${run.head_repository.full_name.split('/')[0]}:${run.head_branch}`,
@@ -39,17 +67,21 @@ jobs:
             const matching = pulls.filter(pr => pr.head.sha === run.head_sha
               && pr.head.repo?.id === run.head_repository.id && pr.head.ref === run.head_branch);
             if (matching.length !== 1) {
+              if (manual) throw new Error('Reviewed SHA is no longer the head of a unique open PR to devel.');
               core.info('No unique open PR at the tested revision; skipping scan.');
               return;
             }
             core.setOutput('number', matching[0].number);
             core.setOutput('base_sha', matching[0].base.sha);
+            core.setOutput('sha', sha);
+            core.setOutput('branch', run.head_branch);
+            core.setOutput('run_id', id);
 
       - name: Checkout tested source for static analysis
         if: steps.pr.outputs.number != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ steps.pr.outputs.sha }}
           path: source
           fetch-depth: 0
           persist-credentials: false
@@ -61,13 +93,13 @@ jobs:
           name: coverage-report
           path: ${{ runner.temp }}/sonar-coverage
           github-token: ${{ github.token }}
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ steps.pr.outputs.run_id }}
 
       - name: Prepare trusted scanner settings
         if: steps.pr.outputs.number != ''
         env:
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
-          PR_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR_BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
           test -s "$RUNNER_TEMP/sonar-coverage/coverage.xml"
           # Treat PR files as analysis input only. Do not follow links out of
@@ -89,7 +121,7 @@ jobs:
           args: >
             -Dsonar.working.directory=${{ runner.temp }}/sonar-work
             -Dsonar.python.coverage.reportPaths=${{ runner.temp }}/sonar-coverage/coverage.xml
-            -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
+            -Dsonar.scm.revision=${{ steps.pr.outputs.sha }}
             -Dsonar.pullrequest.key=${{ steps.pr.outputs.number }}
             -Dsonar.pullrequest.base=devel
             -Dsonar.pullrequest.provider=github

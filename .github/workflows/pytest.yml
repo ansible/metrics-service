@@ -11,6 +11,20 @@ permissions:
   contents: read
 
 jobs:
+  scan-upstream-pr:
+    needs: pytest
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/sonar_checks.yml
+    secrets:
+      CICD_ORG_SONAR_TOKEN_CICD_BOT: ${{ secrets.CICD_ORG_SONAR_TOKEN_CICD_BOT }}
+
   pytest:
     runs-on: ubuntu-latest
     env:
@@ -36,10 +50,7 @@ jobs:
       - name: "Checkout repository"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Explicitly checkout the PR HEAD (not the GitHub-created merge commit) so that
-          # coverage.xml line numbers match exactly what sonar_checks.yml checks out via
-          # `gh pr checkout`. Without this, files modified in devel after the PR was branched
-          # will have different line counts between the coverage and the sonar scan.
+          # Test the PR head so coverage and the Sonar scan refer to the same lines.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 

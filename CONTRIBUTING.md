@@ -39,6 +39,23 @@ question or are unsure if a contribution is wanted, please join us in
 forum using the TBD tag if you prefer asynchronous discussion.
 Open a GitHub issue to report bugs or request features.
 
+### SonarCloud on fork and Dependabot PRs
+
+After **Pytest tests** passes, a maintainer with write access can request the
+Sonar check. Review the exact PR head you intend to authorize: the scanner
+will process that revision with the upstream Sonar credential. From **Actions →
+SonarCloud Static Scans (PR) → Run workflow**, select `devel` and enter the
+successful Pytest run ID (the number after `/actions/runs/` in its URL) and
+the full reviewed commit SHA. The CLI equivalent is:
+
+```sh
+gh workflow run sonar_checks.yml --repo ansible/metrics-service --ref devel \
+  -f pytest_run_id=RUN_ID -f reviewed_sha=FULL_REVIEWED_SHA
+```
+
+A new push needs a new review, passing Pytest run, and dispatch. Other
+same-repository PRs are scanned automatically after Pytest.
+
 ## Governance
 
 The Metrics Service project uses the following governance model:
