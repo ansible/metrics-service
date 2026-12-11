@@ -94,10 +94,12 @@ dev=[
     "pre-commit>=3.4",
     "psutil>=7.2.2",
     "psycopg2-binary>=2.9.0",
+    "pydantic>=2.9",
     "pytest>=7.4",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=4.1",
     "pytest-django>=4.5",
+    "pyyaml>=6.0",
     "ruff>=0.16.0",
 ]
 
