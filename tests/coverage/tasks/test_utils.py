@@ -519,7 +519,7 @@ def test_generic_collect_metrics_exception_creates_failed_record():
 
 @pytest.mark.unit
 @pytest.mark.django_db
-def test_generic_collect_metrics_integrity_error_returns_success():
+def test_generic_collect_metrics_updates_existing_collection():
     from django.utils import timezone as tz
 
     from apps.tasks.models import HourlyMetricsCollection
@@ -532,7 +532,7 @@ def test_generic_collect_metrics_integrity_error_returns_success():
     registry = {"dupe_type": {"collector_func": collector_func, "rollup_processor": None}}
     ts = tz.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=5)
 
-    # Create a record first to trigger the IntegrityError path via a second call
+    # A recollection updates the existing bucket rather than creating another.
     HourlyMetricsCollection.objects.create(
         collector_type="dupe_type",
         collection_timestamp=ts,
