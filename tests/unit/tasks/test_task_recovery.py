@@ -18,9 +18,9 @@ from rest_framework.test import APIClient
 
 from apps.analytics.v1.views import _fail_stale
 from apps.tasks.cron_scheduler import UnifiedTaskScheduler
-from apps.tasks.models import Task, TaskExecution
+from apps.tasks.models import HourlyMetricsCollection, Task, TaskExecution
 from apps.tasks.tasks_system import _claim_task, execute_db_task
-from apps.tasks.utils import fail_stuck_tasks, handle_task_error, update_task_status
+from apps.tasks.utils import fail_stuck_tasks, handle_task_error, locked_execution_reference, update_task_status
 
 pytestmark = [pytest.mark.unit, pytest.mark.django_db(transaction=True)]
 
@@ -298,6 +298,54 @@ def test_task_patch_waiting_for_cancellation_keeps_terminal_state(authenticated_
     assert execution.status == "completed"
 
 
+@pytest.mark.parametrize("winner", ["persistence", "deletion"])
+def test_data_persistence_and_task_deletion_follow_the_same_lock_order(
+    winner: str, authenticated_client: APIClient
+) -> None:
+    """Both interleavings preserve data without a stale execution FK or deadlock."""
+    task, execution = _claimed_task()
+    task_id, execution_id = task.pk, execution.pk
+    backend: Queue[int] = Queue()
+    timestamp = timezone.now()
+
+    def persist() -> int:
+        with locked_execution_reference(execution_id) as reference:
+            return HourlyMetricsCollection.objects.create(
+                collector_type="test_collector",
+                collection_timestamp=timestamp,
+                raw_data={"saved": True},
+                task_execution_id=reference,
+            ).pk
+
+    def delete() -> int:
+        return authenticated_client.delete(reverse("tasks:v1:task-detail", args=[task_id])).status_code
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        if winner == "persistence":
+            with locked_execution_reference(execution_id) as reference:
+                future = executor.submit(_on_connection, delete, backend)
+                _wait_for_database_lock(backend.get(timeout=5))
+                collection = HourlyMetricsCollection.objects.create(
+                    collector_type="test_collector",
+                    collection_timestamp=timestamp,
+                    raw_data={"saved": True},
+                    task_execution_id=reference,
+                )
+            assert future.result(timeout=10) == 204
+        else:
+            with transaction.atomic():
+                Task.objects.select_for_update().get(pk=task_id)
+                future = executor.submit(_on_connection, persist, backend)
+                _wait_for_database_lock(backend.get(timeout=5))
+                Task.objects.filter(pk=task_id).delete()
+            collection = HourlyMetricsCollection.objects.get(pk=future.result(timeout=10))
+
+    collection.refresh_from_db()
+    assert collection.raw_data == {"saved": True}
+    assert collection.task_execution_id is None
+    assert not Task.objects.filter(pk=task_id).exists()
+
+
 @pytest.mark.parametrize("finalizer", ["completed", "failed", "exception"])
 def test_waiting_old_worker_cannot_finalize_a_new_claim(finalizer: str) -> None:
     """A claim predicate evaluated before a lock wait must be rechecked afterwards."""
@@ -548,11 +596,9 @@ def test_result_preserved_in_execution_does_not_warn(parent_status: str, caplog:
 def test_finalizing_survives_an_execution_deleted_under_the_worker() -> None:
     """Losing the claim row must not turn a finished task into an unhandled exception.
 
-    The execution row is the claim identity, and DELETE /api/v1/tasks/executions/{id}/
-    stays available to system admins. Deleting a running one makes the worker's result
-    unstorable, which is reported as a dropped write rather than raised. The task
-    still remains running until timeout; preventing deletion of a live claim is a
-    separate API and lifecycle policy decision.
+    The execution row is the claim identity. Out-of-band deletion makes the
+    worker's result unstorable, which is reported as a dropped write rather than
+    raised. Its parent still remains running until timeout.
     """
     task, execution = _claimed_task()
     TaskExecution.objects.filter(pk=execution.pk).delete()

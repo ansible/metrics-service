@@ -374,8 +374,8 @@ Cleanup only selects terminal Task rows, so it never deletes a `pending` or
 `running` task. One exception follows from §4: a cancelled Task is terminal yet
 can still own a `running` execution, so cleanup past the retention window does
 delete that attempt row. With the default five-day window and a one-hour
-`TASK_TIMEOUT`, recovery has already failed such an attempt long before it
-becomes eligible.
+`TASK_TIMEOUT`, recovery normally fails such an attempt long before it becomes
+eligible, but a timeout does not prove the worker stopped.
 
 When an eligible Task is deleted, scheduled
 cleanup deletes its related TaskExecution rows by default as part of task-history
@@ -384,7 +384,9 @@ Both cleanup paths lock Task rows before deleting executions, matching the
 lifecycle lock order in §7 so history deletion cannot deadlock against recovery.
 Collected data is independent: its execution references use `SET_NULL`, so
 hourly collections, daily summaries, and anonymized payloads survive execution
-history cleanup, but the deleted execution row is no longer available for audit.
+history cleanup. Their persistence also locks the parent and attempt before
+linking, or writes a null link if history was already deleted. The deleted
+execution row is no longer available for audit.
 
 Scheduled cleanup uses `completed_at` when present and otherwise falls back to
 `modified`. This also covers cancelled history from before cancellation recorded

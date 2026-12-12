@@ -398,16 +398,15 @@ class TestGenericCollectMetricsHook:
         mock_hmc.objects.update_or_create.return_value = (MagicMock(), True)
         registry = self._make_registry()
 
-        task_execution = MagicMock()
-
         def bad_hook(_):
             """Always raises to simulate a hook scheduling failure."""
             raise RuntimeError("scheduling error")
 
         with (
             patch("apps.tasks.utils.logger") as mock_logger,
-            patch("apps.tasks.models.TaskExecution.objects.get", return_value=task_execution),
+            patch("apps.tasks.utils.locked_execution_reference") as lock_execution,
         ):
+            lock_execution.return_value.__enter__.return_value = 42
             generic_collect_metrics(
                 collector_type="test_collector",
                 collector_registry=registry,

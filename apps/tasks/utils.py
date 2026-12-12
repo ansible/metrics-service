@@ -3,6 +3,8 @@ Utility functions for task management and execution.
 """
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -102,6 +104,32 @@ def _save_lifecycle_updates(instance: Any, updates: dict[str, Any]) -> None:
     for field, value in updates.items():
         setattr(instance, field, value)
     instance.save(update_fields=list(updates))
+
+
+@contextmanager
+def locked_execution_reference(execution_id: int | str | None) -> Iterator[int | str | None]:
+    """Keep an optional execution FK stable while persisting collected data.
+
+    Deletion and lifecycle writers lock the parent Task before its execution.
+    If either row is gone, persist the data without the optional history link.
+    """
+    if execution_id is None:
+        yield None
+        return
+
+    from .models import Task, TaskExecution
+
+    with transaction.atomic():
+        task_id = TaskExecution.objects.filter(pk=execution_id).values_list("task_id", flat=True).first()
+        task_exists = task_id is not None and Task.objects.select_for_update().filter(pk=task_id).exists()
+        execution_exists = (
+            task_exists and TaskExecution.objects.select_for_update().filter(pk=execution_id, task_id=task_id).exists()
+        )
+        if not execution_exists:
+            logger.warning(
+                "Task execution %s was deleted before data persistence; saving without its link", execution_id
+            )
+        yield execution_id if execution_exists else None
 
 
 def ignore_database_override(task_name: str, kwargs: dict[str, Any]) -> None:
@@ -689,28 +717,38 @@ def _persist_collection(
     timestamp: Any,
     rollup_data: Any,
     collection_params: dict,
-    task_execution_instance: Any,
+    task_execution_id: int | None,
 ) -> dict[str, Any]:
     """Upsert an HourlyMetricsCollection record and return a task result dict.
 
-    Treats a concurrent-write IntegrityError as success — the other execution
-    already persisted the data, so there is nothing left to do.
+    A duplicate-key race is successful only when the collection actually exists;
+    other integrity failures must not be reported as a successful duplicate.
     """
     from django.db import IntegrityError
 
     try:
-        collection, created = collection_model.objects.update_or_create(
-            collector_type=collector_type,
-            collection_timestamp=timestamp,
-            defaults={
-                "raw_data": rollup_data,
-                "status": "collected",
-                "error_message": "",
-                "collection_parameters": collection_params,
-                "task_execution": task_execution_instance,
-            },
-        )
-    except IntegrityError:
+        with locked_execution_reference(task_execution_id) as execution_id:
+            collection, created = collection_model.objects.update_or_create(
+                collector_type=collector_type,
+                collection_timestamp=timestamp,
+                defaults={
+                    "raw_data": rollup_data,
+                    "status": "collected",
+                    "error_message": "",
+                    "collection_parameters": collection_params,
+                    "task_execution_id": execution_id,
+                },
+            )
+    except IntegrityError as exc:
+        cause = exc.__cause__
+        sqlstate = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+        if (
+            sqlstate != "23505"
+            or not collection_model.objects.filter(
+                collector_type=collector_type, collection_timestamp=timestamp
+            ).exists()
+        ):
+            raise
         logger.warning(
             f"Duplicate collection skipped for {collector_type} at {timestamp.isoformat()} "
             f"(unique constraint violation - record already written by concurrent execution)"
@@ -762,15 +800,6 @@ def generic_collect_metrics(
     log_task_execution(f"collect_{collector_type}", "processing", f"Collecting {collector_type} ({collection_mode})")
 
     collection_params = _serialize_args(collector_kwargs)
-
-    task_execution_instance = None
-    if task_execution_id:
-        try:
-            from apps.tasks.models import TaskExecution
-
-            task_execution_instance = TaskExecution.objects.get(id=task_execution_id)
-        except Exception:
-            logger.debug(f"TaskExecution {task_execution_id} not found, proceeding without link")
 
     try:
         # For snapshot collectors, filter out collection_time (audit-only param, not used by collector)
@@ -829,7 +858,7 @@ def generic_collect_metrics(
             timestamp,
             rollup_data,
             collection_params,
-            task_execution_instance,
+            task_execution_id,
         )
 
     except Exception as e:
@@ -838,7 +867,7 @@ def generic_collect_metrics(
         # Store failed collection for audit trail (critical for diagnosing missing rollup data).
         # Analytics-only collectors deliberately do not use the hourly collection table.
         if config.get("persist_to_hourly", True):
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception), locked_execution_reference(task_execution_id) as execution_id:
                 HourlyMetricsCollection.objects.update_or_create(
                     collector_type=collector_type,
                     collection_timestamp=timestamp,
@@ -847,7 +876,7 @@ def generic_collect_metrics(
                         "status": "failed",
                         "error_message": str(e),
                         "collection_parameters": collection_params,
-                        "task_execution": task_execution_instance,
+                        "task_execution_id": execution_id,
                     },
                 )
 

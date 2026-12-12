@@ -507,6 +507,7 @@ class TestHourlyCollectionRetryBehavior(TestCase):
         from unittest.mock import MagicMock, patch
 
         from django.db import IntegrityError
+        from psycopg.errors import UniqueViolation
 
         from apps.tasks.utils import generic_collect_metrics
 
@@ -524,7 +525,10 @@ class TestHourlyCollectionRetryBehavior(TestCase):
         }
 
         with patch("apps.tasks.models.HourlyMetricsCollection.objects") as mock_objects:
-            mock_objects.update_or_create.side_effect = IntegrityError("duplicate key value")
+            duplicate = IntegrityError("duplicate key value")
+            duplicate.__cause__ = UniqueViolation("duplicate key value")
+            mock_objects.update_or_create.side_effect = duplicate
+            mock_objects.filter.return_value.exists.return_value = True
 
             result = generic_collect_metrics(
                 collector_type="unified_jobs",
@@ -536,3 +540,32 @@ class TestHourlyCollectionRetryBehavior(TestCase):
 
         assert result["status"] == "success"
         assert "duplicate" in result["message"].lower()
+
+    def test_other_integrity_error_is_not_reported_as_a_duplicate(self):
+        """A missing FK or other integrity error must not claim data was stored."""
+        from unittest.mock import MagicMock, patch
+
+        from django.db import IntegrityError
+        from psycopg.errors import ForeignKeyViolation
+
+        from apps.tasks.utils import generic_collect_metrics
+
+        collector = MagicMock()
+        collector.gather.return_value = {"data": "value"}
+        error = IntegrityError("foreign key violation")
+        error.__cause__ = ForeignKeyViolation("foreign key violation")
+
+        with patch("apps.tasks.models.HourlyMetricsCollection.objects") as mock_objects:
+            mock_objects.update_or_create.side_effect = error
+            result = generic_collect_metrics(
+                collector_type="test_collector",
+                collector_registry={
+                    "test_collector": {"collector_func": lambda db: collector, "rollup_processor": None}
+                },
+                collection_mode="hourly",
+                timestamp=timezone.now(),
+                db_connection=None,
+            )
+
+        assert result["status"] == "error"
+        assert "foreign key violation" in result["error"]
