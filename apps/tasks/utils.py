@@ -764,7 +764,10 @@ def _persist_collection(
     task_execution_id: int | None,
 ) -> dict[str, Any]:
     """Upsert an HourlyMetricsCollection record and return a task result dict."""
+    from .models import TaskExecution
+
     with locked_execution_reference(task_execution_id) as execution_id:
+        execution = TaskExecution.objects.get(pk=execution_id) if execution_id is not None else None
         collection, created = collection_model.objects.update_or_create(
             collector_type=collector_type,
             collection_timestamp=timestamp,
@@ -773,7 +776,7 @@ def _persist_collection(
                 "status": "collected",
                 "error_message": "",
                 "collection_parameters": collection_params,
-                "task_execution_id": execution_id,
+                "task_execution": execution,
             },
         )
 
@@ -804,7 +807,7 @@ def generic_collect_metrics(
     """Generic metrics collection for hourly/snapshot collectors with optional rollup processing."""
     import contextlib
 
-    from apps.tasks.models import HourlyMetricsCollection
+    from apps.tasks.models import HourlyMetricsCollection, TaskExecution
 
     if collector_type not in collector_registry:
         valid = ", ".join(sorted(collector_registry.keys()))
@@ -887,12 +890,13 @@ def generic_collect_metrics(
                 transaction.atomic(),
                 locked_execution_reference(task_execution_id) as execution_id,
             ):
+                execution = TaskExecution.objects.get(pk=execution_id) if execution_id is not None else None
                 failure = {
                     "raw_data": {},
                     "status": "failed",
                     "error_message": str(e),
                     "collection_parameters": collection_params,
-                    "task_execution_id": execution_id,
+                    "task_execution": execution,
                 }
                 collection, created = HourlyMetricsCollection.objects.select_for_update().get_or_create(
                     collector_type=collector_type,
