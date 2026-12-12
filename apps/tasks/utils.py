@@ -719,47 +719,17 @@ def _persist_collection(
     collection_params: dict,
     task_execution_id: int | None,
 ) -> dict[str, Any]:
-    """Upsert an HourlyMetricsCollection record and return a task result dict.
-
-    A duplicate-key race is successful only when the collection actually exists;
-    other integrity failures must not be reported as a successful duplicate.
-    """
-    from django.db import IntegrityError
-
-    try:
-        with locked_execution_reference(task_execution_id) as execution_id:
-            collection, created = collection_model.objects.update_or_create(
-                collector_type=collector_type,
-                collection_timestamp=timestamp,
-                defaults={
-                    "raw_data": rollup_data,
-                    "status": "collected",
-                    "error_message": "",
-                    "collection_parameters": collection_params,
-                    "task_execution_id": execution_id,
-                },
-            )
-    except IntegrityError as exc:
-        cause = exc.__cause__
-        sqlstate = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
-        if (
-            sqlstate != "23505"
-            or not collection_model.objects.filter(
-                collector_type=collector_type, collection_timestamp=timestamp
-            ).exists()
-        ):
-            raise
-        logger.warning(
-            f"Duplicate collection skipped for {collector_type} at {timestamp.isoformat()} "
-            f"(unique constraint violation - record already written by concurrent execution)"
-        )
-        return create_task_result(
-            "success",
-            {
-                "message": f"Skipped duplicate {collection_mode} collection for {collector_type}",
-                "task_type": f"collect_{collector_type}",
-                "collector_type": collector_type,
-                "timestamp": timestamp.isoformat(),
+    """Upsert an HourlyMetricsCollection record and return a task result dict."""
+    with locked_execution_reference(task_execution_id) as execution_id:
+        collection, created = collection_model.objects.update_or_create(
+            collector_type=collector_type,
+            collection_timestamp=timestamp,
+            defaults={
+                "raw_data": rollup_data,
+                "status": "collected",
+                "error_message": "",
+                "collection_parameters": collection_params,
+                "task_execution_id": execution_id,
             },
         )
 
@@ -864,21 +834,31 @@ def generic_collect_metrics(
     except Exception as e:
         logger.exception(f"Failed to collect {collector_type} {collection_mode} metrics: {str(e)}")
 
-        # Store failed collection for audit trail (critical for diagnosing missing rollup data).
+        # Record failures only where no successful collection exists. Lock and
+        # recheck the row so a concurrent successful writer cannot be overwritten.
         # Analytics-only collectors deliberately do not use the hourly collection table.
         if config.get("persist_to_hourly", True):
-            with contextlib.suppress(Exception), locked_execution_reference(task_execution_id) as execution_id:
-                HourlyMetricsCollection.objects.update_or_create(
+            with (
+                contextlib.suppress(Exception),
+                transaction.atomic(),
+                locked_execution_reference(task_execution_id) as execution_id,
+            ):
+                failure = {
+                    "raw_data": {},
+                    "status": "failed",
+                    "error_message": str(e),
+                    "collection_parameters": collection_params,
+                    "task_execution_id": execution_id,
+                }
+                collection, created = HourlyMetricsCollection.objects.select_for_update().get_or_create(
                     collector_type=collector_type,
                     collection_timestamp=timestamp,
-                    defaults={
-                        "raw_data": {},
-                        "status": "failed",
-                        "error_message": str(e),
-                        "collection_parameters": collection_params,
-                        "task_execution_id": execution_id,
-                    },
+                    defaults=failure,
                 )
+                if not created and collection.status not in ("collected", "processed"):
+                    for field, value in failure.items():
+                        setattr(collection, field, value)
+                    collection.save(update_fields=[*failure, "modified"])
 
         return create_task_result(
             "error",

@@ -20,7 +20,13 @@ from apps.analytics.v1.views import _fail_stale
 from apps.tasks.cron_scheduler import UnifiedTaskScheduler
 from apps.tasks.models import HourlyMetricsCollection, Task, TaskExecution
 from apps.tasks.tasks_system import _claim_task, execute_db_task
-from apps.tasks.utils import fail_stuck_tasks, handle_task_error, locked_execution_reference, update_task_status
+from apps.tasks.utils import (
+    fail_stuck_tasks,
+    generic_collect_metrics,
+    handle_task_error,
+    locked_execution_reference,
+    update_task_status,
+)
 
 pytestmark = [pytest.mark.unit, pytest.mark.django_db(transaction=True)]
 
@@ -344,6 +350,43 @@ def test_data_persistence_and_task_deletion_follow_the_same_lock_order(
     assert collection.raw_data == {"saved": True}
     assert collection.task_execution_id is None
     assert not Task.objects.filter(pk=task_id).exists()
+
+
+@pytest.mark.parametrize("winning_status", ["collected", "processed"])
+def test_collection_failure_waiting_for_success_preserves_the_winner(winning_status: str) -> None:
+    """The failure writer checks the bucket again after waiting for its row lock."""
+    timestamp = timezone.now()
+    collection = HourlyMetricsCollection.objects.create(
+        collector_type="test_collector", collection_timestamp=timestamp, status="failed", raw_data={}
+    )
+    backend: Queue[int] = Queue()
+
+    class BrokenCollector:
+        def gather(self) -> None:
+            raise RuntimeError("collector failed")
+
+    def collect() -> dict:
+        return generic_collect_metrics(
+            "test_collector",
+            {"test_collector": {"collector_func": lambda db: BrokenCollector(), "rollup_processor": None}},
+            "hourly",
+            timestamp,
+            None,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction.atomic():
+            winner = HourlyMetricsCollection.objects.select_for_update().get(pk=collection.pk)
+            future = executor.submit(_on_connection, collect, backend)
+            _wait_for_database_lock(backend.get(timeout=5))
+            winner.status = winning_status
+            winner.raw_data = {"saved": True}
+            winner.save(update_fields=["status", "raw_data", "modified"])
+        assert future.result(timeout=10)["status"] == "error"
+
+    collection.refresh_from_db()
+    assert collection.status == winning_status
+    assert collection.raw_data == {"saved": True}
 
 
 @pytest.mark.parametrize("finalizer", ["completed", "failed", "exception"])
