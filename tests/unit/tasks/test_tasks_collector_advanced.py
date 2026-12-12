@@ -494,15 +494,8 @@ class TestHourlyCollectionRetryBehavior(TestCase):
         assert collection.error_message == ""
         assert collection.raw_data == {"new": "data"}
 
-    def test_integrity_error_treated_as_success(self):
-        """
-        Verify that an IntegrityError from a concurrent write is treated as success.
-
-        If two executions race to write the same (collector_type, collection_timestamp),
-        the unique_together constraint raises IntegrityError on the loser. Since the data
-        already exists, the task has nothing left to do and should return success rather
-        than failing and triggering a retry.
-        """
+    def test_unrelated_integrity_error_is_not_reported_as_a_duplicate(self):
+        """An integrity error alone does not prove that a collection was stored."""
         from datetime import datetime
         from unittest.mock import MagicMock, patch
 
@@ -534,5 +527,5 @@ class TestHourlyCollectionRetryBehavior(TestCase):
                 db_connection=mock_db,
             )
 
-        assert result["status"] == "success"
-        assert "duplicate" in result["message"].lower()
+        assert result["status"] == "error"
+        assert "duplicate key value" in result["error"]
