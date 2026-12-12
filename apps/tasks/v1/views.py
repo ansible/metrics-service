@@ -24,13 +24,14 @@ Operations:
     List Tasks: GET /api/v1/tasks/ with filtering by status, function, etc.
     Retry Tasks: POST /api/v1/tasks/{id}/retry/ for failed tasks
     Cancel Tasks: POST /api/v1/tasks/{id}/cancel/ for pending/running tasks
-    Cleanup Tasks: POST /api/v1/tasks/cleanup/ to remove old completed tasks
+    Cleanup Tasks: POST /api/v1/tasks/cleanup/ to remove old terminal task history
 """
 
 from datetime import timedelta
 from typing import Any
 
 from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
+from django.db import transaction
 from django.db.models import Count
 from django.http import HttpRequest
 from django.utils import timezone
@@ -276,18 +277,20 @@ class TaskViewSet(BaseViewSet):
         """
         task = self.get_object()
 
-        if task.status in ["completed", "cancelled", "failed"]:
+        if not task.cancel():
+            task.refresh_from_db()
             error_response = build_error_response(f"Cannot cancel task with status: {task.status}", status_code=400)
             return Response(error_response, status=status.HTTP_400_BAD_REQUEST)
-
-        task.status = "cancelled"
-        task.save(update_fields=["status", "modified"])
 
         return Response({"message": f"Task '{task.name}' cancelled"})
 
     @extend_schema(
-        summary="Clean up old completed tasks",
-        description="This endpoint replicates the functionality of: 'python manage.py manage_tasks cleanup --days=30 --dry-run'",
+        summary="Clean up old task history.",
+        description=(
+            "Delete old completed, failed and cancelled non-recurring tasks. "
+            "Recurring schedule definitions and task-group one-shot system tasks are preserved. "
+            "A dry run returns a preview without deleting anything."
+        ),
         request=TaskCleanupSerializer,
         responses={
             200: inline_serializer(
@@ -304,10 +307,7 @@ class TaskViewSet(BaseViewSet):
     @action(detail=False, methods=["post"])
     def cleanup(self, request: HttpRequest) -> Response:
         """
-        Clean up old completed tasks.
-
-        This endpoint replicates the functionality of:
-        python manage.py manage_tasks cleanup --days=30 --dry-run
+        Clean up old non-recurring task history without removing schedule definitions.
 
         Args:
             request: HTTP request with cleanup parameters
@@ -325,7 +325,7 @@ class TaskViewSet(BaseViewSet):
         # Task-group one-shot system tasks are kept, as in cleanup_old_tasks: init-system-tasks relies on them
         # (and their completed_at) to keep completed one-shot work from running again.
         old_tasks = Task.objects.filter(
-            status__in=["completed", "failed", "cancelled"], completed_at__lt=cutoff_date
+            Task.non_recurring_filter(), status__in=["completed", "failed", "cancelled"], completed_at__lt=cutoff_date
         ).exclude(is_system_task=True, name__in=get_oneshot_task_ids())
 
         count = old_tasks.count()
@@ -352,7 +352,16 @@ class TaskViewSet(BaseViewSet):
                 }
             )
         else:
-            old_tasks.delete()
+            with transaction.atomic():
+                # Same protocol as cleanup_old_tasks: recovery locks Task before TaskExecution,
+                # so take the parent locks before any execution row is touched. A bare cascade
+                # deletes execution rows first and can deadlock against overdue-execution
+                # recovery holding the parent lock.
+                task_ids = list(old_tasks.order_by("pk").select_for_update().values_list("pk", flat=True))
+                count = len(task_ids)
+                TaskExecution.objects.filter(task_id__in=task_ids).delete()
+                Task.objects.filter(pk__in=task_ids).delete()
+
             return Response({"message": f"Deleted {count} old tasks", "count": count})
 
     @extend_schema(
@@ -411,6 +420,11 @@ class TaskViewSet(BaseViewSet):
 
         return Response({"functions": functions})
 
+    @staticmethod
+    def _lock_task_for_deletion(instance: Task) -> None:
+        """Lock the parent inside the transaction before cascading its executions."""
+        Task.objects.select_for_update().filter(pk=instance.pk).exists()
+
     def perform_destroy(self, instance):
         """
         Override destroy to protect system tasks.
@@ -424,7 +438,9 @@ class TaskViewSet(BaseViewSet):
                 "System tasks cannot be deleted. These tasks are essential for proper system operation. "
                 "To disable a system task, contact your system administrator."
             )
-        super().perform_destroy(instance)
+        with transaction.atomic():
+            self._lock_task_for_deletion(instance)
+            super().perform_destroy(instance)
 
     def perform_update(self, serializer):
         """
@@ -522,9 +538,13 @@ class TaskViewSet(BaseViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if task.is_system_task:
-            task_name = task.name
+        is_system_task = task.is_system_task
+        task_name = task.name
+        with transaction.atomic():
+            self._lock_task_for_deletion(task)
             task.delete()
+
+        if is_system_task:
             return Response(
                 {
                     "message": f"System task '{task_name}' has been force deleted",
@@ -533,8 +553,6 @@ class TaskViewSet(BaseViewSet):
                 status=status.HTTP_200_OK,
             )
         else:
-            # Regular deletion for non-system tasks
-            task.delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(
@@ -700,27 +718,14 @@ class TaskViewSet(BaseViewSet):
         summary="Get specific task execution by ID.",
         description="Returns a specific task execution by ID.",
     ),
-    create=extend_schema(
-        summary="Create a task execution.",
-        description="Create a new task execution object.",
-        request=TaskExecutionSerializer,
-    ),
-    update=extend_schema(
-        summary="Update a specific task execution by ID.",
-        description="Update a specific task execution by ID.",
-    ),
-    partial_update=extend_schema(
-        summary="Partially update a specific task execution by ID.",
-        description="Partially update a specific task execution by ID.",
-    ),
-    destroy=extend_schema(
-        summary="Delete a specific task execution by ID.",
-        description="Delete a specific task execution record by ID.",
-    ),
 )
 class TaskExecutionViewSet(BaseViewSet):
     """
     ViewSet for TaskExecution model to monitor task execution history.
+
+    The mutation routes remain in the API v1 surface for compatibility with
+    older clients. They reject mutations because execution rows are owned by
+    the worker lifecycle. Task deletion and history cleanup still cascade.
     """
 
     queryset = TaskExecution.objects.select_related("task").all()
@@ -742,3 +747,37 @@ class TaskExecutionViewSet(BaseViewSet):
             "started_at": ["gte", "lte"],
             "completed_at": ["gte", "lte"],
         }
+
+    @staticmethod
+    def _reject_lifecycle_mutation() -> Response:
+        """Reject writes that would create or alter a worker execution claim."""
+        return Response(
+            build_error_response(
+                "TaskExecution records are created and finalized by the task worker lifecycle.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            ),
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    @extend_schema(responses={201: TaskExecutionSerializer, 400: ErrorResponseSerializer})
+    def create(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy create route while rejecting external execution creation."""
+        return self._reject_lifecycle_mutation()
+
+    @extend_schema(responses={200: TaskExecutionSerializer, 400: ErrorResponseSerializer})
+    def update(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy update route while rejecting execution mutation."""
+        return self._reject_lifecycle_mutation()
+
+    @extend_schema(responses={200: TaskExecutionSerializer, 400: ErrorResponseSerializer})
+    def partial_update(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy partial-update route while rejecting execution mutation."""
+        return self._reject_lifecycle_mutation()
+
+    @extend_schema(
+        description="Execution history cannot be deleted through this endpoint.",
+        responses={204: None, 400: ErrorResponseSerializer},
+    )
+    def destroy(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy delete route while protecting worker claims."""
+        return self._reject_lifecycle_mutation()

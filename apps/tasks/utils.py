@@ -3,13 +3,177 @@ Utility functions for task management and execution.
 """
 
 import logging
-from datetime import UTC
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
+from django.db.models import Exists, F, Q, QuerySet, Value
+from django.db.models.functions import Extract
 from django.utils import timezone
 
+if TYPE_CHECKING:
+    from .models import Task
+
 logger = logging.getLogger(__name__)
+
+STUCK_TASK_ERROR_MESSAGE = "Task timed out — worker died before completion"
+LEGACY_PENDING_ERROR_MESSAGE = "Legacy pending execution timed out before a worker claim"
+
+
+def fail_stuck_tasks(
+    task_queryset: QuerySet["Task"],
+    now: datetime,
+    timeout_seconds: int,
+    *,
+    include_cancelled: bool = False,
+) -> list[int]:
+    """Fail overdue work while locking parent Tasks before their executions.
+
+    Return only the IDs of Tasks changed from running to failed. Scheduler recovery
+    can also close overdue executions of cancelled Tasks, without changing those
+    Tasks or making them retryable. Analytics uses the same locking protocol but
+    keeps its caller-driven retry policy.
+    """
+    from .models import Task, TaskExecution
+
+    cutoff = now - timedelta(seconds=timeout_seconds)
+    candidates = Q(status="running", started_at__lt=cutoff)
+    if include_cancelled:
+        overdue_executions = TaskExecution.objects.filter(status="running", started_at__lt=cutoff)
+        candidates |= Q(status="cancelled", pk__in=overdue_executions.values("task_id"))
+
+    with transaction.atomic():
+        # Lock in a stable order and never load the potentially large JSONB columns.
+        rows = list(task_queryset.filter(candidates).order_by("pk").select_for_update().values_list("pk", "status"))
+        if not rows:
+            return []
+        failed_ids = [pk for pk, status in rows if status == "running"]
+        cancelled_ids = [pk for pk, status in rows if status == "cancelled"]
+
+        # Keep the scan cutoff stable, but do not backdate completion across a lock wait.
+        completed_at = timezone.now()
+        updates = {
+            "status": "failed",
+            "error_message": STUCK_TASK_ERROR_MESSAGE,
+            "completed_at": completed_at,
+            "modified": completed_at,
+        }
+        Task.objects.filter(pk__in=failed_ids, status="running").update(**updates)
+        TaskExecution.objects.filter(status="running").filter(
+            Q(task_id__in=failed_ids) | Q(task_id__in=cancelled_ids, started_at__lt=cutoff)
+        ).update(**updates, execution_time_seconds=Extract(Value(completed_at) - F("started_at"), "epoch"))
+
+    if cancelled_ids:
+        logger.warning("Reconciled overdue executions for cancelled tasks: %s", cancelled_ids)
+    return failed_ids
+
+
+def fail_orphaned_executions(task_queryset: QuerySet["Task"], now: datetime, timeout_seconds: int) -> list[int]:
+    """Close overdue execution rows blocking Tasks that are still pending.
+
+    Old dispatchers created pending rows before publication; older races could
+    also leave a running execution behind after a parent was retried. Under the
+    current lifecycle neither row claims a pending Task. Keep the Task pending
+    and let the ordinary submission scan rediscover it.
+    """
+    from .models import TaskExecution
+
+    cutoff = now - timedelta(seconds=timeout_seconds)
+    overdue = TaskExecution.objects.filter(status__in=("pending", "running"), started_at__lt=cutoff)
+
+    with transaction.atomic():
+        task_ids = list(
+            task_queryset.filter(status="pending", pk__in=overdue.values("task_id"))
+            .order_by("pk")
+            .select_for_update()
+            .values_list("pk", flat=True)
+        )
+        executions = list(
+            TaskExecution.objects.filter(task_id__in=task_ids, status__in=("pending", "running"), started_at__lt=cutoff)
+            .order_by("task_id", "pk")
+            .select_for_update()
+            .only("id", "task_id", "status", "started_at")
+        )
+        completed_at = timezone.now()
+        for execution in executions:
+            updates = {
+                "status": "failed",
+                "error_message": LEGACY_PENDING_ERROR_MESSAGE
+                if execution.status == "pending"
+                else STUCK_TASK_ERROR_MESSAGE,
+                "completed_at": completed_at,
+                "modified": completed_at,
+            }
+            if execution.status == "running":
+                updates["execution_time_seconds"] = (completed_at - execution.started_at).total_seconds()
+            _save_lifecycle_updates(execution, updates)
+
+    return sorted({execution.task_id for execution in executions})
+
+
+def _refresh_if_present(instance: Any) -> None:
+    """Refresh a lifecycle row, tolerating one deleted while the worker was running."""
+    if instance is None:
+        return
+    try:
+        instance.refresh_from_db()
+    except ObjectDoesNotExist:
+        logger.warning(
+            "%s %s was deleted while its task was being finalized; in-memory state is stale",
+            type(instance).__name__,
+            instance.pk,
+        )
+
+
+def _lock_task_row(task_pk: int) -> None:
+    """Acquire the lifecycle lock before evaluating claim state on a fresh snapshot."""
+    from .models import Task
+
+    Task.objects.select_for_update().only("id").get(pk=task_pk)
+
+
+def _lock_execution_row(task_pk: int, execution_instance: Any) -> None:
+    """Lock a claimed execution after its Task, if the row still exists."""
+    from .models import TaskExecution
+
+    if execution_instance is not None:
+        TaskExecution.objects.select_for_update().filter(pk=execution_instance.pk, task_id=task_pk).exists()
+
+
+def _save_lifecycle_updates(instance: Any, updates: dict[str, Any]) -> None:
+    """Save guarded lifecycle updates through model signals for activity history."""
+    for field, value in updates.items():
+        setattr(instance, field, value)
+    instance.save(update_fields=list(updates))
+
+
+@contextmanager
+def locked_execution_reference(execution_id: int | str | None) -> Iterator[int | str | None]:
+    """Keep an optional execution FK stable while persisting collected data.
+
+    Deletion and lifecycle writers lock the parent Task before its execution.
+    If either row is gone, persist the data without the optional history link.
+    """
+    if execution_id is None:
+        yield None
+        return
+
+    from .models import Task, TaskExecution
+
+    with transaction.atomic():
+        task_id = TaskExecution.objects.filter(pk=execution_id).values_list("task_id", flat=True).first()
+        task_exists = task_id is not None and Task.objects.select_for_update().filter(pk=task_id).exists()
+        execution_exists = (
+            task_exists and TaskExecution.objects.select_for_update().filter(pk=execution_id, task_id=task_id).exists()
+        )
+        if not execution_exists:
+            logger.warning(
+                "Task execution %s was deleted before data persistence; saving without its link", execution_id
+            )
+        yield execution_id if execution_exists else None
 
 
 def ignore_database_override(task_name: str, kwargs: dict[str, Any]) -> None:
@@ -26,6 +190,105 @@ def ignore_database_override(task_name: str, kwargs: dict[str, Any]) -> None:
             "%s: ignoring unsupported database override(s) %s; using the configured 'awx' alias",
             task_name,
             ", ".join(ignored),
+        )
+
+
+def _live_claim(task_pk: int, execution_instance: Any) -> Exists:
+    """
+    Return a filter matching only while execution_instance is still the task's live claim.
+
+    The TaskExecution row *is* the claim identity. Callers hold the Task and
+    execution locks before evaluating this predicate and saving either row;
+    nothing has to be mirrored between the models for the guard to stay correct.
+    """
+    from .models import TaskExecution
+
+    return Exists(TaskExecution.objects.filter(pk=execution_instance.pk, task_id=task_pk, status="running"))
+
+
+def _fail_task_row(task_instance: Any, execution_instance: Any, error_message: str, now: Any) -> int:
+    """
+    Mark the task failed, but only for the claim this error came from.
+
+    A timed-out worker must not overwrite a retry that has already been claimed.
+    Returns the number of rows updated, which is 0 when the write was rejected.
+    """
+    from .models import Task
+
+    task_updates = {"status": "failed", "error_message": error_message, "completed_at": now, "modified": now}
+    task_queryset = Task.objects.filter(pk=task_instance.pk)
+
+    if execution_instance:
+        task_queryset = task_queryset.filter(_live_claim(task_instance.pk, execution_instance), status="running")
+    elif task_instance.status == "pending":
+        task_queryset = task_queryset.filter(status="pending")
+    else:
+        # A dispatch whose claim rolled back does not own another dispatch's running Task.
+        return 0
+
+    task = task_queryset.first()
+    if task is None:
+        return 0
+    if execution_instance is None:
+        # Failed before reaching "running", so no claim incremented attempts.
+        task_updates["attempts"] = task.attempts + 1
+    _save_lifecycle_updates(task, task_updates)
+    return 1
+
+
+def _fail_execution_row(task_instance: Any, execution_instance: Any, error_message: str, now: Any) -> int:
+    """
+    Record the failure on the attempt, unless something already finalized it.
+
+    Returns the number of rows updated, which is 0 when the write was rejected
+    (for example by stuck-task recovery having already failed this attempt).
+    """
+    from .models import TaskExecution
+
+    execution = TaskExecution.objects.filter(
+        pk=execution_instance.pk,
+        task_id=task_instance.pk if task_instance else execution_instance.task_id,
+        status="running",
+    ).first()
+    if execution is None:
+        return 0
+    execution_updates = {
+        "status": "failed",
+        "error_message": error_message,
+        "completed_at": now,
+        "modified": now,
+        "execution_time_seconds": (now - execution.started_at).total_seconds(),
+    }
+    _save_lifecycle_updates(execution, execution_updates)
+    return 1
+
+
+def _log_dropped_writes(
+    status: str,
+    task_instance: Any,
+    task_updated: int,
+    execution_instance: Any,
+    execution_updated: int,
+    *,
+    result_provided: bool = False,
+) -> None:
+    """Record rejected writes, warning only when a supplied result was not stored."""
+    if task_instance is not None and not task_updated:
+        logger.info(
+            f"Dropped stale '{status}' result for task {task_instance.pk}: "
+            f"task is '{task_instance.status}' and is no longer running this attempt"
+        )
+    if execution_instance is not None and not execution_updated:
+        logger.info(
+            f"Dropped stale '{status}' result for execution {execution_instance.pk}: "
+            f"execution is '{execution_instance.status}', not running"
+        )
+    if result_provided and not task_updated and not execution_updated:
+        logger.warning(
+            "Discarded stale '%s' result for task %s, execution %s: neither lifecycle write was accepted",
+            status,
+            task_instance.pk if task_instance is not None else None,
+            execution_instance.pk if execution_instance is not None else None,
         )
 
 
@@ -109,39 +372,38 @@ def handle_task_error(
     if not execution_instance and execution_id:
         execution_instance = _fetch_execution_by_id(execution_id)
 
+    task_updated = 0
+    execution_updated = 0
+
     try:
         with transaction.atomic():
-            # Update task status if we have a task instance
+            # Lock even a terminal parent before touching its still-running attempt.
+            # Read status/claim state only after any lock wait has finished.
+            if task_instance or execution_instance:
+                task_pk = task_instance.pk if task_instance else execution_instance.task_id
+                _lock_task_row(task_pk)
+                _lock_execution_row(task_pk, execution_instance)
             if task_instance:
-                # Refresh from database to get latest state
-                task_instance.refresh_from_db()
+                task_instance.refresh_from_db(fields=["status"])
+            now = timezone.now()
 
-                # Store previous status to determine if we need to increment attempts
-                previous_status = task_instance.status
-
-                task_instance.status = "failed"
-                task_instance.error_message = error_message
-                task_instance.completed_at = timezone.now()
-
-                # Increment attempts if the task failed before reaching "running" status
-                # This handles errors that occur during task initialization/validation
-                # If the task reached "running" status, attempts was already incremented
-                if previous_status in ["pending"]:
-                    task_instance.attempts = getattr(task_instance, "attempts", 0) + 1
-
-                task_instance.save(update_fields=["status", "error_message", "completed_at", "attempts", "modified"])
-
-            # Update execution status if provided
+            # Task before TaskExecution, matching _claim_task and
+            # _fail_stuck_tasks, so concurrent finalizers serialize on the task
+            # row rather than deadlocking against each other.
+            if task_instance:
+                task_updated = _fail_task_row(task_instance, execution_instance, error_message, now)
             if execution_instance:
-                execution_instance.status = "failed"
-                execution_instance.error_message = error_message
-                execution_instance.completed_at = timezone.now()
-                execution_instance.save(
-                    update_fields=["status", "error_message", "completed_at", "execution_time_seconds", "modified"]
-                )
+                execution_updated = _fail_execution_row(task_instance, execution_instance, error_message, now)
+
+        if task_instance:
+            task_instance.refresh_from_db()
+        if execution_instance:
+            execution_instance.refresh_from_db()
 
     except Exception as save_error:
         logger.exception(f"Failed to update task status after error: {save_error}")
+    else:
+        _log_dropped_writes("failed", task_instance, task_updated, execution_instance, execution_updated)
 
     # Deferred past the transaction so status=="failed" and attempts are incremented before can_retry() is called.
     # Defaults to ERROR when no task context is available.
@@ -155,7 +417,7 @@ def handle_task_error(
 
 def update_task_status(
     task_instance: Any,
-    execution_instance: Any = None,
+    execution_instance: Any,
     status: str = "",
     result_data: dict[str, Any] | None = None,
     error_message: str = "",
@@ -168,7 +430,7 @@ def update_task_status(
 
     Args:
         task_instance: The task model instance
-        execution_instance: Optional task execution instance
+        execution_instance: The claimed task execution instance
         status (str): New status for the task
         result_data (dict): Optional result data
         error_message (str): Optional error message
@@ -179,58 +441,88 @@ def update_task_status(
     Note:
         This does not handle the transition to "running". Claiming a task
         (setting started_at and incrementing attempts) is owned exclusively by
-        _claim_task, which does it atomically. Passing status="running" here
-        would set the status without those side effects, so it is rejected.
+        _claim_task, which does it atomically. Completion and failure updates
+        require execution_instance and only apply while it is still the task's
+        live claim, so cancellation and later retries cannot be overwritten by
+        stale worker results. A rejected stale write is logged, not raised;
+        omitting the claim is an invalid caller error.
     """
     if status == "running":
         raise ValueError("update_task_status cannot set status='running'; use _claim_task to claim a task")
+    if status not in {"completed", "failed"}:
+        raise ValueError("update_task_status only accepts status='completed' or status='failed'")
+    if execution_instance is None:
+        raise ValueError("update_task_status requires the claimed execution instance")
 
     with transaction.atomic():
-        # Refresh from database to get latest state
-        task_instance.refresh_from_db()
+        from .models import Task, TaskExecution
 
-        # Update task fields
-        task_instance.status = status
-        if result_data is not None:
-            task_instance.result_data = result_data
-        if error_message:
-            task_instance.error_message = error_message
-        elif status == "completed":
-            task_instance.error_message = ""
-
-        if status in ["completed", "failed"]:
-            task_instance.completed_at = timezone.now()
-
-        task_instance.save(
-            update_fields=[
-                "status",
-                "result_data",
-                "error_message",
-                "completed_at",
-                "modified",
-            ]
-        )
-
-        # Update execution instance if provided
-        if execution_instance:
-            execution_instance.refresh_from_db()
-            execution_instance.status = status
-            if result_data is not None:
-                execution_instance.result_data = result_data
-            if error_message:
-                execution_instance.error_message = error_message
-            if status in ["completed", "failed"]:
-                execution_instance.completed_at = timezone.now()
-            execution_instance.save(
-                update_fields=[
-                    "status",
-                    "result_data",
-                    "error_message",
-                    "completed_at",
-                    "execution_time_seconds",
-                    "modified",
-                ]
+        # A predicate in a blocked UPDATE can retain a pre-wait execution snapshot.
+        # Acquire Task first, then evaluate the live-claim guard in a new statement.
+        try:
+            _lock_task_row(task_instance.pk)
+        except Task.DoesNotExist:
+            # Deleting the Task cascades its execution, so neither can store the
+            # outcome. Do not report completed work as a worker exception.
+            logger.warning(
+                "Task %s was deleted while execution %s was being finalized; outcome discarded",
+                task_instance.pk,
+                execution_instance.pk,
             )
+            return
+        _lock_execution_row(task_instance.pk, execution_instance)
+        now = timezone.now()
+        task_updates = {"status": status, "completed_at": now, "modified": now}
+        if result_data is not None:
+            task_updates["result_data"] = result_data
+        if error_message or status == "completed":
+            task_updates["error_message"] = error_message
+
+        # Task before TaskExecution, matching _claim_task and _fail_stuck_tasks,
+        # so concurrent finalizers serialize on the task row rather than
+        # deadlocking against each other.
+        task_filter = Task.objects.filter(pk=task_instance.pk, status="running")
+        if execution_instance:
+            task_filter = task_filter.filter(_live_claim(task_instance.pk, execution_instance))
+        task = task_filter.first()
+        task_updated = int(task is not None)
+        if task is not None:
+            _save_lifecycle_updates(task, task_updates)
+
+        # A cancelled task remains cancelled, while its still-running execution
+        # can record the result the worker actually produced. A timed-out or
+        # superseded execution is left untouched.
+        execution_updated = 0
+        if execution_instance:
+            execution_updates = {"status": status, "completed_at": now, "modified": now}
+            if result_data is not None:
+                execution_updates["result_data"] = result_data
+            if error_message or status == "completed":
+                execution_updates["error_message"] = error_message
+            execution = TaskExecution.objects.filter(
+                pk=execution_instance.pk,
+                task_id=task_instance.pk,
+                status="running",
+            ).first()
+            if execution is not None:
+                execution_updates["execution_time_seconds"] = (now - execution.started_at).total_seconds()
+                _save_lifecycle_updates(execution, execution_updates)
+                execution_updated = 1
+
+    # A lifecycle row can be deleted underneath a live worker (task deletion or history
+    # cleanup). Losing the claim is already logged
+    # as a dropped write; it must not turn a finished task into an unhandled exception.
+    _refresh_if_present(task_instance)
+    _refresh_if_present(execution_instance)
+
+    _log_dropped_writes(
+        status,
+        task_instance,
+        task_updated,
+        execution_instance,
+        execution_updated,
+        result_provided=result_data is not None,
+    )
 
 
 def create_task_result(status: str, data: dict[str, Any] | None = None, error: str = "") -> dict[str, Any]:
@@ -453,29 +745,13 @@ def _serialize_args(kwargs):
     return params
 
 
-def _run_post_collect_hook(hook, raw_data: Any, collector_type: str, task_execution_instance: Any) -> None:
-    """Call hook(raw_data), swallowing exceptions to protect the rollup pipeline.
-
-    On failure logs a warning and writes a failed TaskExecution record so the
-    failure is visible in task monitoring without aborting the anonymisation pipeline.
-    """
+def _run_post_collect_hook(hook, raw_data: Any, collector_type: str) -> None:
+    """Call hook(raw_data), logging failures without aborting the rollup pipeline."""
     try:
         hook(raw_data)
     except Exception as hook_exc:
         error_msg = f"post_collect_hook failed for {collector_type}: {hook_exc}"
         logger.warning(error_msg)
-        if task_execution_instance is not None:
-            try:
-                from apps.tasks.models import TaskExecution
-
-                TaskExecution.objects.create(
-                    task=task_execution_instance.task,
-                    status="failed",
-                    error_message=error_msg,
-                    completed_at=timezone.now(),
-                )
-            except Exception:
-                logger.warning("Failed to persist hook failure as TaskExecution")
 
 
 def _persist_collection(
@@ -485,7 +761,7 @@ def _persist_collection(
     timestamp: Any,
     rollup_data: Any,
     collection_params: dict,
-    task_execution_instance: Any,
+    task_execution_id: int | None,
 ) -> dict[str, Any]:
     """Upsert an HourlyMetricsCollection record and return a task result dict.
 
@@ -494,18 +770,22 @@ def _persist_collection(
     """
     from django.db import IntegrityError
 
+    from .models import TaskExecution
+
     try:
-        collection, created = collection_model.objects.update_or_create(
-            collector_type=collector_type,
-            collection_timestamp=timestamp,
-            defaults={
-                "raw_data": rollup_data,
-                "status": "collected",
-                "error_message": "",
-                "collection_parameters": collection_params,
-                "task_execution": task_execution_instance,
-            },
-        )
+        with locked_execution_reference(task_execution_id) as execution_id:
+            execution = TaskExecution.objects.get(pk=execution_id) if execution_id is not None else None
+            collection, created = collection_model.objects.update_or_create(
+                collector_type=collector_type,
+                collection_timestamp=timestamp,
+                defaults={
+                    "raw_data": rollup_data,
+                    "status": "collected",
+                    "error_message": "",
+                    "collection_parameters": collection_params,
+                    "task_execution": execution,
+                },
+            )
     except IntegrityError:
         logger.warning(
             f"Duplicate collection skipped for {collector_type} at {timestamp.isoformat()} "
@@ -548,7 +828,7 @@ def generic_collect_metrics(
     """Generic metrics collection for hourly/snapshot collectors with optional rollup processing."""
     import contextlib
 
-    from apps.tasks.models import HourlyMetricsCollection
+    from apps.tasks.models import HourlyMetricsCollection, TaskExecution
 
     if collector_type not in collector_registry:
         valid = ", ".join(sorted(collector_registry.keys()))
@@ -558,15 +838,6 @@ def generic_collect_metrics(
     log_task_execution(f"collect_{collector_type}", "processing", f"Collecting {collector_type} ({collection_mode})")
 
     collection_params = _serialize_args(collector_kwargs)
-
-    task_execution_instance = None
-    if task_execution_id:
-        try:
-            from apps.tasks.models import TaskExecution
-
-            task_execution_instance = TaskExecution.objects.get(id=task_execution_id)
-        except Exception:
-            logger.debug(f"TaskExecution {task_execution_id} not found, proceeding without link")
 
     try:
         # For snapshot collectors, filter out collection_time (audit-only param, not used by collector)
@@ -601,7 +872,7 @@ def generic_collect_metrics(
             # Hooks get the unfiltered output on purpose: exclude_columns guards data leaving the
             # service, and the dashboard JobData sync is an in-service consumer that needs the
             # excluded columns (see apps.analytics.exclusions).
-            _run_post_collect_hook(post_collect_hook, raw_data, collector_type, task_execution_instance)
+            _run_post_collect_hook(post_collect_hook, raw_data, collector_type)
 
         if not config.get("persist_to_hourly", True):
             return create_task_result(
@@ -625,7 +896,7 @@ def generic_collect_metrics(
             timestamp,
             rollup_data,
             collection_params,
-            task_execution_instance,
+            task_execution_id,
         )
 
     except Exception as e:
@@ -634,7 +905,8 @@ def generic_collect_metrics(
         # Store failed collection for audit trail (critical for diagnosing missing rollup data).
         # Analytics-only collectors deliberately do not use the hourly collection table.
         if config.get("persist_to_hourly", True):
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception), locked_execution_reference(task_execution_id) as execution_id:
+                execution = TaskExecution.objects.get(pk=execution_id) if execution_id is not None else None
                 HourlyMetricsCollection.objects.update_or_create(
                     collector_type=collector_type,
                     collection_timestamp=timestamp,
@@ -643,7 +915,7 @@ def generic_collect_metrics(
                         "status": "failed",
                         "error_message": str(e),
                         "collection_parameters": collection_params,
-                        "task_execution": task_execution_instance,
+                        "task_execution": execution,
                     },
                 )
 

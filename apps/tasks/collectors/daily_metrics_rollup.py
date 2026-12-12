@@ -16,6 +16,7 @@ from apps.dashboard_reports.models import DashboardTelemetry
 
 from ..utils import (
     create_task_result,
+    locked_execution_reference,
     log_task_execution,
 )
 
@@ -199,23 +200,24 @@ def _save_daily_summary(
     hourly_collections_count = sum(len(ids_list) for ids_list in hourly_collection_ids.values())
 
     # Create or update DailyMetricsSummary
-    daily_summary, created = DailyMetricsSummary.objects.update_or_create(
-        summary_date=summary_date,
-        defaults={
-            "aggregated_metrics": daily_rollup,
-            "hourly_collection_ids": hourly_collection_ids,
-            "config_data": config_data,
-            "status": "aggregated",
-            "hourly_collections_count": hourly_collections_count,
-            "missing_hours": missing_hours,
-            "aggregation_completed_at": timezone.now(),
-            "rollup_task_execution_id": execution_id,
-            "error_message": "",  # Clear any previous error
-        },
-    )
+    with locked_execution_reference(execution_id) as valid_execution_id:
+        daily_summary, created = DailyMetricsSummary.objects.update_or_create(
+            summary_date=summary_date,
+            defaults={
+                "aggregated_metrics": daily_rollup,
+                "hourly_collection_ids": hourly_collection_ids,
+                "config_data": config_data,
+                "status": "aggregated",
+                "hourly_collections_count": hourly_collections_count,
+                "missing_hours": missing_hours,
+                "aggregation_completed_at": timezone.now(),
+                "rollup_task_execution_id": valid_execution_id,
+                "error_message": "",  # Clear any previous error
+            },
+        )
 
-    # Mark only the hourly collections we actually processed as "processed"
-    HourlyMetricsCollection.objects.filter(id__in=all_processed_ids).update(status="processed")
+        # Mark only the hourly collections we actually processed as "processed"
+        HourlyMetricsCollection.objects.filter(id__in=all_processed_ids).update(status="processed")
 
     return daily_summary, created, hourly_collections_count
 

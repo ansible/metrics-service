@@ -6433,9 +6433,10 @@ paths:
   /api/v1/tasks/cleanup/:
     post:
       operationId: tasks_cleanup_create
-      description: 'This endpoint replicates the functionality of: ''python manage.py
-        manage_tasks cleanup --days=30 --dry-run'''
-      summary: Clean up old completed tasks
+      description: Delete old completed, failed and cancelled non-recurring tasks.
+        Recurring schedule definitions and task-group one-shot system tasks are preserved.
+        A dry run returns a preview without deleting anything.
+      summary: Clean up old task history.
       tags:
       - tasks
       requestBody:
@@ -6716,8 +6717,8 @@ paths:
       x-ai-description: List all tasks executions
     post:
       operationId: tasks_executions_create
-      description: Create a new task execution object.
-      summary: Create a task execution.
+      description: Keep the legacy create route while rejecting external execution
+        creation.
       tags:
       - tasks
       requestBody:
@@ -6741,6 +6742,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TaskExecution'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
           description: ''
       x-ai-description: Create new tasks execution
   /api/v1/tasks/executions/{id}/:
@@ -6770,8 +6777,7 @@ paths:
       x-ai-description: Retrieve single tasks execution
     put:
       operationId: tasks_executions_update
-      description: Update a specific task execution by ID.
-      summary: Update a specific task execution by ID.
+      description: Keep the legacy update route while rejecting execution mutation.
       parameters:
       - in: path
         name: id
@@ -6802,12 +6808,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TaskExecution'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
           description: ''
       x-ai-description: Update existing tasks execution
     patch:
       operationId: tasks_executions_partial_update
-      description: Partially update a specific task execution by ID.
-      summary: Partially update a specific task execution by ID.
+      description: Keep the legacy partial-update route while rejecting execution
+        mutation.
       parameters:
       - in: path
         name: id
@@ -6838,11 +6850,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/TaskExecution'
           description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: ''
       x-ai-description: Partially update existing tasks execution
     delete:
       operationId: tasks_executions_destroy
-      description: Delete a specific task execution record by ID.
-      summary: Delete a specific task execution by ID.
+      description: Execution history cannot be deleted through this endpoint.
       parameters:
       - in: path
         name: id
@@ -6858,6 +6875,12 @@ paths:
       responses:
         '204':
           description: No response body
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: ''
       x-ai-description: Delete existing tasks execution
   /api/v1/tasks/list/:
     get:
@@ -13738,7 +13761,12 @@ components:
             costs related to template creation time will be excluded.
     PatchedTaskExecutionRequest:
       type: object
-      description: Serializer for TaskExecution model for execution tracking and monitoring.
+      description: |-
+        Serializer for TaskExecution model for execution tracking and monitoring.
+
+        The writable field shape is retained for the existing API v1 contract.
+        The viewset rejects lifecycle mutations; execution rows are created and
+        finalized only by task workers.
       properties:
         task:
           type: string
@@ -15521,7 +15549,12 @@ components:
       - name
     TaskExecution:
       type: object
-      description: Serializer for TaskExecution model for execution tracking and monitoring.
+      description: |-
+        Serializer for TaskExecution model for execution tracking and monitoring.
+
+        The writable field shape is retained for the existing API v1 contract.
+        The viewset rejects lifecycle mutations; execution rows are created and
+        finalized only by task workers.
       properties:
         id:
           type: integer
@@ -15602,7 +15635,12 @@ components:
       - task
     TaskExecutionRequest:
       type: object
-      description: Serializer for TaskExecution model for execution tracking and monitoring.
+      description: |-
+        Serializer for TaskExecution model for execution tracking and monitoring.
+
+        The writable field shape is retained for the existing API v1 contract.
+        The viewset rejects lifecycle mutations; execution rows are created and
+        finalized only by task workers.
       properties:
         task:
           type: string

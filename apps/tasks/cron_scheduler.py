@@ -2,7 +2,8 @@
 Task scheduler using APScheduler.
 
 This module provides a task scheduler that handles both task group definitions
-and database tasks without database polling, using APScheduler for optimal performance.
+and database tasks. APScheduler drives recurring work, while periodic database
+reconciliation recovers and submits persisted tasks.
 """
 
 import logging
@@ -13,7 +14,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from django.conf import settings as django_settings
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -66,8 +67,9 @@ class UnifiedTaskScheduler:
     """
     Task scheduler using APScheduler.
 
-    This scheduler handles both task group definitions and database tasks
-    without database polling, providing optimal performance for all task types.
+    This scheduler handles task group definitions and persisted database tasks.
+    APScheduler drives recurring work, while periodic reconciliation recovers
+    and submits database-backed tasks.
     """
 
     def __init__(self, check_interval: int = 30):
@@ -267,7 +269,7 @@ class UnifiedTaskScheduler:
         return new_recurring
 
     def _periodic_database_sync(self):
-        """Periodically check for new database tasks and add them to the scheduler."""
+        """Recover tasks, retry eligible failures, and reconcile scheduled work."""
         close_old_connections()
 
         # Always check for stuck tasks, regardless of AWX DB readiness.
@@ -314,27 +316,17 @@ class UnifiedTaskScheduler:
             logger.exception(f"Error in periodic database sync: {e}")
 
     def _fail_stuck_tasks(self):
-        """Mark tasks stuck in running status as failed after their timeout."""
-        from .models import Task, TaskExecution
+        """Recover overdue Tasks and executions of cancelled or pending parents."""
+        from .models import Task
+        from .utils import fail_orphaned_executions, fail_stuck_tasks
 
         now = timezone.now()
-        # Select only IDs so large task_data/result_data JSONB columns are never
-        # fetched from the database just to reconcile stuck tasks.
-        ids = list(
-            Task.objects.filter(
-                status="running", started_at__lt=now - timedelta(seconds=STUCK_TASK_TIMEOUT_SECONDS)
-            ).values_list("id", flat=True)
-        )
+        ids = fail_stuck_tasks(Task.objects.all(), now, STUCK_TASK_TIMEOUT_SECONDS, include_cancelled=True)
         if ids:
-            error_msg = "Task timed out — worker died before completion"
-            with transaction.atomic():
-                TaskExecution.objects.filter(task__id__in=ids, status="running").update(
-                    status="failed", error_message=error_msg, completed_at=now
-                )
-                Task.objects.filter(id__in=ids, status="running").update(
-                    status="failed", error_message=error_msg, completed_at=now
-                )
             logger.warning(f"Failed {len(ids)} stuck task(s): {ids}")
+        orphaned_ids = fail_orphaned_executions(Task.objects.all(), now, STUCK_TASK_TIMEOUT_SECONDS)
+        if orphaned_ids:
+            logger.warning("Recovered overdue execution records for pending tasks: %s", orphaned_ids)
 
     def _retry_failed_tasks(self):
         """Schedule retries for failed tasks that still have attempts remaining."""

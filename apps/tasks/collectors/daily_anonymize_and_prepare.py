@@ -17,7 +17,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from ..task_groups import SEGMENT_MAX_ATTEMPTS, get_feature_enabled_from_db
-from ..utils import create_task_result, generate_salt, log_task_execution
+from ..utils import create_task_result, generate_salt, locked_execution_reference, log_task_execution
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +121,7 @@ def daily_anonymize_and_prepare(**kwargs) -> dict[str, Any]:
 
         # Use atomic transaction to prevent duplicate payloads and ensure the
         # send task is only created when the payload is successfully persisted.
-        with transaction.atomic():
+        with transaction.atomic(), locked_execution_reference(kwargs.get("execution_id")) as execution_id:
             # Create AnonymizedMetricsPayload
             event_name = "Controller Metrics Daily Rollup"
             payload = AnonymizedMetricsPayload.objects.create(
@@ -129,7 +129,7 @@ def daily_anonymize_and_prepare(**kwargs) -> dict[str, Any]:
                 anonymized_data=anonymized_data,
                 status="pending",
                 daily_summary=daily_summary,
-                anonymization_task_execution_id=kwargs.get("execution_id"),
+                anonymization_task_execution_id=execution_id,
                 segment_event_name=kwargs.get("event_name", event_name),
                 segment_user_id=kwargs.get("user_id", generate_salt()),
             )

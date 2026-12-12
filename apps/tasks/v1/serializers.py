@@ -254,6 +254,10 @@ class TaskCleanupSerializer(serializers.Serializer):
 class TaskExecutionSerializer(BaseModelSerializer):
     """
     Serializer for TaskExecution model for execution tracking and monitoring.
+
+    The writable field shape is retained for the existing API v1 contract.
+    The viewset rejects lifecycle mutations; execution rows are created and
+    finalized only by task workers.
     """
 
     task_name = serializers.CharField(source="task.name", read_only=True)

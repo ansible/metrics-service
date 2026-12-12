@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timedelta
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from apps.core.json_utils import json_size_bytes, to_jsonable
@@ -148,7 +148,11 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
 
     def retry(self, delay_seconds: int = 0, force: bool = False) -> bool:
         """
-        Retry a failed task by resetting its status to pending.
+        Retry a failed task by resetting its mutable state to pending.
+
+        The current Task row is reused for the next attempt, but its prior
+        TaskExecution row is never overwritten or deleted by this method. The
+        next claim appends a new execution record to the task history.
 
         The attempts counter is NOT reset to properly enforce max_attempts limit.
         This ensures that the total number of execution attempts (automatic + manual retries)
@@ -188,6 +192,26 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
         self.scheduled_time = scheduled_time
         return True
 
+    def cancel(self) -> bool:
+        """
+        Atomically cancel a pending or running task without overwriting a terminal state.
+
+        completed_at is set here because nothing else will: a worker finishing after
+        cancellation no longer writes to the task, and cleanup selects on completed_at.
+        """
+        with transaction.atomic():
+            task = Task.objects.select_for_update().filter(pk=self.pk).first()
+            if task is None or task.status not in ("pending", "running"):
+                return False
+            now = timezone.now()
+            task.status = "cancelled"
+            task.completed_at = now
+            task.save(update_fields=["status", "completed_at", "modified"])
+
+        self.status = "cancelled"
+        self.completed_at = now
+        return True
+
     def can_delete(self) -> bool:
         """
         Check if task can be deleted.
@@ -216,7 +240,8 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
         Calculate next run time for recurring tasks.
 
         Returns:
-            datetime or None: Next run time for recurring tasks, None if not recurring
+            str or None: ISO-formatted next run time, None if not recurring, or a
+                descriptive error string when the cron expression cannot be evaluated.
         """
         if not self.cron_expression:
             return None
@@ -274,10 +299,12 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
 
 class TaskExecution(CommonModel, AuditableModel):
     """
-    Model to track individual task executions for history and debugging.
+    Model to track one append-only task execution attempt for history and debugging.
 
-    This model provides detailed tracking of task execution attempts,
-    including timing, results, and error information.
+    A row is created when a worker claims a task and may be finalized once
+    while it is running. Once terminal, lifecycle writers do not overwrite
+    its outcome. The API exposes execution history for reading; compatibility
+    write routes cannot create or alter lifecycle records.
     """
 
     class Meta:

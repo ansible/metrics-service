@@ -1,8 +1,9 @@
 """
 System and maintenance background tasks for metrics_service.
 
-This module provides system-level tasks including cleanup, maintenance,
-communication, and testing tasks with proper error handling and status tracking.
+This module provides task execution infrastructure, system-task registration,
+and system-level cleanup, maintenance, communication, and testing tasks with
+proper error handling and status tracking.
 """
 
 import hashlib
@@ -98,12 +99,14 @@ def _claim_task(task_id):
     from .models import Task, TaskExecution
 
     with transaction.atomic():
+        now = timezone.now()
         claimed = (
             Task.ready_to_run()
             .filter(id=task_id)
             .update(
                 status="running",
-                started_at=timezone.now(),
+                started_at=now,
+                modified=now,
                 attempts=models.F("attempts") + 1,
             )
         )
@@ -112,6 +115,8 @@ def _claim_task(task_id):
 
         task = Task.objects.get(id=task_id)
 
+        # This row is the claim identity: finalizers compare-and-set against it
+        # to tell a live attempt from one a timeout or retry has superseded.
         execution = TaskExecution.objects.create(
             task=task,
             status="running",
@@ -303,13 +308,16 @@ def submit_task_to_dispatcher(task: Any) -> None:
 
     Raises on failure so callers can decide error policy.
     The task's status is never modified here.
+    Submission is skipped when a pending or running execution already exists
+    for the task. Periodic recovery closes overdue orphaned rows for pending
+    tasks, including legacy pending executions.
 
     Args:
         task: The task to submit
     """
     from .models import TaskExecution
 
-    # Guard against duplicate submissions
+    # Guard against duplicate submissions, including fresh legacy pending rows.
     if TaskExecution.objects.filter(task=task, status__in=["pending", "running"]).exists():
         logger.warning(f"Task {task.name} (ID: {task.id}) already has a pending or running execution, skipping")
         return
