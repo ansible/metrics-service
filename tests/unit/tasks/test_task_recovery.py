@@ -13,6 +13,8 @@ import pytest
 from django.conf import settings
 from django.db import close_old_connections, connection, connections, transaction
 from django.utils import timezone
+from rest_framework.reverse import reverse
+from rest_framework.test import APIClient
 
 from apps.analytics.v1.views import _fail_stale
 from apps.tasks.cron_scheduler import UnifiedTaskScheduler
@@ -208,6 +210,35 @@ def test_recovery_waiting_for_task_does_not_lock_execution_first(recovery: str) 
     assert task.status == "completed"
     assert execution.status == "completed"
     assert execution.result_data == {"winner": "worker"}
+
+
+@pytest.mark.parametrize("deletion", ["ordinary", "force", "force_system"])
+def test_task_deletion_waiting_for_parent_does_not_lock_execution_first(
+    deletion: str, authenticated_client: APIClient
+) -> None:
+    """Every task DELETE path follows the worker's Task -> TaskExecution order."""
+    task, execution = _claimed_task()
+    if deletion == "force_system":
+        Task.objects.filter(pk=task.pk).update(is_system_task=True)
+    backend: Queue[int] = Queue()
+
+    def delete() -> int:
+        if deletion == "ordinary":
+            url = reverse("tasks:v1:task-detail", args=[task.pk])
+            return authenticated_client.delete(url).status_code
+        url = reverse("tasks:v1:task-force-delete", args=[task.pk])
+        return authenticated_client.delete(url, {"force_confirm": True}, format="json").status_code
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction.atomic():
+            Task.objects.select_for_update().get(pk=task.pk)
+            future = executor.submit(_on_connection, delete, backend)
+            _wait_for_database_lock(backend.get(timeout=5))
+            update_task_status(task, execution, "completed", result_data={"winner": "worker"})
+        assert future.result(timeout=10) == (200 if deletion == "force_system" else 204)
+
+    assert not Task.objects.filter(pk=task.pk).exists()
+    assert not TaskExecution.objects.filter(pk=execution.pk).exists()
 
 
 @pytest.mark.parametrize("finalizer", ["completed", "failed", "exception"])
@@ -462,8 +493,9 @@ def test_finalizing_survives_an_execution_deleted_under_the_worker() -> None:
 
     The execution row is the claim identity, and DELETE /api/v1/tasks/executions/{id}/
     stays available to system admins. Deleting a running one makes the worker's result
-    unstorable, which is already reported as a dropped write; it must not additionally
-    raise out of update_task_status and leave the task stranded as running.
+    unstorable, which is reported as a dropped write rather than raised. The task
+    still remains running until timeout; preventing deletion of a live claim is a
+    separate API and lifecycle policy decision.
     """
     task, execution = _claimed_task()
     TaskExecution.objects.filter(pk=execution.pk).delete()
@@ -473,3 +505,57 @@ def test_finalizing_survives_an_execution_deleted_under_the_worker() -> None:
     task.refresh_from_db()
     assert task.status == "running"
     assert not TaskExecution.objects.filter(pk=execution.pk).exists()
+
+
+@pytest.mark.parametrize("deleted_while_waiting", [False, True])
+def test_finalizing_survives_a_parent_deleted_under_the_worker(
+    deleted_while_waiting: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A deleted parent cannot turn a finished worker result into an exception."""
+    task, execution = _claimed_task()
+    task_id = task.pk
+    execution_id = execution.pk
+    marker = "private result must not enter logs"
+
+    def finish() -> None:
+        update_task_status(task, execution, "completed", result_data={"private": marker})
+
+    with caplog.at_level(logging.WARNING, logger="apps.tasks.utils"):
+        if deleted_while_waiting:
+            backend: Queue[int] = Queue()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with transaction.atomic():
+                    Task.objects.select_for_update().get(pk=task_id)
+                    future = executor.submit(_on_connection, finish, backend)
+                    _wait_for_database_lock(backend.get(timeout=5))
+                    Task.objects.filter(pk=task_id).delete()
+                future.result(timeout=10)
+        else:
+            Task.objects.filter(pk=task_id).delete()
+            finish()
+
+    assert not Task.objects.filter(pk=task_id).exists()
+    assert not TaskExecution.objects.filter(pk=execution_id).exists()
+    assert f"Task {task_id} was deleted" in caplog.text
+    assert f"execution {execution_id}" in caplog.text
+    assert marker not in caplog.text
+
+
+def test_worker_returns_its_result_when_task_is_deleted_during_execution(caplog: pytest.LogCaptureFixture) -> None:
+    """A missing parent is not misreported as a failure of the completed work."""
+    task = Task.objects.create(name="Deleted while running", function_name="hello_world")
+    task_id = task.pk
+
+    def delete_task(**kwargs: object) -> dict[str, str]:
+        Task.objects.filter(pk=task_id).delete()
+        return {"status": "success", "message": "work finished"}
+
+    with (
+        patch.dict("apps.tasks.tasks.TASK_FUNCTIONS", {"hello_world": delete_task}),
+        caplog.at_level(logging.WARNING, logger="apps.tasks.utils"),
+    ):
+        result = execute_db_task(task_id=task_id)
+
+    assert result == {"status": "success", "message": "work finished"}
+    assert f"Task {task_id} was deleted" in caplog.text
+    assert not Task.objects.filter(pk=task_id).exists()

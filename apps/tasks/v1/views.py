@@ -420,6 +420,11 @@ class TaskViewSet(BaseViewSet):
 
         return Response({"functions": functions})
 
+    @staticmethod
+    def _lock_task_for_deletion(instance: Task) -> None:
+        """Lock the parent inside the transaction before cascading its executions."""
+        Task.objects.select_for_update().filter(pk=instance.pk).exists()
+
     def perform_destroy(self, instance):
         """
         Override destroy to protect system tasks.
@@ -433,7 +438,9 @@ class TaskViewSet(BaseViewSet):
                 "System tasks cannot be deleted. These tasks are essential for proper system operation. "
                 "To disable a system task, contact your system administrator."
             )
-        super().perform_destroy(instance)
+        with transaction.atomic():
+            self._lock_task_for_deletion(instance)
+            super().perform_destroy(instance)
 
     def perform_update(self, serializer):
         """
@@ -531,9 +538,13 @@ class TaskViewSet(BaseViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if task.is_system_task:
-            task_name = task.name
+        is_system_task = task.is_system_task
+        task_name = task.name
+        with transaction.atomic():
+            self._lock_task_for_deletion(task)
             task.delete()
+
+        if is_system_task:
             return Response(
                 {
                     "message": f"System task '{task_name}' has been force deleted",
@@ -542,8 +553,6 @@ class TaskViewSet(BaseViewSet):
                 status=status.HTTP_200_OK,
             )
         else:
-            # Regular deletion for non-system tasks
-            task.delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(

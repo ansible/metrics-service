@@ -302,6 +302,9 @@ Each execution starts as `running` and may be finalized once. A terminal
 execution is not overwritten. The API v1 write routes remain for schema
 compatibility, but create/update requests are rejected and deletion is
 reserved for the system-admin path.
+Deleting a running execution removes its claim: the worker cannot finalize the
+running Task, which will time out and may retry even if the work succeeded. Keep
+live execution records until they are terminal.
 Shared timeout recovery only updates executions with `status="running"`.
 Only `_claim_task()` creates attempt records.
 Non-fatal collector-hook failures are logged and do not create synthetic attempts.
@@ -339,12 +342,12 @@ The claim check is a separate statement **after** acquiring the Task lock:
 an `UPDATE` predicate evaluated before a lock wait can otherwise retain an older
 snapshot while recovery and a newer claim commit.
 
-All paths that touch both models lock **Task before TaskExecution**: claiming,
-worker completion/error handling, and scheduler/API timeout recovery. Recovery
-locks batches in Task primary-key order and reads only small identifying fields,
-not task/result JSONB payloads. Reversing the model order in one path can deadlock
-against another path holding the opposite row. `transaction.atomic()` alone does
-not impose a lock order.
+Lifecycle writers and API task deletion lock **Task before TaskExecution**:
+claiming, worker completion/error handling, timeout recovery and task-history
+cleanup follow the same order. Recovery locks batches in Task primary-key order
+and reads only small identifying fields, not task/result JSONB payloads. Reversing
+the model order in one path can deadlock against another path holding the opposite
+row. `transaction.atomic()` alone does not impose a lock order.
 
 Expected stale-write diagnostics are logged at INFO. If neither the Task nor its
 execution accepts a supplied result, a warning identifies the discarded result's

@@ -356,7 +356,17 @@ def update_task_status(
 
         # A predicate in a blocked UPDATE can retain a pre-wait execution snapshot.
         # Acquire Task first, then evaluate the live-claim guard in a new statement.
-        _lock_task_row(task_instance.pk)
+        try:
+            _lock_task_row(task_instance.pk)
+        except Task.DoesNotExist:
+            # Deleting the Task cascades its execution, so neither can store the
+            # outcome. Do not report completed work as a worker exception.
+            logger.warning(
+                "Task %s was deleted while execution %s was being finalized; outcome discarded",
+                task_instance.pk,
+                execution_instance.pk,
+            )
+            return
         now = timezone.now()
         task_updates = {"status": status, "completed_at": now, "modified": now}
         if result_data is not None:
