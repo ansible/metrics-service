@@ -135,6 +135,38 @@ def test_cancelled_pending_task_does_not_gain_an_execution() -> None:
     assert not task.executions.exists()
 
 
+def test_cancellation_records_an_activity_stream_update() -> None:
+    """A successful cancellation remains visible in DAB activity history."""
+    task, _execution = _claimed_task()
+
+    assert task.cancel()
+
+    updates = task.activity_stream_entries.filter(operation="update")
+    assert updates.count() == 1
+    assert updates.get().changes["changed_fields"]["status"] == ["running", "cancelled"]
+    assert not task.cancel()
+    assert updates.count() == 1
+
+
+@pytest.mark.parametrize("finalizer", ["completed", "failed", "exception"])
+def test_finalization_records_activity_without_rewriting_terminal_history(finalizer: str) -> None:
+    """Both guarded writes retain their prior activity-stream signals."""
+    task, execution = _claimed_task()
+
+    if finalizer == "exception":
+        handle_task_error(task, execution, "failed")
+    else:
+        update_task_status(task, execution, finalizer, result_data={"recorded": True})
+
+    task_updates = task.activity_stream_entries.filter(operation="update")
+    execution_updates = execution.activity_stream_entries.filter(operation="update")
+    assert task_updates.count() == 1
+    assert execution_updates.count() == 1
+    update_task_status(task, execution, "completed", result_data={"stale": True})
+    assert task_updates.count() == 1
+    assert execution_updates.count() == 1
+
+
 def test_analytics_stale_recovery_preserves_caller_driven_retry_policy() -> None:
     """A real exhausted analytics claim is requeued without resetting its budget."""
     task = Task.objects.create(

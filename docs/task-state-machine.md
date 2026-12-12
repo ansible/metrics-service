@@ -350,6 +350,8 @@ Expected stale-write diagnostics are logged at INFO. If neither the Task nor its
 execution accepts a supplied result, a warning identifies the discarded result's
 Task/execution IDs without logging the payload. A rejected Task write is not a
 lost result when the execution successfully records it.
+Cancellation and worker finalization use guarded model saves under these locks,
+preserving their DAB activity-stream updates.
 
 Recovery retains the supplied scan time for its timeout cutoff, but samples a
 fresh completion time after acquiring the Task locks. A lock wait must not backdate

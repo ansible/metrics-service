@@ -89,6 +89,21 @@ def _lock_task_row(task_pk: int) -> None:
     Task.objects.select_for_update().only("id").get(pk=task_pk)
 
 
+def _lock_execution_row(task_pk: int, execution_instance: Any) -> None:
+    """Lock a claimed execution after its Task, if the row still exists."""
+    from .models import TaskExecution
+
+    if execution_instance is not None:
+        TaskExecution.objects.select_for_update().filter(pk=execution_instance.pk, task_id=task_pk).exists()
+
+
+def _save_lifecycle_updates(instance: Any, updates: dict[str, Any]) -> None:
+    """Save guarded lifecycle updates through model signals for activity history."""
+    for field, value in updates.items():
+        setattr(instance, field, value)
+    instance.save(update_fields=list(updates))
+
+
 def ignore_database_override(task_name: str, kwargs: dict[str, Any]) -> None:
     """Log and ignore obsolete task database-alias overrides.
 
@@ -132,15 +147,21 @@ def _fail_task_row(task_instance: Any, execution_instance: Any, error_message: s
     task_queryset = Task.objects.filter(pk=task_instance.pk)
 
     if execution_instance:
-        return task_queryset.filter(_live_claim(task_instance.pk, execution_instance), status="running").update(
-            **task_updates
-        )
-    if task_instance.status == "pending":
+        task_queryset = task_queryset.filter(_live_claim(task_instance.pk, execution_instance), status="running")
+    elif task_instance.status == "pending":
+        task_queryset = task_queryset.filter(status="pending")
+    else:
+        # A dispatch whose claim rolled back does not own another dispatch's running Task.
+        return 0
+
+    task = task_queryset.first()
+    if task is None:
+        return 0
+    if execution_instance is None:
         # Failed before reaching "running", so no claim incremented attempts.
-        task_updates["attempts"] = F("attempts") + 1
-        return task_queryset.filter(status="pending").update(**task_updates)
-    # A dispatch whose claim rolled back does not own another dispatch's running Task.
-    return 0
+        task_updates["attempts"] = task.attempts + 1
+    _save_lifecycle_updates(task, task_updates)
+    return 1
 
 
 def _fail_execution_row(task_instance: Any, execution_instance: Any, error_message: str, now: Any) -> int:
@@ -152,14 +173,22 @@ def _fail_execution_row(task_instance: Any, execution_instance: Any, error_messa
     """
     from .models import TaskExecution
 
-    execution_updates = {"status": "failed", "error_message": error_message, "completed_at": now, "modified": now}
-    execution_updates["execution_time_seconds"] = (now - execution_instance.started_at).total_seconds()
-
-    return TaskExecution.objects.filter(
+    execution = TaskExecution.objects.filter(
         pk=execution_instance.pk,
         task_id=task_instance.pk if task_instance else execution_instance.task_id,
         status="running",
-    ).update(**execution_updates)
+    ).first()
+    if execution is None:
+        return 0
+    execution_updates = {
+        "status": "failed",
+        "error_message": error_message,
+        "completed_at": now,
+        "modified": now,
+        "execution_time_seconds": (now - execution.started_at).total_seconds(),
+    }
+    _save_lifecycle_updates(execution, execution_updates)
+    return 1
 
 
 def _log_dropped_writes(
@@ -279,7 +308,9 @@ def handle_task_error(
             # Lock even a terminal parent before touching its still-running attempt.
             # Read status/claim state only after any lock wait has finished.
             if task_instance or execution_instance:
-                _lock_task_row(task_instance.pk if task_instance else execution_instance.task_id)
+                task_pk = task_instance.pk if task_instance else execution_instance.task_id
+                _lock_task_row(task_pk)
+                _lock_execution_row(task_pk, execution_instance)
             if task_instance:
                 task_instance.refresh_from_db(fields=["status"])
             now = timezone.now()
@@ -367,6 +398,7 @@ def update_task_status(
                 execution_instance.pk,
             )
             return
+        _lock_execution_row(task_instance.pk, execution_instance)
         now = timezone.now()
         task_updates = {"status": status, "completed_at": now, "modified": now}
         if result_data is not None:
@@ -380,7 +412,10 @@ def update_task_status(
         task_filter = Task.objects.filter(pk=task_instance.pk, status="running")
         if execution_instance:
             task_filter = task_filter.filter(_live_claim(task_instance.pk, execution_instance))
-        task_updated = task_filter.update(**task_updates)
+        task = task_filter.first()
+        task_updated = int(task is not None)
+        if task is not None:
+            _save_lifecycle_updates(task, task_updates)
 
         # A cancelled task remains cancelled, while its still-running execution
         # can record the result the worker actually produced. A timed-out or
@@ -392,15 +427,18 @@ def update_task_status(
                 execution_updates["result_data"] = result_data
             if error_message or status == "completed":
                 execution_updates["error_message"] = error_message
-            execution_updates["execution_time_seconds"] = (now - execution_instance.started_at).total_seconds()
-            execution_updated = TaskExecution.objects.filter(
+            execution = TaskExecution.objects.filter(
                 pk=execution_instance.pk,
                 task_id=task_instance.pk,
                 status="running",
-            ).update(**execution_updates)
+            ).first()
+            if execution is not None:
+                execution_updates["execution_time_seconds"] = (now - execution.started_at).total_seconds()
+                _save_lifecycle_updates(execution, execution_updates)
+                execution_updated = 1
 
-    # A lifecycle row can be deleted underneath a live worker (history cleanup, or the
-    # system-admin DELETE on /tasks/executions/{id}/). Losing the claim is already logged
+    # A lifecycle row can be deleted underneath a live worker (task deletion or history
+    # cleanup). Losing the claim is already logged
     # as a dropped write; it must not turn a finished task into an unhandled exception.
     _refresh_if_present(task_instance)
     _refresh_if_present(execution_instance)

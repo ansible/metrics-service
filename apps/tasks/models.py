@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timedelta
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from apps.core.json_utils import json_size_bytes, to_jsonable
@@ -199,14 +199,14 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
         completed_at is set here because nothing else will: a worker finishing after
         cancellation no longer writes to the task, and cleanup selects on completed_at.
         """
-        now = timezone.now()
-        updated = Task.objects.filter(pk=self.pk, status__in=("pending", "running")).update(
-            status="cancelled",
-            completed_at=now,
-            modified=now,
-        )
-        if not updated:
-            return False
+        with transaction.atomic():
+            task = Task.objects.select_for_update().filter(pk=self.pk).first()
+            if task is None or task.status not in ("pending", "running"):
+                return False
+            now = timezone.now()
+            task.status = "cancelled"
+            task.completed_at = now
+            task.save(update_fields=["status", "completed_at", "modified"])
 
         self.status = "cancelled"
         self.completed_at = now
