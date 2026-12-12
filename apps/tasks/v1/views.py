@@ -724,9 +724,8 @@ class TaskExecutionViewSet(BaseViewSet):
     ViewSet for TaskExecution model to monitor task execution history.
 
     The mutation routes remain in the API v1 surface for compatibility with
-    older clients. They reject create/update requests because execution rows
-    are owned by the worker lifecycle. Deletion remains available to the
-    system-admin write path for sensitive-data removal.
+    older clients. They reject mutations because execution rows are owned by
+    the worker lifecycle. Task deletion and history cleanup still cascade.
     """
 
     queryset = TaskExecution.objects.select_related("task").all()
@@ -773,4 +772,12 @@ class TaskExecutionViewSet(BaseViewSet):
     @extend_schema(responses={200: TaskExecutionSerializer, 400: ErrorResponseSerializer})
     def partial_update(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
         """Keep the legacy partial-update route while rejecting execution mutation."""
+        return self._reject_lifecycle_mutation()
+
+    @extend_schema(
+        description="Execution history cannot be deleted through this endpoint.",
+        responses={204: None, 400: ErrorResponseSerializer},
+    )
+    def destroy(self, request: HttpRequest, *args: Any, **kwargs: Any) -> Response:
+        """Keep the legacy delete route while protecting worker claims."""
         return self._reject_lifecycle_mutation()

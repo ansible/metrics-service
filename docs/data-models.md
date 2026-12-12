@@ -70,8 +70,8 @@ Query helpers: `immediate_tasks()`, `scheduled_tasks()`, `recurring_tasks()`,
 One append-only row per execution attempt. A claim creates the row in
 `running` state; lifecycle code may finalize that row once, but a terminal
 outcome is never overwritten. API v1 retains the legacy write routes for
-schema compatibility, but create/update requests are rejected and deletion is
-reserved for the system-admin path.
+schema compatibility, but execution create, update and delete requests are
+rejected. Task deletion and history cleanup can still delete the execution.
 
 | Field | Purpose |
 |-------|---------|

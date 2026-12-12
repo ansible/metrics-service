@@ -10197,7 +10197,7 @@
             },
             "delete": {
                 "operationId": "tasks_executions_destroy",
-                "description": "ViewSet for TaskExecution model to monitor task execution history.\n\nThe mutation routes remain in the API v1 surface for compatibility with\nolder clients. They reject create/update requests because execution rows\nare owned by the worker lifecycle. Deletion remains available to the\nsystem-admin write path for sensitive-data removal.",
+                "description": "Execution history cannot be deleted through this endpoint.",
                 "parameters": [
                     {
                         "in": "path",
@@ -10223,6 +10223,16 @@
                 "responses": {
                     "204": {
                         "description": "No response body"
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ErrorResponse"
+                                }
+                            }
+                        },
+                        "description": ""
                     }
                 },
                 "x-ai-description": "Delete existing tasks execution"

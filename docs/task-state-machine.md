@@ -300,11 +300,8 @@ the mutable `Task` row and clears its current-attempt fields (`error_message`,
 `TaskExecution`; the next claim appends another execution row.
 Each execution starts as `running` and may be finalized once. A terminal
 execution is not overwritten. The API v1 write routes remain for schema
-compatibility, but create/update requests are rejected and deletion is
-reserved for the system-admin path.
-Deleting a running execution removes its claim: the worker cannot finalize the
-running Task, which will time out and may retry even if the work succeeded. Keep
-live execution records until they are terminal.
+compatibility, but create, update and delete requests are rejected. Deleting a
+Task and task-history cleanup can still remove its execution records.
 Shared timeout recovery only updates executions with `status="running"`.
 Only `_claim_task()` creates attempt records.
 Non-fatal collector-hook failures are logged and do not create synthetic attempts.

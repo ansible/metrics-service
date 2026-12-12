@@ -865,8 +865,8 @@ class TestTaskExecutionViewSet(APITestCase):
         execution.refresh_from_db()
         assert execution.status == "running"
 
-        assert self.client.delete(detail_url).status_code == status.HTTP_204_NO_CONTENT
-        assert not TaskExecution.objects.filter(pk=execution.pk).exists()
+        assert self.client.delete(detail_url).status_code == status.HTTP_400_BAD_REQUEST
+        assert TaskExecution.objects.filter(pk=execution.pk).exists()
 
 
 # =============================================================================
