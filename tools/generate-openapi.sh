@@ -5,8 +5,16 @@
 # different output for untyped path params and some DAB-provided endpoints.
 # This script regenerates both files and applies the patches needed to match CI.
 #
-# Usage (from repo root): bash tools/generate-openapi.sh
+# Usage (from repo root): bash tools/generate-openapi.sh [--skip-data-dictionary]
 set -euo pipefail
+
+GENERATE_DATA_DICTIONARY=true
+if [[ "${1:-}" == "--skip-data-dictionary" ]]; then
+    GENERATE_DATA_DICTIONARY=false
+elif [[ $# -gt 0 ]]; then
+    echo "Usage: bash tools/generate-openapi.sh [--skip-data-dictionary]" >&2
+    exit 2
+fi
 
 YAML_OUT="tools/openapi-schema/openapi.yaml"
 JSON_OUT="tools/openapi-schema/openapi.json"
@@ -228,9 +236,17 @@ yp.write_text(content)
 print("YAML patches done.")
 PYEOF
 
+if [[ "$GENERATE_DATA_DICTIONARY" == true ]]; then
+    echo "→ Generating Markdown analytics data dictionary..."
+    uv run --frozen python tools/generate_data_dictionary.py
+fi
+
 echo ""
 echo "Done. Review:"
 echo "  git diff $YAML_OUT"
 echo "  git diff $JSON_OUT"
+if [[ "$GENERATE_DATA_DICTIONARY" == true ]]; then
+    echo "  git diff docs/analytics-data-dictionary.md"
+fi
 echo ""
-echo "Commit both files if the diff looks correct."
+echo "Commit the generated files if the diff looks correct."

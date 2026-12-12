@@ -78,6 +78,22 @@ uv run poe unit-test
 .venv/bin/ruff format . && .venv/bin/ruff check . --fix
 ```
 
+### Generating OpenAPI and the analytics data dictionary
+
+```bash
+# Requires the database to be running; generates both committed OpenAPI files
+# and docs/analytics-data-dictionary.md.
+bash tools/generate-openapi.sh
+
+# Generate only the Markdown dictionary from the committed JSON schema.
+uv run --frozen python tools/generate_data_dictionary.py
+```
+
+The committed OpenAPI schema uses local `/api/v1/` paths. The generated
+dictionary uses the platform-mounted `/api/metrics/v1/` analytics paths. The
+platform health check is `/metrics/health/`, which maps to the service's
+`/health/` endpoint; it is not `/api/metrics/v1/health/`.
+
 ### Running Django Commands with Imports
 
 ```bash
