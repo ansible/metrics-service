@@ -94,6 +94,12 @@ dictionary uses the platform-mounted `/api/metrics/v1/` analytics paths. The
 platform health check is `/metrics/health/`, which maps to the service's
 `/health/` endpoint; it is not `/api/metrics/v1/health/`.
 
+The Markdown dictionary in `docs/analytics-data-dictionary.md` is owned by this
+repository and is generated directly from the committed OpenAPI JSON. Keep
+downstream documentation transforms outside this repository. When a
+metrics-utility collector changes, update the matching metrics-service payload
+schema and regenerate OpenAPI before regenerating the dictionary.
+
 ### Running Django Commands with Imports
 
 ```bash
