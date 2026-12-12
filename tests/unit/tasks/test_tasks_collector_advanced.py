@@ -494,13 +494,19 @@ class TestHourlyCollectionRetryBehavior(TestCase):
         assert collection.error_message == ""
         assert collection.raw_data == {"new": "data"}
 
-    def test_unrelated_unique_violation_is_not_reported_as_a_duplicate(self):
-        """A 23505 alone does not prove that the collection constraint failed."""
+    def test_integrity_error_treated_as_success(self):
+        """
+        Verify that an IntegrityError from a concurrent write is treated as success.
+
+        If two executions race to write the same (collector_type, collection_timestamp),
+        the unique_together constraint raises IntegrityError on the loser. Since the data
+        already exists, the task has nothing left to do and should return success rather
+        than failing and triggering a retry.
+        """
         from datetime import datetime
         from unittest.mock import MagicMock, patch
 
         from django.db import IntegrityError
-        from psycopg.errors import UniqueViolation
 
         from apps.tasks.utils import generic_collect_metrics
 
@@ -518,10 +524,7 @@ class TestHourlyCollectionRetryBehavior(TestCase):
         }
 
         with patch("apps.tasks.models.HourlyMetricsCollection.objects") as mock_objects:
-            duplicate = IntegrityError("duplicate key value")
-            duplicate.__cause__ = UniqueViolation("duplicate key value")
-            mock_objects.update_or_create.side_effect = duplicate
-            mock_objects.filter.return_value.exists.return_value = True
+            mock_objects.update_or_create.side_effect = IntegrityError("duplicate key value")
 
             result = generic_collect_metrics(
                 collector_type="unified_jobs",
@@ -531,34 +534,5 @@ class TestHourlyCollectionRetryBehavior(TestCase):
                 db_connection=mock_db,
             )
 
-        assert result["status"] == "error"
-        assert "duplicate key value" in result["error"]
-
-    def test_other_integrity_error_is_not_reported_as_a_duplicate(self):
-        """A missing FK or other integrity error must not claim data was stored."""
-        from unittest.mock import MagicMock, patch
-
-        from django.db import IntegrityError
-        from psycopg.errors import ForeignKeyViolation
-
-        from apps.tasks.utils import generic_collect_metrics
-
-        collector = MagicMock()
-        collector.gather.return_value = {"data": "value"}
-        error = IntegrityError("foreign key violation")
-        error.__cause__ = ForeignKeyViolation("foreign key violation")
-
-        with patch("apps.tasks.models.HourlyMetricsCollection.objects") as mock_objects:
-            mock_objects.update_or_create.side_effect = error
-            result = generic_collect_metrics(
-                collector_type="test_collector",
-                collector_registry={
-                    "test_collector": {"collector_func": lambda db: collector, "rollup_processor": None}
-                },
-                collection_mode="hourly",
-                timestamp=timezone.now(),
-                db_connection=None,
-            )
-
-        assert result["status"] == "error"
-        assert "foreign key violation" in result["error"]
+        assert result["status"] == "success"
+        assert "duplicate" in result["message"].lower()

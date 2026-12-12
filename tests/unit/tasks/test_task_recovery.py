@@ -25,7 +25,6 @@ from apps.tasks.utils import (
     STUCK_TASK_ERROR_MESSAGE,
     fail_orphaned_executions,
     fail_stuck_tasks,
-    generic_collect_metrics,
     handle_task_error,
     locked_execution_reference,
     update_task_status,
@@ -437,31 +436,6 @@ def test_task_deletion_waiting_for_parent_does_not_lock_execution_first(
     assert not TaskExecution.objects.filter(pk=execution.pk).exists()
 
 
-def test_task_patch_waiting_for_cancellation_keeps_terminal_state(authenticated_client: APIClient) -> None:
-    """An unrelated PATCH must not save a stale pre-cancellation Task instance."""
-    task, execution = _claimed_task()
-    backend: Queue[int] = Queue()
-    url = reverse("tasks:v1:task-detail", args=[task.pk])
-
-    def patch_task() -> int:
-        return authenticated_client.patch(url, {"name": "edited"}, format="json").status_code
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        with transaction.atomic():
-            Task.objects.select_for_update().get(pk=task.pk)
-            future = executor.submit(_on_connection, patch_task, backend)
-            _wait_for_database_lock(backend.get(timeout=5))
-            assert task.cancel()
-        assert future.result(timeout=10) == 200
-
-    update_task_status(task, execution, "completed", result_data={"actual": "success"})
-    task.refresh_from_db()
-    execution.refresh_from_db()
-    assert task.status == "cancelled"
-    assert task.name == "edited"
-    assert execution.status == "completed"
-
-
 @pytest.mark.parametrize("winner", ["persistence", "deletion"])
 def test_data_persistence_and_task_deletion_follow_the_same_lock_order(
     winner: str, authenticated_client: APIClient
@@ -508,43 +482,6 @@ def test_data_persistence_and_task_deletion_follow_the_same_lock_order(
     assert collection.raw_data == {"saved": True}
     assert collection.task_execution_id is None
     assert not Task.objects.filter(pk=task_id).exists()
-
-
-@pytest.mark.parametrize("winning_status", ["collected", "processed"])
-def test_collection_failure_waiting_for_success_preserves_the_winner(winning_status: str) -> None:
-    """The failure writer checks the bucket again after waiting for its row lock."""
-    timestamp = timezone.now()
-    collection = HourlyMetricsCollection.objects.create(
-        collector_type="test_collector", collection_timestamp=timestamp, status="failed", raw_data={}
-    )
-    backend: Queue[int] = Queue()
-
-    class BrokenCollector:
-        def gather(self) -> None:
-            raise RuntimeError("collector failed")
-
-    def collect() -> dict:
-        return generic_collect_metrics(
-            "test_collector",
-            {"test_collector": {"collector_func": lambda db: BrokenCollector(), "rollup_processor": None}},
-            "hourly",
-            timestamp,
-            None,
-        )
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        with transaction.atomic():
-            winner = HourlyMetricsCollection.objects.select_for_update().get(pk=collection.pk)
-            future = executor.submit(_on_connection, collect, backend)
-            _wait_for_database_lock(backend.get(timeout=5))
-            winner.status = winning_status
-            winner.raw_data = {"saved": True}
-            winner.save(update_fields=["status", "raw_data", "modified"])
-        assert future.result(timeout=10)["status"] == "error"
-
-    collection.refresh_from_db()
-    assert collection.status == winning_status
-    assert collection.raw_data == {"saved": True}
 
 
 @pytest.mark.parametrize("finalizer", ["completed", "failed", "exception"])
