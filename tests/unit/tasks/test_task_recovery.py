@@ -241,6 +241,31 @@ def test_task_deletion_waiting_for_parent_does_not_lock_execution_first(
     assert not TaskExecution.objects.filter(pk=execution.pk).exists()
 
 
+def test_task_patch_waiting_for_cancellation_keeps_terminal_state(authenticated_client: APIClient) -> None:
+    """An unrelated PATCH must not save a stale pre-cancellation Task instance."""
+    task, execution = _claimed_task()
+    backend: Queue[int] = Queue()
+    url = reverse("tasks:v1:task-detail", args=[task.pk])
+
+    def patch_task() -> int:
+        return authenticated_client.patch(url, {"name": "edited"}, format="json").status_code
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction.atomic():
+            Task.objects.select_for_update().get(pk=task.pk)
+            future = executor.submit(_on_connection, patch_task, backend)
+            _wait_for_database_lock(backend.get(timeout=5))
+            assert task.cancel()
+        assert future.result(timeout=10) == 200
+
+    update_task_status(task, execution, "completed", result_data={"actual": "success"})
+    task.refresh_from_db()
+    execution.refresh_from_db()
+    assert task.status == "cancelled"
+    assert task.name == "edited"
+    assert execution.status == "completed"
+
+
 @pytest.mark.parametrize("finalizer", ["completed", "failed", "exception"])
 def test_waiting_old_worker_cannot_finalize_a_new_claim(finalizer: str) -> None:
     """A claim predicate evaluated before a lock wait must be rechecked afterwards."""
