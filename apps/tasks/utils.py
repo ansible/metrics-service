@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 STUCK_TASK_ERROR_MESSAGE = "Task timed out — worker died before completion"
+LEGACY_PENDING_ERROR_MESSAGE = "Legacy pending execution timed out before a worker claim"
 
 
 def fail_stuck_tasks(
@@ -68,6 +69,49 @@ def fail_stuck_tasks(
     if cancelled_ids:
         logger.warning("Reconciled overdue executions for cancelled tasks: %s", cancelled_ids)
     return failed_ids
+
+
+def fail_orphaned_executions(task_queryset: QuerySet["Task"], now: datetime, timeout_seconds: int) -> list[int]:
+    """Close overdue execution rows blocking Tasks that are still pending.
+
+    Old dispatchers created pending rows before publication; older races could
+    also leave a running execution behind after a parent was retried. Under the
+    current lifecycle neither row claims a pending Task. Keep the Task pending
+    and let the ordinary submission scan rediscover it.
+    """
+    from .models import TaskExecution
+
+    cutoff = now - timedelta(seconds=timeout_seconds)
+    overdue = TaskExecution.objects.filter(status__in=("pending", "running"), started_at__lt=cutoff)
+
+    with transaction.atomic():
+        task_ids = list(
+            task_queryset.filter(status="pending", pk__in=overdue.values("task_id"))
+            .order_by("pk")
+            .select_for_update()
+            .values_list("pk", flat=True)
+        )
+        executions = list(
+            TaskExecution.objects.filter(task_id__in=task_ids, status__in=("pending", "running"), started_at__lt=cutoff)
+            .order_by("task_id", "pk")
+            .select_for_update()
+            .only("id", "task_id", "status", "started_at")
+        )
+        completed_at = timezone.now()
+        for execution in executions:
+            updates = {
+                "status": "failed",
+                "error_message": LEGACY_PENDING_ERROR_MESSAGE
+                if execution.status == "pending"
+                else STUCK_TASK_ERROR_MESSAGE,
+                "completed_at": completed_at,
+                "modified": completed_at,
+            }
+            if execution.status == "running":
+                updates["execution_time_seconds"] = (completed_at - execution.started_at).total_seconds()
+            _save_lifecycle_updates(execution, updates)
+
+    return sorted({execution.task_id for execution in executions})
 
 
 def _refresh_if_present(instance: Any) -> None:
@@ -153,9 +197,9 @@ def _live_claim(task_pk: int, execution_instance: Any) -> Exists:
     """
     Return a filter matching only while execution_instance is still the task's live claim.
 
-    The TaskExecution row *is* the claim identity, so the guard is a subquery
-    evaluated inside the same UPDATE statement. Nothing has to be mirrored
-    between Task and TaskExecution for the compare-and-set to stay correct.
+    The TaskExecution row *is* the claim identity. Callers hold the Task and
+    execution locks before evaluating this predicate and saving either row;
+    nothing has to be mirrored between the models for the guard to stay correct.
     """
     from .models import TaskExecution
 

@@ -316,13 +316,17 @@ class UnifiedTaskScheduler:
             logger.exception(f"Error in periodic database sync: {e}")
 
     def _fail_stuck_tasks(self):
-        """Fail overdue tasks and finalize overdue executions of cancelled parents."""
+        """Recover overdue Tasks and executions of cancelled or pending parents."""
         from .models import Task
-        from .utils import fail_stuck_tasks
+        from .utils import fail_orphaned_executions, fail_stuck_tasks
 
-        ids = fail_stuck_tasks(Task.objects.all(), timezone.now(), STUCK_TASK_TIMEOUT_SECONDS, include_cancelled=True)
+        now = timezone.now()
+        ids = fail_stuck_tasks(Task.objects.all(), now, STUCK_TASK_TIMEOUT_SECONDS, include_cancelled=True)
         if ids:
             logger.warning(f"Failed {len(ids)} stuck task(s): {ids}")
+        orphaned_ids = fail_orphaned_executions(Task.objects.all(), now, STUCK_TASK_TIMEOUT_SECONDS)
+        if orphaned_ids:
+            logger.warning("Recovered overdue execution records for pending tasks: %s", orphaned_ids)
 
     def _retry_failed_tasks(self):
         """Schedule retries for failed tasks that still have attempts remaining."""

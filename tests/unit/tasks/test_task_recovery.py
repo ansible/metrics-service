@@ -19,8 +19,11 @@ from rest_framework.test import APIClient
 from apps.analytics.v1.views import _fail_stale
 from apps.tasks.cron_scheduler import UnifiedTaskScheduler
 from apps.tasks.models import HourlyMetricsCollection, Task, TaskExecution
-from apps.tasks.tasks_system import _claim_task, execute_db_task
+from apps.tasks.tasks_system import _claim_task, execute_db_task, submit_task_to_dispatcher
 from apps.tasks.utils import (
+    LEGACY_PENDING_ERROR_MESSAGE,
+    STUCK_TASK_ERROR_MESSAGE,
+    fail_orphaned_executions,
     fail_stuck_tasks,
     generic_collect_metrics,
     handle_task_error,
@@ -139,6 +142,161 @@ def test_cancelled_pending_task_does_not_gain_an_execution() -> None:
     assert task.status == "cancelled"
     assert task.attempts == 0
     assert not task.executions.exists()
+
+
+@pytest.mark.parametrize("execution_status", ["pending", "running"])
+def test_overdue_execution_no_longer_blocks_pending_task(execution_status: str) -> None:
+    """Legacy or orphaned execution rows must not strand a pending Task forever."""
+    task = Task.objects.create(name="Legacy pending Task", function_name="hello_world", attempts=1)
+    execution = TaskExecution.objects.create(task=task, status=execution_status)
+    old = timezone.now() - timedelta(seconds=settings.TASK_TIMEOUT + 10)
+    TaskExecution.objects.filter(pk=execution.pk).update(started_at=old)
+
+    with (
+        patch("apps.tasks.dispatcherd_config.ensure_dispatcherd_configured"),
+        patch("dispatcherd.publish.submit_task") as publish,
+    ):
+        submit_task_to_dispatcher(task)
+        publish.assert_not_called()
+        UnifiedTaskScheduler()._fail_stuck_tasks()
+        submit_task_to_dispatcher(task)
+        publish.assert_called_once()
+
+    task.refresh_from_db()
+    execution.refresh_from_db()
+    assert task.status == "pending"
+    assert task.attempts == 1
+    assert execution.status == "failed"
+    assert execution.completed_at is not None
+    assert execution.error_message == (
+        LEGACY_PENDING_ERROR_MESSAGE if execution_status == "pending" else STUCK_TASK_ERROR_MESSAGE
+    )
+    assert execution.activity_stream_entries.filter(operation="update").count() == 1
+
+    # A legacy queued message and a new submission may both arrive. The
+    # Task claim still admits only one worker and never reuses the old row.
+    claimed, current_execution = _claim_task(task.pk)
+    assert claimed.status == "running"
+    assert current_execution.pk != execution.pk
+    assert _claim_task(task.pk) == (None, None)
+
+
+def test_periodic_sync_recovers_and_resubmits_legacy_pending_task() -> None:
+    """The normal scheduler tick closes the old row before rediscovering work."""
+    task = Task.objects.create(name="Legacy scheduler recovery", function_name="hello_world")
+    execution = TaskExecution.objects.create(task=task, status="pending")
+    TaskExecution.objects.filter(pk=execution.pk).update(
+        started_at=timezone.now() - timedelta(seconds=settings.TASK_TIMEOUT + 10)
+    )
+    scheduler = UnifiedTaskScheduler()
+
+    with (
+        patch.object(scheduler, "_check_db_readiness_and_log", return_value=True),
+        patch.object(scheduler, "_cleanup_stale_advisory_locks"),
+        patch("apps.tasks.dispatcherd_config.ensure_dispatcherd_configured"),
+        patch("dispatcherd.publish.submit_task") as publish,
+    ):
+        scheduler._periodic_database_sync()
+
+    execution.refresh_from_db()
+    task.refresh_from_db()
+    assert execution.status == "failed"
+    assert task.status == "pending"
+    assert publish.call_count == 1
+    assert publish.call_args.kwargs["kwargs"] == {"task_id": task.pk}
+
+
+@pytest.mark.parametrize(
+    ("task_status", "execution_status", "overdue", "should_fail"),
+    [
+        ("pending", "pending", True, True),
+        ("pending", "running", True, True),
+        ("pending", "pending", False, False),
+        ("pending", "running", False, False),
+        ("pending", "completed", True, False),
+        ("pending", "failed", True, False),
+        ("running", "pending", True, False),
+        ("running", "running", True, False),
+        ("cancelled", "pending", True, False),
+        ("cancelled", "running", True, False),
+        ("failed", "pending", True, False),
+        ("completed", "pending", True, False),
+    ],
+)
+def test_orphan_recovery_only_closes_expired_active_rows_of_pending_tasks(
+    task_status: str, execution_status: str, overdue: bool, should_fail: bool
+) -> None:
+    """Fresh, terminal, and non-pending-parent rows are outside this recovery path."""
+    task = Task.objects.create(name="Orphan recovery boundary", function_name="hello_world", status=task_status)
+    execution = TaskExecution.objects.create(task=task, status=execution_status)
+    now = timezone.now()
+    started = now - timedelta(seconds=settings.TASK_TIMEOUT + 10) if overdue else now
+    TaskExecution.objects.filter(pk=execution.pk).update(started_at=started)
+
+    recovered = fail_orphaned_executions(Task.objects.filter(pk=task.pk), now, settings.TASK_TIMEOUT)
+
+    task.refresh_from_db()
+    execution.refresh_from_db()
+    assert recovered == ([task.pk] if should_fail else [])
+    assert task.status == task_status
+    assert task.attempts == 0
+    assert execution.status == ("failed" if should_fail else execution_status)
+    assert (execution.completed_at is not None) == should_fail
+
+
+def test_orphan_recovery_does_not_release_a_fresh_execution_guard() -> None:
+    """A stale placeholder must not cause a newer active row to be bypassed."""
+    task = Task.objects.create(name="Mixed execution ages", function_name="hello_world")
+    stale = TaskExecution.objects.create(task=task, status="pending")
+    fresh = TaskExecution.objects.create(task=task, status="running")
+    now = timezone.now()
+    TaskExecution.objects.filter(pk=stale.pk).update(started_at=now - timedelta(seconds=settings.TASK_TIMEOUT + 10))
+
+    assert fail_orphaned_executions(Task.objects.filter(pk=task.pk), now, settings.TASK_TIMEOUT) == [task.pk]
+    stale.refresh_from_db()
+    fresh.refresh_from_db()
+    assert stale.status == "failed"
+    assert fresh.status == "running"
+
+    with (
+        patch("apps.tasks.dispatcherd_config.ensure_dispatcherd_configured"),
+        patch("dispatcherd.publish.submit_task") as publish,
+    ):
+        submit_task_to_dispatcher(task)
+        publish.assert_not_called()
+
+
+@pytest.mark.parametrize("winner", ["worker", "recovery"])
+def test_orphan_recovery_and_worker_claim_serialize_on_the_parent(winner: str) -> None:
+    """Do not close a legacy row after a waiting Task becomes a live claim."""
+    task = Task.objects.create(name="Legacy claim race", function_name="hello_world")
+    execution = TaskExecution.objects.create(task=task, status="pending")
+    old = timezone.now() - timedelta(seconds=settings.TASK_TIMEOUT + 10)
+    TaskExecution.objects.filter(pk=execution.pk).update(started_at=old)
+    backend: Queue[int] = Queue()
+
+    def recover() -> list[int]:
+        return fail_orphaned_executions(Task.objects.filter(pk=task.pk), timezone.now(), settings.TASK_TIMEOUT)
+
+    def claim() -> tuple[Task, TaskExecution]:
+        return _claim_task(task.pk)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction.atomic():
+            Task.objects.select_for_update().get(pk=task.pk)
+            future = executor.submit(_on_connection, recover if winner == "worker" else claim, backend)
+            _wait_for_database_lock(backend.get(timeout=5))
+            first = claim() if winner == "worker" else recover()
+        second = future.result(timeout=10)
+
+    claimed, new_execution = first if winner == "worker" else second
+    recovered = second if winner == "worker" else first
+    execution.refresh_from_db()
+    claimed.refresh_from_db()
+    new_execution.refresh_from_db()
+    assert claimed.status == new_execution.status == "running"
+    assert recovered == ([] if winner == "worker" else [task.pk])
+    assert execution.status == ("pending" if winner == "worker" else "failed")
 
 
 def test_cancellation_records_an_activity_stream_update() -> None:

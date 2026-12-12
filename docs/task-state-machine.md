@@ -177,7 +177,11 @@ children. The periodic sync handles the persisted state as follows:
   `immediate_tasks()` re-submission scan, **not** the retry path. A `pending`
   task that isn't tracked in `_db_task_jobs` is simply re-submitted. The same
   applies to **past-due scheduled** tasks until a worker claims them (see
-  [apscheduler.md](apscheduler.md)).
+  [apscheduler.md](apscheduler.md)). A legacy `pending` execution, or an orphaned
+  `running` execution on a pending Task, blocks submission until it exceeds
+  `TASK_TIMEOUT`. Recovery then fails that execution, leaves the Task pending and
+  lets the normal submission scan proceed. Fresh executions remain protected. If
+  an old message arrives later, current workers still atomically claim the Task.
 - **Stuck `running`** (worker died) → `_fail_stuck_tasks()` moves it to `failed`,
   then `_retry_failed_tasks()` may requeue it in the same sync if attempts remain.
   Execution waits for the configured backoff.
@@ -306,8 +310,9 @@ Shared timeout recovery only updates executions with `status="running"`.
 Only `_claim_task()` creates attempt records.
 Non-fatal collector-hook failures are logged and do not create synthetic attempts.
 New attempts start as `running`; the submission guard still recognizes legacy
-`pending` execution rows that may remain after an upgrade. This is compatibility
-handling, not a new pending-attempt phase.
+`pending` execution rows that may remain after an upgrade. Overdue rows blocking
+a pending Task are closed by periodic recovery; this is compatibility handling,
+not a new pending-attempt phase.
 
 The paired states below describe one claimed attempt, not additional database
 status values. Cancellation terminates the Task's lifecycle without pretending

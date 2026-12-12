@@ -309,15 +309,15 @@ def submit_task_to_dispatcher(task: Any) -> None:
     Raises on failure so callers can decide error policy.
     The task's status is never modified here.
     Submission is skipped when a pending or running execution already exists
-    for the task, including legacy pending execution rows.
+    for the task. Periodic recovery closes overdue orphaned rows for pending
+    tasks, including legacy pending executions.
 
     Args:
         task: The task to submit
     """
     from .models import TaskExecution
 
-    # Guard against duplicate submissions. Legacy pending executions can survive
-    # upgrades even though new claims are created directly as running.
+    # Guard against duplicate submissions, including fresh legacy pending rows.
     if TaskExecution.objects.filter(task=task, status__in=["pending", "running"]).exists():
         logger.warning(f"Task {task.name} (ID: {task.id}) already has a pending or running execution, skipping")
         return
