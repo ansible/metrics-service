@@ -176,9 +176,55 @@ def component_fields(name: str, components: dict[str, Any]) -> list[FieldRow]:
     return flatten_fields(components[name], components)
 
 
-def discovery_collectors(spec: dict[str, Any]) -> list[dict[str, Any]]:
+def analytics_path(spec: dict[str, Any], suffix: str, method: str) -> str:
+    """Find one analytics operation by its stable path suffix."""
+    matches = [path for path, path_item in spec["paths"].items() if path.endswith(suffix) and method in path_item]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one {method.upper()} analytics path ending in {suffix!r}, found {matches}")
+    return matches[0]
+
+
+def schema_ref_name(schema: dict[str, Any], context: str) -> str:
+    """Return a component name from a direct local OpenAPI reference."""
+    reference = schema.get("$ref")
+    if not reference:
+        raise ValueError(f"Expected a local schema reference for {context}")
+    return reference.rsplit("/", 1)[-1]
+
+
+def operation_schema_name(
+    spec: dict[str, Any],
+    path: str,
+    method: str,
+    location: str,
+    status: str | None = None,
+) -> str:
+    """Find the component referenced by an operation request or response."""
+    operation = spec["paths"][path][method]
+    if location == "request":
+        schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    else:
+        response = operation["responses"][status or "200"]
+        schema = response["content"]["application/json"]["schema"]
+    return schema_ref_name(schema, f"{method.upper()} {path} {location}")
+
+
+def discovery_component_name(components: dict[str, Any], root_name: str) -> str:
+    """Find the collector item component used by the discovery response."""
+    collectors = components[root_name]["properties"]["collectors"]
+    return schema_ref_name(collectors["items"], f"{root_name}.collectors")
+
+
+def payload_union_name(components: dict[str, Any], page_name: str) -> str:
+    """Find the polymorphic envelope component used by a paginated response."""
+    results = components[page_name]["properties"]["results"]
+    return schema_ref_name(results["items"], f"{page_name}.results")
+
+
+def discovery_collectors(spec: dict[str, Any], root_path: str | None = None) -> list[dict[str, Any]]:
     """Read enabled collector metadata from the OpenAPI discovery example."""
-    response = spec["paths"]["/api/v1/analytics/"]["get"]["responses"]["200"]
+    root_path = root_path or analytics_path(spec, "/analytics/", "get")
+    response = spec["paths"][root_path]["get"]["responses"]["200"]
     examples = response["content"]["application/json"]["examples"]
     example = next(iter(examples.values()))["value"]
     collectors = example["collectors"]
@@ -187,9 +233,9 @@ def discovery_collectors(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return collectors
 
 
-def envelope_schema(collector: str, components: dict[str, Any]) -> dict[str, Any]:
+def envelope_schema(collector: str, components: dict[str, Any], payload_union: str) -> dict[str, Any]:
     """Return the envelope schema mapped to a public collector name."""
-    mapping = components["AnalyticsPayloadByCollector"]["discriminator"]["mapping"]
+    mapping = components[payload_union]["discriminator"]["mapping"]
     try:
         reference = mapping[collector]
     except KeyError as exc:
@@ -197,9 +243,9 @@ def envelope_schema(collector: str, components: dict[str, Any]) -> dict[str, Any
     return resolve({"$ref": reference}, components)
 
 
-def envelope_rows(collectors: list[dict[str, Any]], components: dict[str, Any]) -> list[FieldRow]:
+def envelope_rows(collectors: list[dict[str, Any]], components: dict[str, Any], payload_union: str) -> list[FieldRow]:
     """Return the shared collection-envelope fields from all collector wrappers."""
-    wrappers = [envelope_schema(collector["name"], components) for collector in collectors]
+    wrappers = [envelope_schema(collector["name"], components, payload_union) for collector in collectors]
     first = wrappers[0]
     properties = first["properties"]
     required_fields = set(first.get("required", []))
@@ -244,10 +290,10 @@ def envelope_rows(collectors: list[dict[str, Any]], components: dict[str, Any]) 
     return rows
 
 
-def collector_section(collector: dict[str, Any], components: dict[str, Any]) -> str:
+def collector_section(collector: dict[str, Any], components: dict[str, Any], payload_union: str) -> str:
     """Render metadata and payload fields for one collector."""
     name = collector["name"]
-    wrapper = envelope_schema(name, components)
+    wrapper = envelope_schema(name, components, payload_union)
     payload = resolve(wrapper["properties"]["payload"], components)
     shape = collector["payload_shape"]
     key_field = collector.get("key_field")
@@ -281,7 +327,17 @@ def source_label(source: Path) -> str:
 def generate(spec: dict[str, Any], source: Path) -> str:
     """Generate the complete Markdown data dictionary."""
     components = spec["components"]["schemas"]
-    collectors = discovery_collectors(spec)
+    root_path = analytics_path(spec, "/analytics/", "get")
+    rows_path = analytics_path(spec, "/analytics/{collector}/", "get")
+    collect_path = analytics_path(spec, "/analytics/{collector}/collect/", "post")
+    root_name = operation_schema_name(spec, root_path, "get", "response")
+    page_name = operation_schema_name(spec, rows_path, "get", "response")
+    request_name = operation_schema_name(spec, collect_path, "post", "request")
+    response_name = operation_schema_name(spec, collect_path, "post", "response", "200")
+    conflict_name = operation_schema_name(spec, collect_path, "post", "response", "409")
+    discovery_name = discovery_component_name(components, root_name)
+    payload_union = payload_union_name(components, page_name)
+    collectors = discovery_collectors(spec, root_path)
     source_path = source_label(source)
     lines = [
         "<!--",
@@ -322,7 +378,7 @@ def generate(spec: dict[str, Any], source: Path) -> str:
         "The `key_field` value is null for arrays and fixed-key objects; for keyed objects it "
         "identifies what the top-level object keys represent.",
         "",
-        render_table(component_fields("CollectorDiscovery", components)),
+        render_table(component_fields(discovery_name, components)),
         "",
         "## Shared collection response",
         "",
@@ -331,11 +387,11 @@ def generate(spec: dict[str, Any], source: Path) -> str:
         "has the following shared envelope fields; collector-specific `payload` fields are "
         "documented below.",
         "",
-        render_table(component_fields("PaginatedAnalyticsPayloadList", components)),
+        render_table(component_fields(page_name, components)),
         "",
         "### Collection envelope fields",
         "",
-        render_table(envelope_rows(collectors, components)),
+        render_table(envelope_rows(collectors, components, payload_union)),
         "",
         "`since` and `until` describe the collection window, not when the collection ran. Use "
         "`started_at` and `finished_at` for collection execution timing. The envelope `id` "
@@ -347,17 +403,17 @@ def generate(spec: dict[str, Any], source: Path) -> str:
         "`since` and `until` bounds. Omitted bounds use the mode-specific default; snapshot "
         "collectors reject bounds.",
         "",
-        render_table(component_fields("AnalyticsCollectRequestRequest", components)),
+        render_table(component_fields(request_name, components)),
         "",
         "The `200` and `202` response bodies have the same fields. The status indicates whether "
         "the resolved task is already completed (`200`) or work is created, requeued, or still "
         "in flight (`202`).",
         "",
-        render_table(component_fields("AnalyticsCollectResponse", components)),
+        render_table(component_fields(response_name, components)),
         "",
         "A `409` response means another pending or running task covers a different window for the same collector:",
         "",
-        render_table(component_fields("AnalyticsCollectConflict", components)),
+        render_table(component_fields(conflict_name, components)),
         "",
         "## Collector payloads",
         "",
@@ -373,7 +429,7 @@ def generate(spec: dict[str, Any], source: Path) -> str:
             [
                 f"### `{collector['name']}`",
                 "",
-                collector_section(collector, components),
+                collector_section(collector, components, payload_union),
                 "",
             ]
         )
