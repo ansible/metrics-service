@@ -190,6 +190,11 @@ UNIFIED_JOBS_DASHBOARD = PayloadSchema(
         ),
         _field("label_ids", "string", "Comma-separated label IDs."),
         _field("num_hosts", "integer", "Number of job host summaries recorded for the job."),
+        _field(
+            "organization_ansible_id",
+            "string",
+            "DAB registry UUID for the job's organization; null if the organization cannot be resolved.",
+        ),
     ),
 )
 
