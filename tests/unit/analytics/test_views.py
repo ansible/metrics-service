@@ -1,13 +1,14 @@
 """Tests for the read-only analytics API."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.analytics.models import AnalyticsPayload, APIUsageCounter
-from apps.analytics.v1.views import _fail_stale
+from apps.analytics.v1.views import _fail_stale, live_collector_tasks
 from apps.tasks.models import Task, TaskExecution
 
 pytestmark = [pytest.mark.unit, pytest.mark.django_db]
@@ -97,6 +98,40 @@ def test_root_browsable_response_links_collector_urls(authenticated_client):
     assert "collect_url" in response.text
 
 
+@pytest.mark.parametrize(
+    "path",
+    (
+        f"{ROOT}{CONFIG}/",
+        f"{ROOT}{CONFIG}",
+        f"{ROOT}controller/config/",
+        f"{ROOT}controller/config",
+    ),
+)
+def test_rows_accept_dotted_and_slash_separated_collector_urls(authenticated_client, path):
+    _row(CONFIG, None, None, {"v": 1})
+
+    response = authenticated_client.get(path)
+
+    assert response.status_code == 200
+    assert response.json()["results"][0]["collector"] == CONFIG
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        f"{ROOT}{CONFIG}/collect/",
+        f"{ROOT}{CONFIG}/collect",
+        f"{ROOT}controller/config/collect/",
+        f"{ROOT}controller/config/collect",
+    ),
+)
+def test_collect_accepts_dotted_and_slash_separated_collector_urls(authenticated_client, path):
+    response = authenticated_client.post(path, {}, format="json")
+
+    assert response.status_code == 202
+    assert response.json()["task_data"] == {"collector": CONFIG}
+
+
 def test_openapi_associates_every_enabled_collector_with_a_payload_schema():
     from drf_spectacular.generators import SchemaGenerator
 
@@ -118,6 +153,60 @@ def test_openapi_associates_every_enabled_collector_with_a_payload_schema():
         if entry.payload_schema.kind == "array"
     )
     assert {parameter["name"] for parameter in operation["parameters"]} >= {"page", "page_size", "since", "until"}
+
+
+def test_openapi_omits_withheld_columns_from_collector_components():
+    """A column the API withholds must not be advertised by the component documenting it."""
+    from drf_spectacular.generators import SchemaGenerator
+
+    from apps.analytics.registry import enabled_collectors
+
+    components = SchemaGenerator().get_schema(request=None, public=True)["components"]["schemas"]
+    withholding = [entry for entry in enabled_collectors().values() if entry.exclude_columns]
+    assert withholding, "no collector withholds a column; this test would pass vacuously"
+
+    for entry in withholding:
+        # Only array payloads withhold anything today, and the other shapes name their record
+        # component differently - revisit this lookup if that changes.
+        assert entry.payload_shape == "array", entry.name
+        declared = set(components[entry.payload_schema.name]["properties"])
+        assert declared.isdisjoint(entry.exclude_columns), entry.name
+        # The schema still describes the collector's real output; only the component hides it.
+        assert set(entry.exclude_columns) <= {field.name for field in entry.payload_schema.item_fields}
+
+
+@pytest.mark.parametrize("shape", ("array", "object", "keyed_object"))
+def test_payload_field_omits_excluded_columns_at_record_level(shape):
+    """Serializer exclusions follow the record location for every supported payload shape."""
+    from apps.analytics.payload_schemas import PayloadField, PayloadSchema
+    from apps.analytics.v1.serializers import _payload_field
+
+    fields = (
+        PayloadField("visible", "string"),
+        PayloadField("withheld", "string"),
+    )
+    if shape == "array":
+        schema = PayloadSchema("SyntheticArrayPayload", "array", "array", item_fields=fields)
+        record_fields = schema.item_fields
+    elif shape == "object":
+        schema = PayloadSchema("SyntheticObjectPayload", "object", "object", fields=fields)
+        record_fields = schema.fields
+    else:
+        record = PayloadField("SyntheticRecord", "object", fields=fields)
+        schema = PayloadSchema(
+            "SyntheticKeyedPayload",
+            "object",
+            "keyed object",
+            additional_properties=record,
+            key_field="id",
+        )
+        record_fields = schema.additional_properties.fields
+
+    payload_field = _payload_field(schema, ("withheld",))
+    record_serializer = payload_field.child if shape != "object" else payload_field
+
+    assert set(record_serializer.fields) == {"visible"}
+    assert {field.name for field in record_fields} == {"visible", "withheld"}
 
 
 def test_rows_browsable_response_shows_field_description(authenticated_client):
@@ -546,6 +635,43 @@ def test_collect_does_not_requeue_a_failed_window_while_another_is_in_flight(aut
     assert retry.status_code == 409
     assert retry.json()["task_id"] == live.json()["task_id"]
     assert Task.objects.get(pk=failed.json()["task_id"]).status == "failed"
+
+
+def test_requeue_path_uses_the_backend_aware_lookup(authenticated_client):
+    """Requeueing a failed window must use the same lookup as a new window.
+
+    The failure this replaces: ``_settle`` ran the containment lookup before
+    retrying, so on SQL Server every retry of a failed on-demand collection
+    raised ``NotSupportedError`` -> HTTP 500, even with nothing else in flight.
+
+    A PostgreSQL test cannot reproduce that compile error (the statement
+    compiles here), so this asserts the call site delegates to the helper with
+    the requeued task excluded. The helper's SQL Server compilation is covered
+    in ``test_blocking_task_mssql.py``.
+    """
+    failed = _collect(
+        authenticated_client,
+        UNIFIED,
+        {"since": "2026-08-17T10:00:00Z", "until": "2026-08-17T11:00:00Z"},
+    )
+    failed_pk = failed.json()["task_id"]
+    Task.objects.filter(pk=failed_pk).update(status="failed")
+    live = _collect(
+        authenticated_client,
+        UNIFIED,
+        {"since": "2026-08-17T11:00:00Z", "until": "2026-08-17T12:00:00Z"},
+    )
+
+    with patch("apps.analytics.v1.views.live_collector_tasks", wraps=live_collector_tasks) as lookup:
+        retry = _collect(
+            authenticated_client,
+            UNIFIED,
+            {"since": "2026-08-17T10:00:00Z", "until": "2026-08-17T11:00:00Z"},
+        )
+
+    assert retry.status_code == 409
+    assert retry.json()["task_id"] == live.json()["task_id"]
+    assert lookup.call_args.kwargs["exclude_pk"] == failed_pk
 
 
 def test_collect_reuses_completed_window_while_another_is_in_flight(authenticated_client):

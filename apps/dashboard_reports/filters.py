@@ -30,7 +30,8 @@ from rest_framework.views import APIView
 
 from apps.dashboard_reports.awx_queries import fetch_ids_matching_search
 from apps.dashboard_reports.job_definition import dashboard_visibility_filter
-from apps.dashboard_reports.models import JobData, label_ids_to_job_data_ids
+from apps.dashboard_reports.models import JOB_DATA_ID_COLUMNS, AnyArray, JobData, label_ids_to_job_data_ids
+from apps.dashboard_reports.read_scope import ReadScopeKind, allowed_organization_ids_for_request, request_read_scope
 from apps.tasks.utils import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -225,12 +226,8 @@ def apply_or_filters(request: Request, queryset: QuerySet[JobData]) -> QuerySet[
     for field, values in or_options.items():
         if field == "label":
             q |= models.Q(id__in=label_ids_to_job_data_ids(values))
-        elif field == "organization":
-            q |= models.Q(organization_id__in=values)
-        elif field == "template":
-            q |= models.Q(template_id__in=values)
-        elif field == "project":
-            q |= models.Q(project_id__in=values)
+        else:
+            q |= models.Q(AnyArray(models.F(JOB_DATA_ID_COLUMNS[field]), values))
 
     return queryset.filter(q)
 
@@ -303,15 +300,24 @@ def _resolve_field_selection(
     search_<field> term, then apply the same exclusions. Without any positive parameter (no IDs, no
     search terms) there is no positive filter, as before. Search terms (already collected and validated
     by _search_terms) are resolved against AWX, through the connection returned by awx_connection
-    (only called when there are search terms).
+    (only called when there are search terms). Matches are restricted to the caller's read scope.
     """
     params = get_report_params(request)
+    scope = request_read_scope(request)
 
     def matches(terms: list[str]) -> set[int]:
         if not terms:
             return set()
+        if scope.kind is ReadScopeKind.NONE:
+            return set()
         try:
-            return fetch_ids_matching_search(field, terms, db_connection=awx_connection())
+            connection = awx_connection()
+            if scope.kind is ReadScopeKind.GLOBAL:
+                return fetch_ids_matching_search(field, terms, db_connection=connection)
+            allowed_ids = allowed_organization_ids_for_request(request, connection)
+            return fetch_ids_matching_search(
+                field, terms, db_connection=connection, allowed_organization_ids=allowed_ids
+            )
         except (DjangoDatabaseError, psycopg.Error) as exc:
             # Only database errors mean AWX is unavailable; anything else is a bug and stays a 500.
             logger.exception(f"Error resolving {field} search terms against the AWX database")
