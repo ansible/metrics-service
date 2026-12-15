@@ -1,0 +1,48 @@
+name: Request SonarCloud scan by label
+
+on:
+  pull_request_target:
+    types: [labeled]
+    branches: [devel]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: >-
+      github.event.label.name == 'run-sonar' && github.event.sender.type == 'User' &&
+      (github.event.pull_request.head.repo.id != github.event.pull_request.base.repo.id ||
+       github.event.pull_request.user.login == 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # Look up Pytest and dispatch the upstream scan.
+    steps:
+      # Metadata only: never check out or execute PR code in this workflow.
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const { sender, pull_request: pr } = context.payload;
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo, username: sender.login,
+            });
+            if (!['admin', 'maintain', 'write'].includes(data.permission)) {
+              throw new Error('Only a maintainer with write access can authorize a Sonar scan.');
+            }
+
+            // Use the label event's SHA, never a newer head. The dispatched
+            // workflow rechecks that it is still the head of an open PR.
+            const { sha, ref, repo } = pr.head;
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              ...context.repo, workflow_id: 'pytest.yml', event: 'pull_request',
+              head_sha: sha, branch: ref, status: 'success',
+            });
+            const run = runs.find(r => r.head_repository?.id === repo.id &&
+              r.head_branch === ref && r.head_sha === sha);
+            if (!run) {
+              throw new Error('No passing Pytest run for this head. Remove and reapply run-sonar after Pytest passes.');
+            }
+            await github.rest.actions.createWorkflowDispatch({
+              ...context.repo, workflow_id: 'sonar_checks.yml', ref: 'devel',
+              inputs: { pytest_run_id: String(run.id), reviewed_sha: sha },
+            });
+            core.info(`Requested Sonar scan for PR #${pr.number} at ${sha} (Pytest ${run.id}).`);

@@ -12,6 +12,7 @@ from django.test import TestCase, override_settings
 
 from apps.tasks.task_groups import (
     ANONYMIZATION_GROUP,
+    DASHBOARD_COLLECTION_GROUP,
     INDIRECT_NODE_COLLECTION_GROUP,
     METRICS_COLLECTION_GROUP,
     SYSTEM_TASKS_GROUP,
@@ -437,3 +438,60 @@ class TestTaskGroupIntegration(TestCase):
 
         # Only this must be absent when flag is disabled
         assert "daily_anonymize" not in task_ids
+
+
+_SQL_SERVER_DATABASES = {"default": {"ENGINE": "ansible_base.backends.mssql"}}
+_POSTGRES_DATABASES = {"default": {"ENGINE": "django.db.backends.postgresql"}}
+
+
+@pytest.mark.unit
+class TestSqlServerRegistration:
+    """The daily reconciliation schedule must not be registered on Microsoft SQL Server (Technology Preview)."""
+
+    def test_reconcile_task_is_registered_on_postgresql_as_before(self):
+        """init-system-tasks registers the reconciliation schedule unchanged on PostgreSQL."""
+        with override_settings(DATABASES=_POSTGRES_DATABASES):
+            config = get_all_tasks_for_init()["daily_reconcile_dashboard_data"]
+
+        assert config["function"] == "daily_reconcile_dashboard_data"
+        assert config["cron"] == "0 3 * * *"
+        assert config["args"] == {"retry_delay_seconds": 1800}
+        assert config["max_attempts"] == 6
+        assert config["feature_flag"] == "DASHBOARD_COLLECTION"
+        assert config["group"] == "dashboard_collection"
+        assert config["enabled"] is True
+
+    def test_reconcile_task_is_not_registered_on_sql_server(self):
+        with override_settings(DATABASES=_SQL_SERVER_DATABASES):
+            all_tasks = get_all_tasks_for_init()
+
+        assert "daily_reconcile_dashboard_data" not in all_tasks
+        # Only the reconciliation schedule is gated; the rest of the dashboard group is unaffected.
+        assert "initial_dashboard_collection" in all_tasks
+        assert "cleanup_dashboard_reports_old_data" in all_tasks
+        assert "cleanup_dashboard_telemetry" in all_tasks
+
+    def test_reconcile_task_is_hidden_from_enabled_tasks_on_sql_server(self):
+        with (
+            override_settings(DATABASES=_SQL_SERVER_DATABASES),
+            patch("apps.tasks.task_groups.get_feature_enabled_from_db", return_value=True),
+        ):
+            task_ids = [task["task_id"] for task in DASHBOARD_COLLECTION_GROUP.get_enabled_tasks()]
+
+        assert "daily_reconcile_dashboard_data" not in task_ids
+        assert "cleanup_dashboard_reports_old_data" in task_ids
+
+    def test_postgres_only_flag_gates_tasks_per_configured_engine(self):
+        group = TaskGroup(
+            name="postgres_group",
+            description="",
+            tasks=[
+                {"task_id": "a", "function": "f", "cron": "0 3 * * *", "postgres_only": True},
+                {"task_id": "b", "function": "f", "cron": "0 4 * * *"},
+            ],
+        )
+
+        with override_settings(DATABASES=_POSTGRES_DATABASES):
+            assert [task["task_id"] for task in group.get_enabled_tasks()] == ["a", "b"]
+        with override_settings(DATABASES=_SQL_SERVER_DATABASES):
+            assert [task["task_id"] for task in group.get_enabled_tasks()] == ["b"]

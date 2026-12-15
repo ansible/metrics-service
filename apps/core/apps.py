@@ -80,4 +80,4 @@ class CoreConfig(AppConfig):
                 "externally_managed": resource_config.externally_managed,
             },
         )
-        permission_registry.create_managed_roles(apps)
+        permission_registry.create_managed_roles(apps, update_perms=True)

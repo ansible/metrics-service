@@ -4,6 +4,8 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from django.db import connections
+
 from .utils import get_db_connection
 
 DEFAULT_RETENTION_DAYS = 90
@@ -24,6 +26,10 @@ LEFT JOIN main_schedule s
     ON s.unified_job_template_id = ujt.id
 WHERE sjt.job_type = 'cleanup_jobs'
 """
+
+MSSQL_RETENTION_SETTINGS_QUERY = RETENTION_SETTINGS_QUERY.replace(
+    "s.extra_data::jsonb ->> 'days'", "JSON_VALUE(s.extra_data, '$.days')"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +92,11 @@ def resolve_retention_days(retention_data: list[dict[str, Any]]) -> int | None:
     return _select_retention_schedule(active)["retention_days"] if active else None
 
 
-def _fetch_retention_settings(db_connection) -> list[dict[str, Any]]:
+def _fetch_retention_settings(db_connection, *, vendor: str = "postgresql") -> list[dict[str, Any]]:
     """Fetch raw Controller cleanup schedule rows without casting ``days`` in SQL."""
     with db_connection.cursor() as cursor:
-        cursor.execute(RETENTION_SETTINGS_QUERY)
+        query = MSSQL_RETENTION_SETTINGS_QUERY if vendor == "microsoft" else RETENTION_SETTINGS_QUERY
+        cursor.execute(query)
         columns = [column[0] for column in cursor.description]
         return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
@@ -97,7 +104,7 @@ def _fetch_retention_settings(db_connection) -> list[dict[str, Any]]:
 def get_controller_retention_days() -> int:
     """Return Controller retention, logging and falling back to 90 days when necessary."""
     try:
-        retention_data = _fetch_retention_settings(get_db_connection("awx"))
+        retention_data = _fetch_retention_settings(get_db_connection("awx"), vendor=connections["awx"].vendor)
     except Exception:
         logger.exception("Unable to read Controller retention; using 90-day fallback")
         return DEFAULT_RETENTION_DAYS

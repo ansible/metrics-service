@@ -2,11 +2,14 @@
 Unit tests for apps.dashboard_reports.filters module.
 """
 
+import json
+import sqlite3
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 import pytest
 from django.db import DatabaseError, models
+from django.db.utils import ConnectionHandler
 from django.http import QueryDict
 from rest_framework.request import Request
 
@@ -20,6 +23,8 @@ from apps.dashboard_reports.filters import (
     get_or_filter_options,
 )
 from apps.dashboard_reports.job_definition import HIDDEN_LAUNCH_TYPES
+from apps.dashboard_reports.models import JobData
+from apps.dashboard_reports.read_scope import ReadScope, ReadScopeKind
 from apps.dashboard_reports.viewsets.filter_options import FilterOptionsViewSet
 from apps.dashboard_reports.viewsets.job_templates import JobTemplatesViewSet
 from apps.dashboard_reports.viewsets.labels import LabelsViewSet
@@ -268,6 +273,7 @@ class TestFilterOptionsViewSet:
         mock_conn.return_value = mock_db
 
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         request.query_params = QueryDict()
         response = viewset.list(request)
 
@@ -281,6 +287,7 @@ class TestFilterOptionsViewSet:
         viewset.awx_query_function.side_effect = DatabaseError("db error")
 
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         request.query_params = QueryDict()
         # Should not raise even if close() fails
         response = viewset.list(request)
@@ -289,12 +296,14 @@ class TestFilterOptionsViewSet:
     @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
     def test_retrieve_invalid_pk_string(self, mock_conn, viewset):
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         response = viewset.retrieve(request, pk="invalid-int")
         assert response.status_code == 400
 
     @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
     def test_retrieve_pk_zero(self, mock_conn, viewset):
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         response = viewset.retrieve(request, pk=0)
         assert response.status_code == 404
         assert "0" in str(response.data)
@@ -303,6 +312,7 @@ class TestFilterOptionsViewSet:
     @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
     def test_retrieve_pk_negative(self, mock_conn, viewset):
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         response = viewset.retrieve(request, pk=-1)
         assert response.status_code == 404
         assert "-1" in str(response.data)
@@ -316,6 +326,7 @@ class TestFilterOptionsViewSet:
 
         pk = 99
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         response = viewset.retrieve(request, pk=pk)
 
         assert response.status_code == 404
@@ -328,6 +339,7 @@ class TestFilterOptionsViewSet:
         viewset.awx_query_function.side_effect = DatabaseError("db error")
 
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         response = viewset.retrieve(request, pk=1)
         assert response.status_code == 500
 
@@ -339,6 +351,7 @@ class TestFilterOptionsViewSet:
         viewset.awx_query_function.return_value = ([{"id": 1, "name": "test"}], 1)
 
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         response = viewset.retrieve(request, pk=1)
 
         assert response.status_code == 200
@@ -351,6 +364,7 @@ class TestFilterOptionsViewSet:
         viewset.awx_query_function.return_value = ([{"id": 1, "name": "org1"}, {"id": 2, "name": "org2"}], 2)
 
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         request.query_params = QueryDict()
         viewset.request = request
         response = viewset.list(request)
@@ -366,6 +380,7 @@ class TestFilterOptionsViewSet:
         viewset.awx_query_function.return_value = ([{"id": 1, "name": "test"}], 1)
 
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         request.query_params = QueryDict()
         viewset.request = request
         response = viewset.list(request)
@@ -374,12 +389,14 @@ class TestFilterOptionsViewSet:
     def test_search_returns_none_for_empty_string(self, viewset):
         """search() returns None for empty query string."""
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         request.query_params = QueryDict("search=")
         assert FilterOptionsViewSet.search(request) is None
 
     def test_search_returns_stripped_value(self, viewset):
         """search() strips whitespace and returns the term."""
         request = MagicMock()
+        request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         request.query_params = QueryDict("search=  org  ")
         assert FilterOptionsViewSet.search(request) == "org"
 
@@ -460,6 +477,28 @@ class TestApplyOrFilters:
         request.query_params = QueryDict(urlencode(params, doseq=True))
         return request
 
+    def _matching_job_ids(self, params: dict) -> set[int]:
+        """Execute the compiled predicate over CTE rows, without touching a configured database.
+
+        SQLite's json_each is a read-only stand-in for PostgreSQL's array membership operator;
+        the rest of the SQL, including its Boolean composition, is generated by Django.
+        """
+        request = self._make_request(params)
+        queryset = apply_or_filters(request, JobData.objects.all()).order_by().values_list("job_id", flat=True)
+        connection = ConnectionHandler({"default": {"ENGINE": "django.db.backends.postgresql"}})["default"]
+        sql, values = queryset.query.get_compiler(connection=connection).as_sql()
+        sql = sql.replace("= ANY(%s)", "IN (SELECT value FROM json_each(%s))").replace("%s", "?")
+        values = [json.dumps(value) if isinstance(value, list) else value for value in values]
+        rows = """
+            WITH dashboard_job_data (id, job_id, organization_id, project_id, template_id) AS (
+                VALUES (1, 101, 1, 10, 100), (2, 102, 2, 20, 200),
+                       (3, 103, NULL, NULL, NULL), (4, 104, NULL, 20, 100),
+                       (5, 105, 3, NULL, 300)
+            )
+        """
+        with sqlite3.connect(":memory:") as database:
+            return {row[0] for row in database.execute(rows + sql, values)}
+
     def test_no_or_filters_returns_queryset_unchanged(self):
         request = self._make_request({})
         mock_qs = MagicMock()
@@ -467,31 +506,18 @@ class TestApplyOrFilters:
         assert result is mock_qs  # early return, queryset untouched
 
     def test_single_or_filter_applied(self):
-        request = self._make_request({"or__organization": [1, 2]})
-        mock_qs = MagicMock()
-        filtered_qs = MagicMock()
-        mock_qs.filter.return_value = filtered_qs
-
-        result = apply_or_filters(request, mock_qs)
-
-        mock_qs.filter.assert_called_once_with(models.Q(organization_id__in=[1, 2]))
-        assert result is filtered_qs
+        assert self._matching_job_ids({"or__organization": [1, 2]}) == {101, 102}
 
     def test_multiple_or_filters_reduced(self):
-        request = self._make_request(
-            {
-                "or__organization": [1],
-                "or__project": [2],
-            }
-        )
-        mock_qs = MagicMock()
-        filtered_qs = MagicMock()
-        mock_qs.filter.return_value = filtered_qs
+        assert self._matching_job_ids({"or__organization": [1], "or__project": [20]}) == {101, 102, 104}
 
-        result = apply_or_filters(request, mock_qs)
+    def test_or_filter_ignores_nulls_and_unmatched_large_ids(self):
+        assert self._matching_job_ids({"or__organization": [1, 2**31, 2**63]}) == {101}
 
-        mock_qs.filter.assert_called_once()
-        assert result is filtered_qs
+    @patch("apps.dashboard_reports.filters.label_ids_to_job_data_ids", return_value=[3])
+    def test_label_or_matches_even_when_other_columns_are_null(self, mock_label_ids):
+        assert self._matching_job_ids({"or__organization": [1], "or__label": [5]}) == {101, 103}
+        mock_label_ids.assert_called_once_with([5])
 
     @patch("apps.dashboard_reports.filters.label_ids_to_job_data_ids")
     def test_or_label_filter_applied(self, mock_label_ids):
@@ -509,16 +535,8 @@ class TestApplyOrFilters:
         assert result is filtered_qs
 
     def test_or_template_filter_applied(self):
-        """Template OR filter sets template_id__in condition."""
-        request = self._make_request({"or__template": [10, 20]})
-        mock_qs = MagicMock()
-        filtered_qs = MagicMock()
-        mock_qs.filter.return_value = filtered_qs
-
-        result = apply_or_filters(request, mock_qs)
-
-        mock_qs.filter.assert_called_once()
-        assert result is filtered_qs
+        """Template OR filter selects the requested templates."""
+        assert self._matching_job_ids({"or__template": [100, 200]}) == {101, 102, 104}
 
 
 @pytest.mark.unit
@@ -684,6 +702,7 @@ class TestCustomReportFilter:
         mock_request.query_params.get = lambda key, default=None: (
             query_params[key][0] if key in query_params and query_params[key] else default
         )
+        mock_request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         return mock_request
 
     def test_filter_with_no_filters(self, filter_backend, mock_queryset, mock_view):
@@ -849,6 +868,7 @@ class TestCustomReportFilterCustomPeriod:
         mock_request.query_params.get = lambda key, default=None: (
             query_params[key][0] if key in query_params and query_params[key] else default
         )
+        mock_request._read_scope = ReadScope(ReadScopeKind.GLOBAL)
         return mock_request
 
     def test_custom_period_missing_start_date_raises_validation_error(self, filter_backend, mock_queryset, mock_view):
