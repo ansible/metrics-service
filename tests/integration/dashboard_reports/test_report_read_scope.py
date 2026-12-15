@@ -1,14 +1,18 @@
-"""Integration tests for read scope enforcement in the report read pipeline (permission_classes patched out)."""
+"""Integration tests for read scope enforcement in the report read pipeline.
+
+Existing classes patch permission_classes out; TestExportRealPermissions exercises the real permission classes.
+"""
 
 import csv
 import io
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
 from ansible_base.rbac import permission_registry
-from ansible_base.rbac.models import RoleDefinition
+from ansible_base.rbac.models import DABPermission, RoleDefinition
 from ansible_base.resource_registry.models import Resource
 from django.apps import apps
 from django.contrib.auth import get_user_model
@@ -103,6 +107,62 @@ def unassigned_user(db):
         email="readscope-report-unassigned@example.com",
         password="pw",  # noqa: S106
     )
+
+
+def make_custom_role(codenames):
+    ct = permission_registry.content_type_model.objects.get_for_model(Organization)
+    name = f"ReadScope Report Custom {uuid.uuid4().hex[:8]}"
+    rd = RoleDefinition.objects.create(name=name, content_type=ct, managed=False)
+    rd.permissions.add(*DABPermission.objects.filter(content_type=ct, codename__in=codenames))
+    return rd
+
+
+@pytest.fixture
+def org_viewer_user(org_a):
+    user = User.objects.create_user(
+        username="readscope-report-org-viewer",
+        email="readscope-report-org-viewer@example.com",
+        password="pw",  # noqa: S106
+    )
+    make_custom_role(["view_automation_dashboard"]).give_permission(user, org_a)
+    return user
+
+
+@pytest.fixture
+def auditor_user(db):
+    user = User.objects.create_user(
+        username="readscope-report-auditor",
+        email="readscope-report-auditor@example.com",
+        password="pw",  # noqa: S106
+    )
+    RoleDefinition.objects.get(name="Platform Auditor").give_global_permission(user)
+    return user
+
+
+def standalone_client(user):
+    client = APIClient()
+    client.force_authenticate(user=user)
+    return client
+
+
+@pytest.fixture
+def org_viewer_client(org_viewer_user):
+    return standalone_client(org_viewer_user)
+
+
+@pytest.fixture
+def org_admin_client(org_user):
+    return standalone_client(org_user)
+
+
+@pytest.fixture
+def auditor_client(auditor_user):
+    return standalone_client(auditor_user)
+
+
+@pytest.fixture
+def no_roles_client(unassigned_user):
+    return standalone_client(unassigned_user)
 
 
 @pytest.fixture
@@ -241,71 +301,94 @@ def parse_csv(response):
     return list(csv.DictReader(io.StringIO(response.content.decode("utf-8"))))
 
 
+GET_EXPORT_URL = reverse("v1:report-export")
+POST_EXPORT_QUERY_URL = reverse("v1:report-export-query")
+
+
+def call_export(route, client, report_type, **extra):
+    params = report_params(report_type=report_type, export_format="csv", **extra)
+    if route == "get":
+        return client.get(GET_EXPORT_URL, params)
+    return client.post(POST_EXPORT_QUERY_URL, params, format="json")
+
+
 @pytest.mark.integration
 @pytest.mark.django_db
-class TestCsvExportScope:
-    url = reverse("v1:report-export")
+class TestExportRealPermissions:
+    """Real (unpatched) permission enforcement on both export routes (GET export, POST export/query)."""
 
-    def _export(self, client, report_type, **extra):
-        return client.get(self.url, report_params(report_type=report_type, export_format="csv", **extra))
-
-    def test_summary_csv_global_unchanged(self, admin_client, seed_jobs):
-        rows = parse_csv(self._export(admin_client, "summary"))
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize(
+        ("client_fixture", "executions", "elapsed"),
+        [
+            ("org_viewer_client", "1", "100"),
+            ("org_admin_client", "1", "100"),
+            ("auditor_client", "3", "1000"),
+            ("admin_client", "3", "1000"),
+        ],
+    )
+    def test_summary_csv_scope(self, request, seed_jobs, route, client_fixture, executions, elapsed):
+        client = request.getfixturevalue(client_fixture)
+        rows = parse_csv(call_export(route, client, "summary"))
         assert len(rows) == 1
-        assert rows[0]["Number of job executions"] == "3"
-        assert Decimal(rows[0]["Running time (seconds)"]) == Decimal("1000")
+        assert rows[0]["Number of job executions"] == executions
+        assert Decimal(rows[0]["Running time (seconds)"]) == Decimal(elapsed)
 
-    def test_summary_csv_org_scoped(self, org_client, seed_jobs):
-        rows = parse_csv(self._export(org_client, "summary"))
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize(
+        ("client_fixture", "executions", "hosts"),
+        [
+            ("org_viewer_client", 1, 3),
+            ("org_admin_client", 1, 3),
+            ("auditor_client", 3, 21),
+            ("admin_client", 3, 21),
+        ],
+    )
+    def test_trends_csv_scope(self, request, seed_jobs, route, client_fixture, executions, hosts):
+        client = request.getfixturevalue(client_fixture)
+        rows = parse_csv(call_export(route, client, "trends"))
+        assert sum(int(row["Number of Job Executions"]) for row in rows) == executions
+        assert sum(int(row["Total Hosts"]) for row in rows) == hosts
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_org_viewer_roi_csv_org_scoped_and_no_subscription_cost_write(
+        self, org_viewer_client, org_viewer_user, template_metadata, seed_jobs, route
+    ):
+        # Empty SubscriptionCost table: the export must not create the default row.
+        SubscriptionCost.objects.all().delete()
+        assert SubscriptionCost.objects.count() == 0
+        cost = SubscriptionCost.get_or_default()
+        start = datetime.now(UTC) - timedelta(days=30)
+        end = datetime.now(UTC)
+        rate = cost.per_second_subscription_cost(start, end, scope=resolve_read_scope(org_viewer_user))
+        create_cost = Decimal(template_metadata.time_taken_create_automation_minutes) * cost.cost_employee_per_minute
+        expected = create_cost + Decimal("100") * rate
+        rows = parse_csv(call_export(route, org_viewer_client, "roi"))
         assert len(rows) == 1
-        assert rows[0]["Number of job executions"] == "1"
-        assert Decimal(rows[0]["Running time (seconds)"]) == Decimal("100")
+        org_cost = Decimal(rows[0]["Automation Cost"].replace("$", "").replace(",", ""))
+        assert org_cost == pytest.approx(expected, abs=Decimal("0.01"))
+        assert SubscriptionCost.objects.count() == 0
 
-    def test_roi_csv_global_unchanged(self, admin_client, seed_jobs):
-        rows = parse_csv(self._export(admin_client, "roi"))
+    # Summary/trends scope and org-viewer ROI are covered by the dedicated scope tests above;
+    # this checks the ROI CSV shape for the non-viewer roles on both routes.
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_admin_client", "auditor_client", "admin_client"])
+    def test_export_allowed(self, request, seed_jobs, route, client_fixture):
+        client = request.getfixturevalue(client_fixture)
+        rows = parse_csv(call_export(route, client, "roi"))
         assert len(rows) == 1
         assert "Automation Cost" in rows[0]
 
+    @pytest.mark.parametrize("route", ["get", "post"])
     @pytest.mark.parametrize("report_type", ["summary", "roi", "trends"])
-    def test_csv_export_org_scoped_returns_one_row(self, org_client, report_type, seed_jobs):
-        rows = parse_csv(self._export(org_client, report_type))
-        assert len(rows) == 1
+    def test_unassigned_export_forbidden(self, no_roles_client, seed_jobs, route, report_type):
+        assert call_export(route, no_roles_client, report_type).status_code == 403
 
-    def test_trends_csv_org_scoped_vs_global(self, org_client, admin_client, seed_jobs):
-        org_rows = parse_csv(self._export(org_client, "trends"))
-        global_rows = parse_csv(self._export(admin_client, "trends"))
-        org_total = sum(int(row["Number of Job Executions"]) for row in org_rows)
-        global_total = sum(int(row["Number of Job Executions"]) for row in global_rows)
-        assert org_total == 1
-        assert global_total == 3
-        org_hosts = sum(int(row["Total Hosts"]) for row in org_rows)
-        global_hosts = sum(int(row["Total Hosts"]) for row in global_rows)
-        assert org_hosts == 3
-        assert global_hosts == 21
-
-    def test_roi_csv_automation_cost_excludes_other_orgs_from_denominator(
-        self, org_client, org_user, template_metadata, seed_jobs
+    @pytest.mark.parametrize(("which", "expected_rows"), [("org_a", 1), ("org_b", 0), ("mixed", 1)])
+    def test_post_export_query_organization_filter_list(
+        self, org_viewer_client, org_a, org_b, seed_jobs, which, expected_rows
     ):
-        # Expected cost includes the per-group template creation cost.
-        cost = SubscriptionCost.get()
-        start = datetime.now(UTC) - timedelta(days=30)
-        end = datetime.now(UTC)
-        rate = cost.per_second_subscription_cost(start, end, scope=resolve_read_scope(org_user))
-        create_cost = Decimal(template_metadata.time_taken_create_automation_minutes) * cost.cost_employee_per_minute
-        expected = create_cost + Decimal("100") * rate
-        org_rows = parse_csv(self._export(org_client, "roi"))
-        org_cost = Decimal(org_rows[0]["Automation Cost"].replace("$", "").replace(",", ""))
-        assert org_cost == pytest.approx(expected, abs=Decimal("0.01"))
-
-    def test_roi_csv_unassigned_user_gets_zero_cost(self, unassigned_client, seed_jobs):
-        rows = parse_csv(self._export(unassigned_client, "roi"))
-        assert len(rows) == 1
-        assert Decimal(rows[0]["Automation Cost"].replace("$", "").replace(",", "")) == 0
-
-    def test_summary_csv_unassigned_user_has_no_job_rows(self, unassigned_client, seed_jobs):
-        rows = parse_csv(self._export(unassigned_client, "summary"))
-        assert rows == []
-
-    def test_trends_csv_unassigned_user_has_no_rows(self, unassigned_client, seed_jobs):
-        rows = parse_csv(self._export(unassigned_client, "trends"))
-        assert rows == []
+        # POST body carries the org filter as a serializer list; scope still intersects it (mixed = org A + org B).
+        org_ids = {"org_a": [org_a.id], "org_b": [org_b.id], "mixed": [org_a.id, org_b.id]}[which]
+        rows = parse_csv(call_export("post", org_viewer_client, "summary", organization=org_ids))
+        assert len(rows) == expected_rows

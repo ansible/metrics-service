@@ -49,6 +49,7 @@ Most dashboard endpoints require **Platform Auditor** or system admin
 |----------|----------------|
 | Dashboard UI (automation-reports) | Platform Auditor+ |
 | Filter dropdowns / report analytics | Platform Auditor+ |
+| CSV export | Existing dashboard read permission: org Viewer or Org Admin (restricted to allowed orgs); platform admin/auditor still global |
 | Saved filter sets | Authenticated users (see `FilterSetsViewSet`) |
 
 See [core-rbac.md](core-rbac.md) for JWT auth and role details.
@@ -76,7 +77,8 @@ Registered in `apps/dashboard_reports/urls.py`:
 
 - **List** — paginated report rows with filtering (`DateFilter`, `CustomReportFilter`)
 - **`summary`** action — summary stats, chart data, top users/projects
-- **`export`** action — CSV export
+- **`export`** action — CSV export via `GET /report/export/`
+- **`export_query`** action — CSV export via `POST /report/export/query/` (read-only POST counterpart for large filter selections)
 
 Query parameters include date ranges, organization/project/template filters,
 and custom period validation via `validate_custom_period_dates`.
