@@ -20,6 +20,12 @@ def test_public_name_is_group_dot_function():
 
 
 @pytest.mark.unit
+def test_collectors_do_not_collide_with_slash_separated_collect_routes():
+    """A ``<group>.collect`` name would collide with the slash-separated route."""
+    assert all(not entry.name.endswith(".collect") for entry in registry.COLLECTORS.values())
+
+
+@pytest.mark.unit
 def test_enabled_collectors_are_all_enabled():
     enabled = registry.enabled_collectors()
     assert enabled, "expected at least one enabled collector"
@@ -269,7 +275,7 @@ def test_collectors_exclude_no_columns_by_default():
 
 
 def _record_fields(entry) -> tuple[str, ...]:
-    """Names declared for one record of a collector's payload, per payload shape."""
+    """Return the fields belonging to one record, regardless of the payload shape."""
     schema = entry.payload_schema
     if schema.kind == "array":
         return tuple(field.name for field in schema.item_fields)
@@ -279,8 +285,11 @@ def _record_fields(entry) -> tuple[str, ...]:
 
 
 @pytest.mark.unit
-def test_excluded_columns_are_not_declared_by_their_payload_schema():
-    """A withheld column must not be advertised by the OpenAPI schema that documents it."""
+def test_excluded_columns_are_declared_by_their_payload_schema():
+    """The schema mirrors the collector's real output; the component build does the withholding.
+
+    See test_openapi_omits_withheld_columns_from_collector_components for the other half.
+    """
     for entry in registry.enabled_collectors().values():
         declared = set(_record_fields(entry))
-        assert declared.isdisjoint(entry.exclude_columns), entry.name
+        assert set(entry.exclude_columns) <= declared, entry.name

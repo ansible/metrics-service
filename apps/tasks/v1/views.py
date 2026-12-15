@@ -31,8 +31,10 @@ from datetime import timedelta
 from typing import Any
 
 from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
+from django.db import transaction
 from django.db.models import Count
 from django.http import HttpRequest
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view, inline_serializer
@@ -432,27 +434,30 @@ class TaskViewSet(BaseViewSet):
 
         System tasks have restricted modification to prevent breaking functionality.
         """
-        instance = serializer.instance
-        if instance and instance.is_system_task:
-            # Fields that cannot be modified on system tasks
-            protected_fields = {"function_name", "is_system_task", "cron_expression", "name", "status", "task_data"}
+        with transaction.atomic():
+            # Validation used an earlier instance; refetch after waiting for lifecycle writes.
+            instance = get_object_or_404(Task.objects.select_for_update(), pk=serializer.instance.pk)
+            serializer.instance = instance
+            if instance.is_system_task:
+                # Fields that cannot be modified on system tasks
+                protected_fields = {"function_name", "is_system_task", "cron_expression", "name", "status", "task_data"}
 
-            # Check both validated_data (writable fields the serializer accepted) and
-            # raw request data (catches read-only fields like status that the serializer
-            # would silently ignore but the client should not be allowed to attempt)
-            attempted_protected = protected_fields & (
-                set(serializer.validated_data.keys()) | set(self.request.data.keys())
-            )
-
-            if attempted_protected:
-                from rest_framework.exceptions import PermissionDenied
-
-                raise PermissionDenied(
-                    f"System tasks cannot modify protected fields: {', '.join(protected_fields)}. "
-                    "These fields are managed by the system configuration."
+                # Check both validated_data (writable fields the serializer accepted) and
+                # raw request data (catches read-only fields like status that the serializer
+                # would silently ignore but the client should not be allowed to attempt)
+                attempted_protected = protected_fields & (
+                    set(serializer.validated_data.keys()) | set(self.request.data.keys())
                 )
 
-        super().perform_update(serializer)
+                if attempted_protected:
+                    from rest_framework.exceptions import PermissionDenied
+
+                    raise PermissionDenied(
+                        f"System tasks cannot modify protected fields: {', '.join(protected_fields)}. "
+                        "These fields are managed by the system configuration."
+                    )
+
+            super().perform_update(serializer)
 
     @extend_schema(
         summary="Force delete a system task (admin only).",

@@ -9,13 +9,16 @@ from datetime import UTC, datetime
 from functools import wraps
 from typing import Any
 
+from ansible_base.lib.mssql.vendor import is_mssql
 from ansible_base.rest_pagination import DefaultPaginator
 from dateutil.relativedelta import relativedelta
+from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import models
+from django.db import connections, models
 from django.db.models import Case, Count, F, OuterRef, Q, QuerySet, Subquery, Sum, Value, When
 from django.db.models.functions import Cast, Coalesce, Trunc
 from django.http import HttpResponse, JsonResponse
+from django.utils import timezone
 from django_generate_series.models import generate_series  # PostgreSQL-only; revisit if other DB support is added
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
@@ -43,6 +46,7 @@ from apps.dashboard_reports.filters import (
     validate_custom_period_dates,
 )
 from apps.dashboard_reports.models import JobData, JobHostSummary, JobLabel, JobStatusChoices, SubscriptionCost
+from apps.dashboard_reports.read_scope import ReadScope, apply_read_scope, request_read_scope
 from apps.dashboard_reports.serializers import (
     ReportDetailSerializer,
     ReportQuerySerializer,
@@ -580,6 +584,13 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
             return SubscriptionCost.get_or_default()
         return SubscriptionCost.get()
 
+    def _read_scope(self) -> ReadScope:
+        """Resolve the read scope for the current request, cached on it; default-deny otherwise."""
+        request = getattr(self, "request", None)
+        if request is None:
+            return ReadScope()
+        return request_read_scope(request)
+
     def _build_aggregated_queryset(self, base_qs: QuerySet[JobData]) -> QuerySet:
         """
         Applies grouping, cost, and time annotations to a pre-filtered JobData queryset.
@@ -592,7 +603,9 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         start_date = self.kwargs.get("start_date")
         end_date = self.kwargs.get("end_date")
 
-        aap_subscription_per_second = subscription_cost.per_second_subscription_cost(start_date, end_date)
+        aap_subscription_per_second = subscription_cost.per_second_subscription_cost(
+            start_date, end_date, scope=self._read_scope()
+        )
         enable_template_creation_time = subscription_cost.include_template_creation_time_in_costs
 
         coalesced_manual_minutes = Coalesce(F("time_taken_manually_execute_minutes"), Value(0))
@@ -790,7 +803,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         return start_date, end_date, kind
 
     def _filter_raw_jobdata_queryset(self, queryset: QuerySet[JobData]) -> QuerySet[JobData]:
-        """Apply all filter backends except OrderingFilter to the raw JobDataQuerySet."""
+        """Apply the read scope, then all filter backends except OrderingFilter, to the raw JobDataQuerySet."""
+        queryset = apply_read_scope(queryset, self._read_scope())
         for backend in self.filter_backends:
             if backend is AliasedOrderingFilter:
                 continue
@@ -821,6 +835,35 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
             result["host_chart"]["items"].append({"label": row.term, "value": row.hosts})
         return result
 
+    def _get_mssql_chart_data(self, start_date: datetime, end_date: datetime, kind: str) -> dict[str, Any]:
+        """Aggregate once and fill the same inclusive UTC series as PostgreSQL."""
+        database = connections[JobData.objects.db]
+        # mssql-django truncates non-UTC values using a current fixed offset, not
+        # the offset at each row's timestamp. Refuse to silently misbucket DST.
+        if not settings.USE_TZ or database.timezone_name != "UTC" or timezone.get_current_timezone_name() != "UTC":
+            raise NotImplementedError("SQL Server chart grouping requires UTC database and active timezone settings")
+
+        integer = models.BigIntegerField()
+        rows = (
+            self._filter_raw_jobdata_queryset(JobData.objects.all())
+            .order_by()
+            .values(date=Trunc("finished", kind=kind, output_field=models.DateTimeField(), tzinfo=UTC))
+            .annotate(
+                runs=Cast(Sum(Cast(Value(1), output_field=integer)), output_field=integer),
+                hosts=Cast(Sum(Cast("num_hosts", output_field=integer)), output_field=integer),
+            )
+        )
+        by_date = {row["date"]: row for row in rows}
+        result = {"host_chart": {"kind": kind, "items": []}, "job_chart": {"kind": kind, "items": []}}
+        step = relativedelta(**{f"{kind}s": 1})
+        term = start_date
+        while term <= end_date:
+            row = by_date.get(term, {})
+            result["job_chart"]["items"].append({"label": term, "value": row.get("runs", 0)})
+            result["host_chart"]["items"].append({"label": term, "value": row.get("hosts") or 0})
+            term += step
+        return result
+
     def get_chart_data(self) -> dict[str, Any]:
         """
         Returns chart data for jobs and hosts over a time range, grouped by kind (hour, day, month, year).
@@ -829,12 +872,15 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         if not start_date or not end_date or not kind:
             return {"host_chart": {"kind": "", "items": []}, "job_chart": {"kind": "", "items": []}}
 
+        if is_mssql(connections[JobData.objects.db]):
+            return self._get_mssql_chart_data(start_date, end_date, kind)
+
         job_chart_qs, host_chart_qs = self._prepare_chart_querysets(kind)
 
         # Generate a time series from start_date to end_date using PostgreSQL's generate_series function.
         # - start/stop: Define the date range boundaries
         # - step: Interval between each point (e.g., "1 hours", "1 days", "1 months", "1 years")
-        # - span: Number of intervals to include beyond the stop date (buffer for edge cases)
+        # - span: Used for range fields, not DateTimeField terms; stop is inclusive
         # - output_field: Ensures the series generates DateTimeField values
         # The resulting queryset contains a 'term' column with each timestamp in the series.
         date_sequence_queryset = generate_series(

@@ -73,6 +73,15 @@ Settings merge via Dynaconf (later layers override earlier):
 7. `/etc/ansible-automation-platform/metrics_service/settings.yaml` — production
 8. `METRICS_SERVICE_*` environment variables
 
+Post-hooks run after these layers as final derived-setting transforms. They are not a
+ninth general override layer: register applications in `apps/settings/defaults.py` or
+through `DEV_INSTALLED_APPS` so DAB can process their conditional defaults. Direct
+`METRICS_SERVICE_*` values remain authoritative inputs, while hooks may derive related
+values such as normalized hosts or middleware. The production JSON logging hook is an
+explicit exception: `METRICS_SERVICE_MODE=production` or
+`METRICS_SERVICE_LOG_FORMAT=json` derives `LOGGING` and intentionally selects the JSON
+console formatter over a nested direct formatter value.
+
 **Feature enablement settings** gate **task groups** at runtime. These are
 distinct from **platform feature flags** (DAB `AAPFlag` / `/api/v1/feature_flags_state/`
 and Controller `feature_flags_service` collector data). Enablement settings

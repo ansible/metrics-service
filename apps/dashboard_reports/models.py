@@ -8,18 +8,24 @@ with related JobLabel and JobHostSummary for storing AWX job execution records.
 
 import calendar
 import decimal
+import json
 import logging
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
+
+if TYPE_CHECKING:
+    from apps.dashboard_reports.read_scope import ReadScope
 
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import IntegrityError, models, transaction
-from django.db.models import Exists, F, Lookup, OuterRef, Q, Sum
+from django.db.models import Case, Exists, F, Lookup, OuterRef, Q, Sum, When
+from django.utils import timezone
 from metrics_utility.library.collectors.dashboard import AWXJobType
 
-from apps.dashboard_reports.job_definition import dashboard_visibility_filter
+from apps.dashboard_reports.job_definition import dashboard_visibility_filter, is_nan, parse_uuid
 
 # Import base classes, handling both DAB and simple fallbacks
 try:
@@ -45,6 +51,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 DEFAULT_TIME_TAKEN_TO_CREATE_AUTOMATION_MINUTES = 60
 DEFAULT_TIME_TAKEN_TO_MANUALLY_EXECUTE_MINUTES = 30
+_ORGANIZATION_ANSIBLE_ID_FIELD = "organization_ansible_id"
 
 
 def _month_range_iter(start_date, end_date):
@@ -178,7 +185,7 @@ class SubscriptionCost(CommonModel):
         return decimal.Decimal(str(self.engineer_avg_hourly_rate)) / decimal.Decimal(60)
 
     def per_second_subscription_cost(
-        self, start: datetime | None = None, end: datetime | None = None
+        self, start: datetime | None = None, end: datetime | None = None, *, scope: "ReadScope | None" = None
     ) -> decimal.Decimal:
         """
         Calculates the weighted subscription cost per elapsed second for a given date range.
@@ -190,6 +197,8 @@ class SubscriptionCost(CommonModel):
 
         Formula: cost_per_elapsed_second = period_cost / sum(elapsed_seconds_in_period)
         Verification: sum(job.elapsed * cost_per_elapsed_second) == period_cost
+
+        ``scope`` narrows the denominator to readable rows; ``None``/global = previous behavior; deny = near-zero sentinel.
         """
         monthly_cost = decimal.Decimal(str(self.monthly_subscription_cost))
 
@@ -207,12 +216,17 @@ class SubscriptionCost(CommonModel):
 
         # Only jobs the reports show count: hidden launch types and non-job models (workflow jobs
         # double-count their children) must not dilute the rate.
-        elapsed_result = JobData.objects.filter(
+        elapsed_queryset = JobData.objects.filter(
             dashboard_visibility_filter(),
             status__in=[JobStatusChoices.SUCCESSFUL, JobStatusChoices.FAILED],
             finished__gte=start,
             finished__lte=end,
-        ).aggregate(total_seconds=Sum("elapsed"))
+        )
+        if scope is not None:
+            from apps.dashboard_reports.read_scope import apply_read_scope
+
+            elapsed_queryset = apply_read_scope(elapsed_queryset, scope)
+        elapsed_result = elapsed_queryset.aggregate(total_seconds=Sum("elapsed"))
 
         total_elapsed_raw = elapsed_result["total_seconds"]
         if total_elapsed_raw is None or total_elapsed_raw == 0:
@@ -358,9 +372,12 @@ class TemplateMetadata(CommonModel):
         """
         instance = cls._lookup_by_id(awx_id) or cls._lookup_or_create_by_name(name, awx_id)
 
-        update_fields = cls._apply_time_estimate_defaults(instance, elapsed)
-        if update_fields:
-            instance.save(update_fields=update_fields)
+        for field in cls._apply_time_estimate_defaults(instance, elapsed):
+            # Conditional update: never overwrite an estimate a user set since the row was read.
+            if not cls.objects.filter(pk=instance.pk, **{f"{field}__isnull": True}).update(
+                **{field: getattr(instance, field)}, modified=timezone.now()
+            ):
+                instance.refresh_from_db(fields=[field])
 
         return instance
 
@@ -376,25 +393,45 @@ class TemplateMetadata(CommonModel):
 
     @classmethod
     def _lookup_or_create_by_name(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
-        """Return the TemplateMetadata row matching ``name``, creating one if needed."""
+        """
+        Return the TemplateMetadata row matching ``name``, creating one if needed.
+
+        With a Controller template ``awx_id`` only rows with a synthetic (negative) placeholder ID are
+        candidates: a row with another real template ID belongs to a different template that happens to
+        share the name. Without an ``awx_id`` the name is the only key.
+        """
+        candidates = cls.objects.filter(template_name=name)
+        if awx_id is not None:
+            candidates = candidates.filter(template_id__lt=0)
         try:
-            instance = cls.objects.get(template_name=name)
-            # If the record was created with a synthetic negative placeholder ID and we
-            # now have the real AWX ID, promote it so later ID-based lookups work correctly.
-            if awx_id is not None and instance.template_id < 0:
-                instance.template_id = awx_id
-                instance.save(update_fields=["template_id"])
-            return instance
+            instance = candidates.get()
         except cls.DoesNotExist:
             return cls._create_with_race_handling(name, awx_id)
         except cls.MultipleObjectsReturned:
-            # template_name is not unique; pick the best candidate — prefer records with a
-            # real (positive) AWX ID so that subsequent ID-based lookups will match.
+            # template_name is not unique. Without an awx_id prefer a real (positive) ID so that later
+            # ID-based lookups match; with one, every candidate is a placeholder and any of them will do.
             logger.warning(
                 f"Multiple TemplateMetadata records found for name '{name}'; "
                 "selecting the one with the highest template_id."
             )
-            return cls.objects.filter(template_name=name).order_by("-template_id").first()
+            instance = candidates.order_by("-template_id").first()
+        # If the record was created with a synthetic negative placeholder ID and we
+        # now have the real AWX ID, promote it so later ID-based lookups work correctly.
+        if awx_id is not None:
+            try:
+                # Savepoint: a unique violation must not abort the outer transaction.
+                with transaction.atomic():
+                    # Conditional update: only a row that is still a placeholder may be promoted.
+                    if not cls.objects.filter(pk=instance.pk, template_id__lt=0).update(
+                        template_id=awx_id, modified=timezone.now()
+                    ):
+                        # Another writer promoted this placeholder first; use the row of our own ID.
+                        return cls._lookup_by_id(awx_id) or cls._create_with_race_handling(name, awx_id)
+                    instance.template_id = awx_id
+            except IntegrityError:
+                # A concurrent transaction already created the row for this Controller template.
+                return cls.objects.get(template_id=awx_id)
+        return instance
 
     @classmethod
     def _create_with_race_handling(cls, name: str, awx_id: int | None) -> "TemplateMetadata":
@@ -415,7 +452,12 @@ class TemplateMetadata(CommonModel):
             # A concurrent transaction created the same record between our get() and
             # create() calls. Fetch whichever row won the race.
             logger.warning(f"Race condition creating TemplateMetadata for '{name}'; fetching existing record.")
-            instance = cls.objects.filter(template_name=name).order_by("-template_id").first()
+            if awx_id is not None:
+                # template_id is unique: the row that won the race is the one for this Controller template
+                instance = cls.objects.filter(template_id=awx_id).first()
+            else:
+                # no Controller ID: the name is the only key
+                instance = cls.objects.filter(template_name=name).order_by("-template_id").first()
             if instance is None:
                 raise
             return instance
@@ -424,7 +466,7 @@ class TemplateMetadata(CommonModel):
     def _apply_time_estimate_defaults(cls, instance: "TemplateMetadata", elapsed: decimal.Decimal | None) -> list[str]:
         """
         Set default time estimates on instance if they are not already present.
-        Returns the list of field names that were changed (for use with save(update_fields=...)).
+        Returns the names of the fields that were set, so the caller can write each one with a conditional update.
         """
         update_fields = []
         if elapsed is not None and instance.time_taken_manually_execute_minutes is None:
@@ -453,10 +495,10 @@ class JobStatusChoices(models.TextChoices):
 
 class AnyArray(Lookup):
     """
-    ``<column> = ANY(%s)`` with the IDs passed as one Postgres array parameter.
+    Match IDs using one parameter, as a PostgreSQL array or SQL Server JSON array.
 
     Used instead of ``__in`` for ID filters, which can hold thousands of IDs (large report filter
-    selections): the IDs are bound as one array parameter instead of one placeholder per ID.
+    selections): the IDs are bound as one parameter instead of one placeholder per ID.
     Used directly as a filter expression, e.g. ``qs.filter(AnyArray(F("template_id"), ids))``;
     it is not registered as a field lookup.
     """
@@ -467,6 +509,17 @@ class AnyArray(Lookup):
         """Render ``lhs = ANY(%s)`` with the right-hand side as a single list parameter."""
         lhs, lhs_params = self.process_lhs(compiler, connection)
         return f"{lhs} = ANY(%s)", [*lhs_params, list(self.rhs)]
+
+    def as_microsoft(self, compiler: Any, connection: Any) -> tuple[str, list[Any]]:
+        """Use one JSON parameter, ignoring values that cannot match an integer ID."""
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+        # These dashboard ID columns are IntegerFields (SQL Server int). Filtering out
+        # unrepresentable IDs is essential: NULL in an IN set would poison NOT IN.
+        # lhs is compiled by Django; the IDs are bound, not interpolated.
+        sql = (
+            f"{lhs} IN (SELECT TRY_CONVERT(int, [value]) FROM OPENJSON(%s) WHERE TRY_CONVERT(int, [value]) IS NOT NULL)"  # noqa: S608
+        )
+        return sql, [*lhs_params, json.dumps(list(self.rhs))]
 
 
 # Report filter field -> JobData ID column (labels are matched through JobLabel instead).
@@ -597,6 +650,13 @@ class JobData(CommonModel):
 
     organization_name = models.CharField(
         max_length=512, null=True, blank=True, help_text="Organization name for display (from AWX)"
+    )
+
+    organization_ansible_id: "models.UUIDField[str | uuid.UUID | None, uuid.UUID | None]" = models.UUIDField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="AWX organization ansible_id (UUID), when collected from the Controller",
     )
 
     status = models.CharField(
@@ -744,9 +804,25 @@ class JobData(CommonModel):
         if "launch_type" in awx_job:
             defaults["launch_type"] = awx_job["launch_type"]
 
+        org_ansible_id = parse_uuid(awx_job.get(_ORGANIZATION_ANSIBLE_ID_FIELD))
+        incoming_org_id = awx_job.get("organization_id")
+        # INSERT needs a literal NULL here, not an unevaluated CASE expression.
+        create_defaults = None
+        if org_ansible_id is not None:
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = org_ansible_id
+        elif incoming_org_id is None or is_nan(incoming_org_id):
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = None
+        else:
+            defaults[_ORGANIZATION_ANSIBLE_ID_FIELD] = Case(
+                When(organization_id=incoming_org_id, then=F(_ORGANIZATION_ANSIBLE_ID_FIELD)),
+                default=None,
+            )
+            create_defaults = {**defaults, _ORGANIZATION_ANSIBLE_ID_FIELD: None}
+
         job_data, created = cls.objects.update_or_create(
             job_id=awx_job["id"],
             defaults=defaults,
+            create_defaults=create_defaults,
         )
         logger.info(f"{'Created' if created else 'Updated'} JobData {job_data}")
 

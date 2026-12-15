@@ -6,6 +6,7 @@ from datetime import UTC, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+from ansible_base.lib.mssql.vendor import is_mssql
 from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
 from ansible_base.rest_pagination import DefaultPaginator
 from django.conf import settings
@@ -21,6 +22,7 @@ from rest_framework.response import Response
 from rest_framework.reverse import reverse
 from rest_framework.views import APIView
 
+from apps.analytics.locking import acquire_collector_lock
 from apps.analytics.models import AnalyticsPayload
 from apps.analytics.registry import enabled_collectors, get_entry
 from apps.analytics.v1.serializers import (
@@ -81,6 +83,14 @@ _ANALYTICS_PAGINATION_PARAMETERS = [
 ]
 
 
+def _collector_name(url_kwargs: dict[str, str]) -> str:
+    """Return the dotted collector name represented by either URL form."""
+    group = url_kwargs.get("group")
+    if group is None:
+        return url_kwargs["collector"]
+    return f"{group}.{url_kwargs['collector']}"
+
+
 def _parse_dt(value):
     """Parse an ISO datetime value from a query param / request body.
 
@@ -137,6 +147,29 @@ def _fail_stale(task, now):
     if not failed_count:
         return False
     return task.retry(force=True)
+
+
+def live_collector_tasks(db_connection, collector: str, exclude_pk=None):
+    """Tasks of ``collector`` that are pending or running, on any window.
+
+    ``task_data__contains`` needs a backend that supports JSON containment.
+    mssql-django 1.7.4 declares ``supports_json_field_contains = False`` and
+    raises ``NotSupportedError`` while compiling the queryset, so SQL Server
+    uses the JSON key transform instead (``JSON_VALUE``/``JSON_QUERY``).
+    PostgreSQL keeps the containment lookup: its statement is the compatibility
+    anchor and must not change.
+    """
+    tasks = Task.objects.using(db_connection.alias).filter(
+        function_name=COLLECT_FUNCTION,
+        status__in=("pending", "running"),
+    )
+    if is_mssql(db_connection):
+        tasks = tasks.filter(task_data__collector=collector)
+    else:
+        tasks = tasks.filter(task_data__contains={"collector": collector})
+    if exclude_pk is not None:
+        tasks = tasks.exclude(pk=exclude_pk)
+    return tasks
 
 
 def _collector_discovery_example() -> dict[str, list[dict[str, object]]]:
@@ -268,7 +301,7 @@ class CollectorRowsView(generics.GenericAPIView):
         A row matches when its stored ``[since, until)`` overlaps the query window (``until``
         exclusive). A null bound is treated as open-ended.
         """
-        collector = self.kwargs["collector"]
+        collector = _collector_name(self.kwargs)
         qs = AnalyticsPayload.objects.filter(collector=collector)
 
         parsed_since = _parse_dt(self.request.query_params.get("since"))
@@ -282,10 +315,11 @@ class CollectorRowsView(generics.GenericAPIView):
 
     def list(self, request, *args, **kwargs):
         """Reject unknown/disabled collectors and invalid query windows up front."""
-        entry = get_entry(self.kwargs["collector"])
+        collector = _collector_name(self.kwargs)
+        entry = get_entry(collector)
         if entry is None or not entry.enabled:
             return Response(
-                {"detail": f"Unknown or disabled collector: {self.kwargs['collector']}"},
+                {"detail": f"Unknown or disabled collector: {collector}"},
                 status=status.HTTP_404_NOT_FOUND,
             )
         since = _parse_dt(request.query_params.get("since"))
@@ -381,14 +415,7 @@ class CollectorCollectView(APIView):
 
     def _blocking_task(self, collector, exclude_pk=None):
         """Return a live task for a different window of the same collector."""
-        tasks = Task.objects.filter(
-            function_name=COLLECT_FUNCTION,
-            task_data__contains={"collector": collector},
-            status__in=("pending", "running"),
-        )
-        if exclude_pk is not None:
-            tasks = tasks.exclude(pk=exclude_pk)
-        return tasks.order_by("-id").first()
+        return live_collector_tasks(connection, collector, exclude_pk=exclude_pk).order_by("-id").first()
 
     def _conflict(self, request, collector, blocking):
         """Return the 409 body identifying the task already in flight. This should just re-queue the request"""
@@ -476,7 +503,7 @@ class CollectorCollectView(APIView):
     )
     def post(self, request, *args, **kwargs):
         """Create, reuse, or requeue the task for this collector and window."""
-        collector = self.kwargs["collector"]
+        collector = _collector_name(self.kwargs)
         entry, error = self._entry(collector)
         if error is not None:
             return error
@@ -489,8 +516,7 @@ class CollectorCollectView(APIView):
 
         with transaction.atomic():
             # Serialise read-then-create per collector; released automatically on commit/rollback.
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)", [f"analytics:collect:{collector}"])
+            acquire_collector_lock(connection, collector)
 
             now = timezone.now()
             window, error = self._resolve_window(entry, request, now)
