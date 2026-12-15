@@ -1,4 +1,5 @@
 name: SonarCloud Static Scans (PR)
+run-name: SonarCloud for Pytest run ${{ inputs.pytest_run_id }}
 
 on:
   workflow_call:

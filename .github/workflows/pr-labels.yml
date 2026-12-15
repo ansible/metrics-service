@@ -4,9 +4,7 @@ name: PR Labels
 on:
   pull_request_target:
     types: [opened, synchronize, ready_for_review, converted_to_draft, edited, reopened, closed, labeled, unlabeled]
-  # check_suite fires on the base repo for all PRs, including cross-fork PRs
-  # where workflow_run doesn't trigger. Filter to non-GitHub-Actions suites to
-  # avoid duplicating runs already handled by workflow_run.
+  # Refresh on external check suites when GitHub delivers the event.
   check_suite:
     types: [completed]
   workflow_run:
@@ -19,6 +17,7 @@ jobs:
   resolve-pr:
     permissions:
       actions: read
+      checks: read
       pull-requests: read
     if: >-
       github.repository == 'ansible/metrics-service'
@@ -36,9 +35,11 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             let source = context.payload.workflow_run || context.payload.check_suite;
+            const dispatch = source?.event === 'workflow_dispatch';
             // A nested Sonar run belongs to devel. Follow its trusted run-name
             // back to the Pytest run rather than guessing from the devel SHA.
-            if (source?.event === 'workflow_run') {
+            if (dispatch || source?.event === 'workflow_run') {
+              if (dispatch && (source.head_branch !== 'devel' || source.conclusion !== 'success')) return;
               const match = /^SonarCloud for Pytest run (\d+)$/.exec(source.display_title);
               if (source.path !== '.github/workflows/sonar_checks.yml' || !match) return;
               ({ data: source } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: match[1] }));
@@ -46,9 +47,13 @@ jobs:
             }
             if (source?.event && !['pull_request', 'pull_request_review'].includes(source.event)) return;
             let number = context.payload.pull_request?.number || source?.pull_requests?.[0]?.number;
+            // A tested fork branch can have PRs to several bases. Resolve the
+            // dispatched scan the same way the scanner does, even on a rerun.
+            if (dispatch) number = undefined;
             if (!number && source?.head_sha) {
               const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
               const matches = pulls.filter(p => p.head.sha === source.head_sha
+                && (!dispatch || p.base.ref === 'devel')
                 && (!source.head_repository || p.head.repo?.id === source.head_repository.id)
                 && (!source.head_branch || p.head.ref === source.head_branch));
               if (matches.length === 1) number = matches[0].number;
@@ -56,6 +61,21 @@ jobs:
             if (!number) return;
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
             if (source?.head_sha && source.head_sha !== pr.head.sha) return;
+            if (dispatch) {
+              if (pr.state !== 'open' || pr.base.ref !== 'devel') return;
+              // Scanner success means the report was uploaded. Wait for Sonar's
+              // GitHub check to finish before the label job reads the CI state.
+              const started = Date.parse(context.payload.workflow_run.run_started_at);
+              for (let attempt = 1; ; attempt++) {
+                const checks = await github.paginate(github.rest.checks.listForRef, {
+                  owner, repo, ref: pr.head.sha, check_name: 'SonarCloud Code Analysis', filter: 'latest',
+                });
+                if (checks.some(check => check.app?.slug === 'sonarqubecloud' && check.status === 'completed'
+                    && Date.parse(check.started_at) >= started)) break;
+                if (attempt === 31) throw new Error(`Timed out waiting for the Sonar quality gate on ${pr.head.sha}`);
+                await new Promise(resolve => setTimeout(resolve, 10000));
+              }
+            }
             core.setOutput('number', number);
             if (pr.state === 'open' && !['MEMBER','COLLABORATOR','OWNER'].includes(pr.author_association)) {
               core.setOutput('lookup', pr.user.login);
