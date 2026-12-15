@@ -181,7 +181,8 @@ class DashboardCollectionStatusViewSet(ViewSet):
         show_leaderboard = get_feature_enabled_from_db("SHOW_LEADERBOARD", default=True)
         scope = request_read_scope(request)
         show_dashboard = get_feature_enabled_from_db("SHOW_DASHBOARD", default=True) and scope.kind in (
-            ReadScopeKind.GLOBAL, ReadScopeKind.ORGANIZATIONS
+            ReadScopeKind.GLOBAL,
+            ReadScopeKind.ORGANIZATIONS,
         )
         scope_label = _SCOPE_LABELS.get(scope.kind, "none")
         organizations = _organization_access(request, scope)
