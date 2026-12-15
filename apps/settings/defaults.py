@@ -93,18 +93,16 @@ CACHES = {
 }
 CSRF_TRUSTED_ORIGINS = []
 
-# Databases settings, using PostgreSQL by default
+# Database settings use PostgreSQL by default. Ports are filled by the post-hook
+# after all overrides, so an engine change cannot inherit another backend's port.
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
         "HOST": "",  # require to be set at runtime
-        "PORT": "5432",
         "USER": "metrics_service",
         "PASSWORD": "",  # require to be set at runtime
         "NAME": "metrics_service",
-        "OPTIONS": {
-            "sslmode": "prefer",
-        },
+        "OPTIONS": {},
         # Reuse the primary connection for up to 60 seconds to avoid a new TCP/TLS
         # handshake per request. Health checks validate reused connections first.
         "CONN_MAX_AGE": 60,
@@ -115,13 +113,10 @@ DATABASES = {
     "awx": {
         "ENGINE": "django.db.backends.postgresql",
         "HOST": "",  # require to be set at runtime
-        "PORT": "5432",
         "USER": "awx",
         "PASSWORD": "",  # require to be set at runtime
         "NAME": "awx",
-        "OPTIONS": {
-            "sslmode": "prefer",
-        },
+        "OPTIONS": {},
     },
 }
 
@@ -213,6 +208,49 @@ DASHBOARD_COLLECTION = {
 # Conditional static files directory (avoids staticfiles.W004 when absent)
 _base_dir = Path(__file__).resolve().parent.parent.parent
 STATICFILES_DIRS = [d for d in [_base_dir / "static"] if d.exists()]
+
+
+def _options_dict(database: dict, alias: str) -> dict:
+    """Return the database's OPTIONS mapping so backend defaults can be injected.
+
+    A present but non-dict OPTIONS (an empty ``options:`` YAML key parses as None;
+    strings and other values behave the same) is discarded and replaced with an
+    empty dict, written back into ``database``. The replacement is logged: the
+    resolved OPTIONS for the alias will be empty, so engine-specific defaults -
+    for example the ODBC driver default on SQL Server - do not apply, and the
+    operator should see why instead of the value disappearing silently.
+    """
+    options = database.get("OPTIONS")
+    if not isinstance(options, dict):
+        if "OPTIONS" in database:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "DATABASES__%s__OPTIONS was %r instead of a mapping; discarding it. "
+                "The resolved OPTIONS will be empty, so backend option defaults "
+                "(for example the ODBC driver default on SQL Server) are not applied.",
+                alias,
+                options,
+            )
+        options = database["OPTIONS"] = {}
+    return options
+
+
+@post_hook
+def load_database_backend_defaults(settings: Dynaconf) -> dict:
+    """Apply database-specific defaults after the configured engines are known."""
+    from copy import deepcopy
+
+    databases = deepcopy(settings.get("DATABASES", {}))
+    for alias, database in databases.items():
+        if database.get("ENGINE") == "django.db.backends.postgresql":
+            database.setdefault("PORT", "5432")
+            _options_dict(database, alias).setdefault("sslmode", "prefer")
+        elif database.get("ENGINE") == "ansible_base.backends.mssql":
+            database.setdefault("PORT", "1433")
+            # An explicit driver prevents mssql-django from silently falling back to Driver 17.
+            _options_dict(database, alias).setdefault("driver", "ODBC Driver 18 for SQL Server")
+    return {"DATABASES": databases}
 
 
 @post_hook

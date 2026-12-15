@@ -19,6 +19,8 @@ DEBUG = True
 
 DATABASES__default__HOST = "127.0.0.1"
 DATABASES__default__PASSWORD = "metrics_service"
+# Avoid persistent connections in local development and pytest runs.
+DATABASES__default__CONN_MAX_AGE = 0
 
 DATABASES__awx__HOST = "127.0.0.1"
 DATABASES__awx__PASSWORD = "mypassword"

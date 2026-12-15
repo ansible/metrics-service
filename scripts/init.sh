@@ -4,6 +4,9 @@ set -e
 echo "Running database migrations..."
 python manage.py migrate --noinput
 
+echo "Preparing database messaging..."
+python manage.py setup_service_broker
+
 # puts defaults in the Setting DB table
 echo "Initializing default settings..."
 python manage.py metrics_service init-default-settings

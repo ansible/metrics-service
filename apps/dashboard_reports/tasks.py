@@ -22,7 +22,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Case, CharField, QuerySet, Value, When
+from django.db.models import Case, CharField, F, QuerySet, Value, When
 from metrics_utility.library.collectors.controller import unified_jobs_dashboard
 from metrics_utility.library.collectors.dashboard.queries import get_job_host_summaries_for_ids_query
 
@@ -37,6 +37,8 @@ JOB_TYPE_BACKFILL_BATCH_SIZE = 2_000
 DEFAULT_BACKFILL_BATCH_SIZE = 5_000
 
 logger = logging.getLogger(__name__)
+
+_LOG_FORMAT_FAILED = "%s: failed"
 
 
 class _PartialSyncRollbackError(Exception):
@@ -100,12 +102,29 @@ def _fetch_host_summaries(db_connection, job_ids: list[int]) -> dict[int, list[d
     """Return the Controller host summaries of the given jobs, keyed by job ID."""
     if not job_ids:
         return {}
-    query, params = get_job_host_summaries_for_ids_query(job_ids)
     summaries: dict[int, list[dict]] = {}
     with db_connection.cursor() as cursor:
-        cursor.execute(query, params)
-        for summary_id, host_name, host_id, job_id in cursor:
-            summaries.setdefault(job_id, []).append({"id": summary_id, "host_id": host_id, "host_name": host_name})
+        if getattr(db_connection, "vendor", None) == "microsoft":
+            # Deduplicate across batches, matching ANY's set membership semantics.
+            unique_ids = list(dict.fromkeys(job_ids))
+            for start in range(0, len(unique_ids), 2000):
+                batch = unique_ids[start : start + 2000]
+                placeholders = ", ".join(["%s"] * len(batch))
+                query = (
+                    "SELECT hs.id, hs.host_name, hs.host_id, hs.job_id "  # noqa: S608 only placeholders are interpolated
+                    "FROM main_jobhostsummary hs "
+                    f"WHERE hs.job_id IN ({placeholders}) ORDER BY hs.job_id"
+                )
+                cursor.execute(query, batch)
+                for summary_id, host_name, host_id, job_id in cursor:
+                    summaries.setdefault(job_id, []).append(
+                        {"id": summary_id, "host_id": host_id, "host_name": host_name}
+                    )
+        else:
+            query, params = get_job_host_summaries_for_ids_query(job_ids)
+            cursor.execute(query, params)
+            for summary_id, host_name, host_id, job_id in cursor:
+                summaries.setdefault(job_id, []).append({"id": summary_id, "host_id": host_id, "host_name": host_name})
     return summaries
 
 
@@ -117,6 +136,8 @@ class _PageStats:
     added: int = 0
     updated: int = 0
     failed: list[int] = field(default_factory=list)
+    # Jobs that raised; empty when the page failed before any job was written (e.g. model lookup)
+    raised: list[int] = field(default_factory=list)
 
 
 def _store_dashboard_page(db_connection, page, task_name: str) -> _PageStats:
@@ -151,7 +172,7 @@ def _store_dashboard_page(db_connection, page, task_name: str) -> _PageStats:
     if raised:
         # The whole page was rolled back, so none of its jobs is stored.
         logger.warning("Rolled back a page of %s jobs; jobs that raised: %s", len(jobs), raised)
-        return _PageStats(failed=[job["id"] for job in jobs])
+        return _PageStats(failed=[job["id"] for job in jobs], raised=raised)
 
     return _PageStats(
         processed=len(jobs),
@@ -630,7 +651,7 @@ def backfill_dashboard_job_types(**kwargs: Any) -> dict[str, Any]:
         )
     except Exception as e:
         duration_ms = (time.monotonic() - started_at) * 1000
-        logger.exception("%s: failed", task_name)
+        logger.exception(_LOG_FORMAT_FAILED, task_name)
         msg = f"Job type reconciliation failed: {e}"
         log_task_execution(task_name=task_name, operation="failed", details=msg)
         _save_telemetry_details(
@@ -642,6 +663,75 @@ def backfill_dashboard_job_types(**kwargs: Any) -> dict[str, Any]:
             cache_hit_rate=None,
         )
         return create_task_result("error", error=msg)
+
+
+def repair_dashboard_template_metadata_links(**kwargs: Any) -> dict[str, Any]:
+    """One-time fix of JobData rows linked to the TemplateMetadata of a different Controller template.
+
+    Before the fix, same-named templates shared one TemplateMetadata row, so a job could point at the metadata
+    of another template. Each such row (a real metadata template ID that differs from the job's own
+    ``template_id``) is re-linked to the metadata of its own template, which is created when missing.
+    Rows are processed in batches that each commit independently and fixed rows no longer match, so a rerun
+    changes nothing. Costs and time savings already stored on a shared row cannot be split back out: a
+    created row starts with the default estimates (reported as ``created_metadata``). Needs no Controller
+    connection.
+    """
+    task_name = "repair_dashboard_template_metadata_links"
+    updated_records = 0
+    try:
+        ignore_database_override(task_name, kwargs)
+        batch_size = _backfill_batch_size(DEFAULT_BACKFILL_BATCH_SIZE, kwargs)
+        mislinked = JobData.objects.filter(template_id__isnull=False, template_metadata__template_id__gt=0).exclude(
+            template_id=F("template_metadata__template_id")
+        )
+        last_pk = 0
+        metadata_before = TemplateMetadata.objects.count()
+        while True:
+            batch = list(
+                mislinked.filter(pk__gt=last_pk)
+                .order_by("pk")
+                .values("pk", "template_id", "template_name", "elapsed")[:batch_size]
+            )
+            if not batch:
+                break
+            last_pk = batch[-1]["pk"]
+            rows_by_template: dict[int, list[dict]] = {}
+            for row in batch:
+                rows_by_template.setdefault(row["template_id"], []).append(row)
+            # Metadata writes stay outside the batch transaction so their locks are not held until the
+            # batch commits (deadlock risk against the hourly sync); resolve in a stable order.
+            metadata_by_template = {
+                template_id: TemplateMetadata.get_by_awx_id_or_name(
+                    name=rows[-1]["template_name"], awx_id=template_id, elapsed=rows[-1]["elapsed"]
+                )
+                for template_id, rows in sorted(rows_by_template.items())
+            }
+            with transaction.atomic():
+                for template_id, rows in rows_by_template.items():
+                    updated_records += JobData.objects.filter(pk__in=[row["pk"] for row in rows]).update(
+                        template_metadata=metadata_by_template[template_id]
+                    )
+            log_task_execution(
+                task_name=task_name,
+                operation="processing",
+                details=f"Re-linked {updated_records} JobData rows (cursor pk: {last_pk})",
+            )
+    except Exception as e:
+        logger.exception(_LOG_FORMAT_FAILED, task_name)
+        msg = f"Repairing template metadata links failed: {e}"
+        log_task_execution(task_name=task_name, operation="failed", details=msg)
+        return create_task_result("error", error=msg)
+    # shortcut: row-count diff is off if another process inserts metadata meanwhile; fine for a one-time task
+    created_metadata = TemplateMetadata.objects.count() - metadata_before
+    log_task_execution(
+        task_name=task_name,
+        operation="completed",
+        details=f"Re-linked {updated_records} JobData rows, created {created_metadata} TemplateMetadata rows",
+    )
+    return create_task_result(
+        "success",
+        data={"task_type": task_name, "updated_records": updated_records, "created_metadata": created_metadata},
+    )
 
 
 def update_dashboard_job_definition(**kwargs: Any) -> dict[str, Any]:
@@ -702,7 +792,7 @@ def update_dashboard_job_definition(**kwargs: Any) -> dict[str, Any]:
                 ),
             )
     except Exception as e:
-        logger.exception("%s: failed", task_name)
+        logger.exception(_LOG_FORMAT_FAILED, task_name)
         error = f"Updating dashboard job definition failed: {e}"
     if totals["failed"]:
         error = error or f"Failed to store {totals['failed']} job(s); rerun the task to retry them"
@@ -817,6 +907,7 @@ def _assemble_dashboard_job(row: dict) -> dict:
         "unified_job_template_id": row.get("unified_job_template_id"),
         "organization_id": row.get("organization_id"),
         "organization_name": row.get("organization_name"),
+        "organization_ansible_id": row.get("organization_ansible_id"),
         "started": _parse_dt(row.get("started")),
         "finished": _parse_dt(row.get("finished")),
         "status": row["status"],

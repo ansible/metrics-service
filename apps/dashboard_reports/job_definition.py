@@ -11,6 +11,7 @@ circular imports.
 
 import logging
 import math
+import uuid
 from typing import Any
 
 from django.db.models import Q
@@ -44,6 +45,7 @@ DASHBOARD_COLUMNS = [
     "unified_job_template_id",
     "organization_id",
     "organization_name",
+    "organization_ansible_id",
     "started",
     "finished",
     "status",
@@ -59,7 +61,10 @@ DASHBOARD_COLUMNS = [
     "num_hosts",
 ]
 
+OPTIONAL_DASHBOARD_COLUMNS = ("organization_ansible_id",)
+
 INT_FIELDS = ("id", "organization_id", "unified_job_template_id", "launched_by_id", "project_id", "num_hosts")
+UUID_FIELDS = ("organization_ansible_id",)
 STRING_FIELDS = (
     "name",
     "model",
@@ -75,6 +80,24 @@ STRING_FIELDS = (
 def is_nan(value: Any) -> bool:
     """Return whether a value is a native float NaN requiring JSON normalization."""
     return isinstance(value, float) and math.isnan(value)
+
+
+def parse_uuid(value: Any) -> uuid.UUID | None:
+    if value is None or is_nan(value):
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return uuid.UUID(text)
+        except ValueError:
+            logger.warning("Ignoring malformed UUID value %r", text)
+            return None
+    logger.warning("Ignoring malformed UUID value of type %s: %r", type(value).__name__, value)
+    return None
 
 
 def select_dashboard_jobs(raw_data):
@@ -130,6 +153,12 @@ def _serialize_string_fields(row: dict) -> None:
             row[field] = None
 
 
+def _serialize_uuid_fields(row: dict) -> None:
+    for field in UUID_FIELDS:
+        parsed = parse_uuid(row.get(field))
+        row[field] = str(parsed) if parsed is not None else None
+
+
 def _serialize_elapsed(row: dict) -> None:
     val = row.get("elapsed")
     if val is None or is_nan(val):
@@ -143,12 +172,13 @@ def serialize_dashboard_record(row: dict) -> None:
 
     pandas .to_dict("records") preserves numpy dtypes (numpy.int64, numpy.float64) for
     columns with no NaN values. DjangoJSONEncoder does not handle these, so storing raw
-    records in Task.task_data would raise TypeError. Nullable numeric and string fields
-    are normalized to None when pandas represents missing values as float NaN.
+    records in Task.task_data would raise TypeError. Nullable numeric, string, and UUID
+    fields are normalized to None when pandas represents missing values as float NaN.
     """
     _serialize_datetime_fields(row)
     _serialize_integer_fields(row)
     _serialize_string_fields(row)
+    _serialize_uuid_fields(row)
     _serialize_elapsed(row)
 
 
@@ -159,7 +189,7 @@ def prepare_dashboard_records(filtered) -> list[dict]:
     # unified_jobs_dashboard guarantees these columns; guard with available
     # in case a future schema change temporarily drops one.
     available = [column for column in DASHBOARD_COLUMNS if column in filtered.columns]
-    missing = set(DASHBOARD_COLUMNS) - set(available)
+    missing = set(DASHBOARD_COLUMNS) - set(available) - set(OPTIONAL_DASHBOARD_COLUMNS)
     if missing:
         logger.warning(
             "unified_jobs_dashboard is missing expected columns: %s",
