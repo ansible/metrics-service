@@ -146,6 +146,18 @@ def _sql_server_contains_pattern(search_str: str) -> str:
     return _ilike_contains_pattern(search_str).replace("[", "\\[")
 
 
+def _organization_predicate(org_column: str | None, ids: list[int], vendor: str | None) -> tuple[str, list[Any]]:
+    if not org_column:
+        raise ValueError("org_column is required when allowed_organization_ids is set")
+    if vendor != "microsoft":
+        return f"{org_column} = ANY(%s)", [list(ids)]
+    if not ids:
+        return "1 = 0", []
+    # SQL Server has no array binds; use one placeholder per ID.
+    placeholders = ", ".join(["%s"] * len(ids))
+    return f"{org_column} IN ({placeholders})", ids
+
+
 def _build_where_clause(
     join_alias: str,
     search_str: str | None,
@@ -172,20 +184,9 @@ def _build_where_clause(
         where_clauses.append(f"{join_alias}id = %s")
         params.append(pk)
     if allowed_organization_ids is not None:
-        if not org_column:
-            raise ValueError("org_column is required when allowed_organization_ids is set")
-        if vendor == "microsoft":
-            if allowed_organization_ids:
-                # SQL Server has no array binds; one placeholder per ID (scope lists stay small).
-                placeholders = ", ".join(["%s"] * len(allowed_organization_ids))
-                where_clauses.append(f"{org_column} IN ({placeholders})")
-                params.extend(allowed_organization_ids)
-            else:
-                # Call sites fail closed before an empty scope; keep that true here too.
-                where_clauses.append("1 = 0")
-        else:
-            where_clauses.append(f"{org_column} = ANY(%s)")
-            params.append(list(allowed_organization_ids))
+        predicate, org_params = _organization_predicate(org_column, allowed_organization_ids, vendor)
+        where_clauses.append(predicate)
+        params.extend(org_params)
     clause = " WHERE " + " AND ".join(where_clauses) if where_clauses else ""
     return clause, params
 

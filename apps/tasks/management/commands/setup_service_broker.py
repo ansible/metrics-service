@@ -1,6 +1,7 @@
 """Explicitly install the SQL Server objects used by dispatcherd."""
 
 from collections.abc import Callable
+from typing import Any
 
 from ansible_base.lib.mssql.vendor import is_mssql
 from django.core.management.base import BaseCommand, CommandError
@@ -26,6 +27,27 @@ _GRANT_MEMBERSHIP_SQL = (
     "    THROW 50001, 'The runtime database principal was not found.', 1;\n"
     "EXEC sys.sp_executesql @ddl;"
 )
+
+
+def _ensure_runtime_membership(cursor: Any, runtime_principal: str | None) -> None:
+    cursor.execute("SELECT USER_NAME(), IS_SRVROLEMEMBER('sysadmin')")
+    current_principal, is_sysadmin = cursor.fetchone()
+    principal = runtime_principal or current_principal
+    if not isinstance(principal, str) or not principal:
+        raise CommandError("The runtime database principal could not be resolved.")
+    if principal == "dbo" or (runtime_principal is None and is_sysadmin):
+        return
+
+    cursor.execute(_ROLE_MEMBERSHIP_SQL, [principal])
+    if cursor.fetchone() is not None:
+        return
+    try:
+        cursor.execute(_GRANT_MEMBERSHIP_SQL, [principal])
+    except DatabaseError:
+        # Another installer may have granted the role after the check.
+        cursor.execute(_ROLE_MEMBERSHIP_SQL, [principal])
+        if cursor.fetchone() is None:
+            raise
 
 
 def setup_service_broker(
@@ -58,23 +80,7 @@ def setup_service_broker(
         )
 
         with connection.cursor() as cursor:
-            cursor.execute("SELECT USER_NAME(), IS_SRVROLEMEMBER('sysadmin')")
-            current_principal, is_sysadmin = cursor.fetchone()
-            principal = runtime_principal or current_principal
-            if not isinstance(principal, str) or not principal:
-                raise CommandError("The runtime database principal could not be resolved.")
-            if principal != "dbo" and (runtime_principal is not None or not is_sysadmin):
-                cursor.execute(_ROLE_MEMBERSHIP_SQL, [principal])
-                if cursor.fetchone() is None:
-                    try:
-                        cursor.execute(_GRANT_MEMBERSHIP_SQL, [principal])
-                    except DatabaseError:
-                        # Another installer may have granted membership since our check, or the
-                        # principal may not exist (THROW). Only accept the failure if the
-                        # intended membership now exists.
-                        cursor.execute(_ROLE_MEMBERSHIP_SQL, [principal])
-                        if cursor.fetchone() is None:
-                            raise
+            _ensure_runtime_membership(cursor, runtime_principal)
     except CommandError:
         raise
     except Exception as error:

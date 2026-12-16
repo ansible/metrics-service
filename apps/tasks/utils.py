@@ -2,6 +2,7 @@
 Utility functions for task management and execution.
 """
 
+import contextlib
 import logging
 from datetime import UTC
 from typing import Any
@@ -337,14 +338,12 @@ _AWX_PROBE_TABLES = ("main_unifiedjob",)
 
 def _check_db_ready(connection, probe_tables, *, vendor="postgresql"):
     """Return True if at least one probe table exists in the database."""
-    query = (
-        "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = %s"
-        if vendor == "microsoft"
-        else "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = %s)"
-    )
     with connection.cursor() as cursor:
         for table in probe_tables:
-            cursor.execute(query, [table])
+            if vendor == "microsoft":
+                cursor.execute("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = %s", [table])
+            else:
+                cursor.execute("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = %s)", [table])
             if cursor.fetchone()[0]:
                 return True
     return False
@@ -549,6 +548,20 @@ def _persist_collection(
     )
 
 
+def _record_collection_failure(collection_model: Any, collector_type: str, timestamp: Any, failure: dict) -> None:
+    """Record a failed bucket only if a concurrent collection hasn't already succeeded."""
+    with contextlib.suppress(Exception), transaction.atomic():
+        collection, created = collection_model.objects.select_for_update().get_or_create(
+            collector_type=collector_type,
+            collection_timestamp=timestamp,
+            defaults=failure,
+        )
+        if not created and collection.status not in ("collected", "processed"):
+            for field, value in failure.items():
+                setattr(collection, field, value)
+            collection.save(update_fields=[*failure, "modified"])
+
+
 def generic_collect_metrics(
     collector_type: str,
     collector_registry: dict[str, dict[str, Any]],
@@ -560,8 +573,6 @@ def generic_collect_metrics(
     post_collect_hook=None,
 ) -> dict[str, Any]:
     """Generic metrics collection for hourly/snapshot collectors with optional rollup processing."""
-    import contextlib
-
     from apps.tasks.models import HourlyMetricsCollection
 
     if collector_type not in collector_registry:
@@ -585,8 +596,8 @@ def generic_collect_metrics(
     try:
         # For snapshot collectors, filter out collection_time (audit-only param, not used by collector)
         actual_collector_kwargs = collector_kwargs.copy() if collector_kwargs else {}
-        if collection_mode == "snapshot" and "collection_time" in actual_collector_kwargs:
-            actual_collector_kwargs.pop("collection_time")
+        if collection_mode == "snapshot":
+            actual_collector_kwargs.pop("collection_time", None)
 
         collector = config["collector_func"](db=db_connection, **actual_collector_kwargs)
         gather_started = timezone.now()
@@ -648,23 +659,18 @@ def generic_collect_metrics(
         # Lock and recheck the bucket so a failure cannot overwrite a concurrent success.
         # Analytics-only collectors deliberately do not use the hourly collection table.
         if config.get("persist_to_hourly", True):
-            with contextlib.suppress(Exception), transaction.atomic():
-                failure = {
+            _record_collection_failure(
+                HourlyMetricsCollection,
+                collector_type,
+                timestamp,
+                {
                     "raw_data": {},
                     "status": "failed",
                     "error_message": str(e),
                     "collection_parameters": collection_params,
                     "task_execution": task_execution_instance,
-                }
-                collection, created = HourlyMetricsCollection.objects.select_for_update().get_or_create(
-                    collector_type=collector_type,
-                    collection_timestamp=timestamp,
-                    defaults=failure,
-                )
-                if not created and collection.status not in ("collected", "processed"):
-                    for field, value in failure.items():
-                        setattr(collection, field, value)
-                    collection.save(update_fields=[*failure, "modified"])
+                },
+            )
 
         return create_task_result(
             "error",

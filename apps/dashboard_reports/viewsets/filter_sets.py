@@ -23,6 +23,7 @@ from apps.dashboard_reports.serializers import FilterSetSerializer
 from apps.tasks.utils import get_db_connection
 
 logger = logging.getLogger(__name__)
+_FILTER_SET_GONE = "Filter set no longer exists."
 
 # AAP-103634 legacy behavior (flagged for product review): mutation now requires change
 # permission; an auditor's global view alone is not a change grant.
@@ -51,7 +52,7 @@ def _request_change_scope(request: Any) -> ReadScope:
 def _verified_controller_ids(db_connection: Any, granted_ansible_ids: Sequence[Any]) -> frozenset[int]:
     """Map granted shared UUIDs to Controller org ids; rejects ambiguity and incomplete mappings."""
     details = fetch_organization_details_for_uuids(db_connection, granted_ansible_ids)
-    missing = {uuid_ for uuid_ in granted_ansible_ids} - {row[2] for row in details}
+    missing = set(granted_ansible_ids) - {row[2] for row in details}
     if missing:
         raise ValueError(
             f"incomplete registry mapping for ansible_ids: {', '.join(str(u) for u in sorted(missing, key=str))}"
@@ -77,7 +78,8 @@ def _build_change_edit_gate(request: Any) -> _ChangeEditGate:
             viewable = _verified_controller_ids(connection, read_scope.organization_ansible_ids)
         editable = _verified_controller_ids(connection, scope.organization_ansible_ids)
         return _ChangeEditGate(scope, viewable, editable)
-    except Exception as exc:  # noqa: BLE001 - fail closed on any scope-resolution failure (AWX unavailable, bad registry)
+    except Exception as exc:
+        # Fail closed if AWX is unavailable or the registry mapping is invalid.
         logger.exception("Failed to resolve the organization change scope")
         return _ChangeEditGate(scope, frozenset(), frozenset(), f"organization scope unavailable: {exc}")
 
@@ -231,10 +233,10 @@ class FilterSetsViewSet(ListModelMixin, CreateModelMixin, UpdateModelMixin, Dest
                 locked = self._locked_owner_rows(user)
                 instance = serializer.instance
                 if not isinstance(instance, FilterSet):
-                    raise NotFound("Filter set no longer exists.")
+                    raise NotFound(_FILTER_SET_GONE)
                 locked_instance = next((fs for fs in locked if fs.pk == instance.pk), None)
                 if locked_instance is None:
-                    raise NotFound("Filter set no longer exists.")
+                    raise NotFound(_FILTER_SET_GONE)
                 serializer.instance = locked_instance
                 old_filters = locked_instance.filters
                 if "filters" in serializer.validated_data:
@@ -263,7 +265,7 @@ class FilterSetsViewSet(ListModelMixin, CreateModelMixin, UpdateModelMixin, Dest
             locked = self._locked_owner_rows(request.user)
             locked_instance = next((fs for fs in locked if fs.pk == instance.pk), None)
             if locked_instance is None:
-                raise NotFound("Filter set no longer exists.")
+                raise NotFound(_FILTER_SET_GONE)
             # Checks before writes: a delete acts on the stored (old) filters.
             _check_filters_allowed(gate, locked_instance.filters, "stored filters")
             self.perform_destroy(locked_instance)

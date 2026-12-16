@@ -27,9 +27,22 @@ LEFT JOIN main_schedule s
 WHERE sjt.job_type = 'cleanup_jobs'
 """
 
-MSSQL_RETENTION_SETTINGS_QUERY = RETENTION_SETTINGS_QUERY.replace(
-    "s.extra_data::jsonb ->> 'days'", "JSON_VALUE(s.extra_data, '$.days')"
-)
+MSSQL_RETENTION_SETTINGS_QUERY = """
+SELECT
+    sjt.job_type,
+    ujt.name AS template_name,
+    s.name AS schedule_name,
+    s.enabled AS schedule_enabled,
+    s.rrule,
+    s.next_run,
+    JSON_VALUE(s.extra_data, '$.days') AS retention_days
+FROM main_systemjobtemplate sjt
+JOIN main_unifiedjobtemplate ujt
+    ON ujt.id = sjt.unifiedjobtemplate_ptr_id
+LEFT JOIN main_schedule s
+    ON s.unified_job_template_id = ujt.id
+WHERE sjt.job_type = 'cleanup_jobs'
+"""
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +108,10 @@ def resolve_retention_days(retention_data: list[dict[str, Any]]) -> int | None:
 def _fetch_retention_settings(db_connection, *, vendor: str = "postgresql") -> list[dict[str, Any]]:
     """Fetch raw Controller cleanup schedule rows without casting ``days`` in SQL."""
     with db_connection.cursor() as cursor:
-        query = MSSQL_RETENTION_SETTINGS_QUERY if vendor == "microsoft" else RETENTION_SETTINGS_QUERY
-        cursor.execute(query)
+        if vendor == "microsoft":
+            cursor.execute(MSSQL_RETENTION_SETTINGS_QUERY)
+        else:
+            cursor.execute(RETENTION_SETTINGS_QUERY)
         columns = [column[0] for column in cursor.description]
         return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
