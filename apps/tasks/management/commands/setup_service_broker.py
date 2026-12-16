@@ -14,6 +14,19 @@ _ROLE_MEMBERSHIP_SQL = (
     "WHERE role_principal.name = 'dispatcherd_runtime' AND member_principal.name = %s"
 )
 
+# Fixed batch: the runtime principal is bound as a parameter and looked up in the
+# catalog; the DDL is built only from the catalog name via QUOTENAME, and an
+# unknown principal aborts the batch via THROW.
+_GRANT_MEMBERSHIP_SQL = (
+    "DECLARE @ddl nvarchar(4000);\n"
+    "SELECT @ddl = N'ALTER ROLE dispatcherd_runtime ADD MEMBER ' + QUOTENAME(name)\n"
+    "FROM sys.database_principals\n"
+    "WHERE name = %s;\n"
+    "IF @ddl IS NULL\n"
+    "    THROW 50001, 'The runtime database principal was not found.', 1;\n"
+    "EXEC sys.sp_executesql @ddl;"
+)
+
 
 def setup_service_broker(
     using: str = "default", *, runtime_principal: str | None = None, output: Callable[[str], None] = print
@@ -53,13 +66,12 @@ def setup_service_broker(
             if principal != "dbo" and (runtime_principal is not None or not is_sysadmin):
                 cursor.execute(_ROLE_MEMBERSHIP_SQL, [principal])
                 if cursor.fetchone() is None:
-                    # SQL Server identifiers escape a closing bracket by doubling it.
-                    quoted_principal = "[" + principal.replace("]", "]]") + "]"
                     try:
-                        cursor.execute(f"ALTER ROLE dispatcherd_runtime ADD MEMBER {quoted_principal}")
+                        cursor.execute(_GRANT_MEMBERSHIP_SQL, [principal])
                     except DatabaseError:
-                        # Another installer may have granted membership since our check.
-                        # Only accept the failure if the intended membership now exists.
+                        # Another installer may have granted membership since our check, or the
+                        # principal may not exist (THROW). Only accept the failure if the
+                        # intended membership now exists.
                         cursor.execute(_ROLE_MEMBERSHIP_SQL, [principal])
                         if cursor.fetchone() is None:
                             raise

@@ -65,7 +65,10 @@ def test_sql_server_setup_installs_objects_and_grants_runtime_role():
     ):
         module.setup_service_broker(output=messages.append)
     provision.assert_called_once_with({"connection_string": "synthetic-connection"})
-    assert any("ALTER ROLE dispatcherd_runtime ADD MEMBER [metrics_user]" in sql for sql, _ in database.statements)
+    grants = [(sql, params) for sql, params in database.statements if "sys.sp_executesql" in sql]
+    assert len(grants) == 1
+    assert grants[0][1] == ["metrics_user"]
+    assert "metrics_user" not in grants[0][0]
     assert all("ROLLBACK IMMEDIATE" not in sql for sql, _ in database.statements)
     assert messages == ["Service Broker objects and runtime access are configured."]
 
@@ -83,13 +86,16 @@ def test_admin_can_grant_broker_access_to_a_separate_runtime_principal():
         patch("dispatcherd.brokers.sqlserver.Broker.setup_database"),
     ):
         module.setup_service_broker(runtime_principal="metrics_runtime", output=lambda _: None)
-    assert any("ALTER ROLE dispatcherd_runtime ADD MEMBER [metrics_runtime]" in sql for sql, _ in database.statements)
+    grants = [(sql, params) for sql, params in database.statements if "sys.sp_executesql" in sql]
+    assert len(grants) == 1
+    assert grants[0][1] == ["metrics_runtime"]
 
 
 @pytest.mark.unit
-def test_runtime_principal_is_escaped_as_one_sql_server_identifier():
+def test_bracket_principal_is_bound_as_parameter_not_interpolated():
     module = importlib.import_module("apps.tasks.management.commands.setup_service_broker")
     database = Database([(True, True), ("dbo", 1), None])
+    principal = "name];evil]--"
     with (
         patch.object(module, "connections", {"default": database}),
         patch(
@@ -98,8 +104,15 @@ def test_runtime_principal_is_escaped_as_one_sql_server_identifier():
         ),
         patch("dispatcherd.brokers.sqlserver.Broker.setup_database"),
     ):
-        module.setup_service_broker(runtime_principal="name];evil", output=lambda _: None)
-    assert any(sql == "ALTER ROLE dispatcherd_runtime ADD MEMBER [name]];evil]" for sql, _ in database.statements)
+        module.setup_service_broker(runtime_principal=principal, output=lambda _: None)
+    grants = [(sql, params) for sql, params in database.statements if "sys.sp_executesql" in sql]
+    assert len(grants) == 1
+    sql, params = grants[0]
+    assert params == [principal]
+    assert principal not in sql
+    assert "QUOTENAME(name)" in sql
+    assert "sys.database_principals" in sql
+    assert "THROW" in sql
 
 
 @pytest.mark.unit
@@ -110,7 +123,7 @@ def test_concurrent_role_grant_is_accepted_only_if_membership_is_confirmed(membe
     class ConcurrentGrantDatabase(Database):
         def execute(self, sql, params=None):
             super().execute(sql, params)
-            if sql.startswith("ALTER ROLE"):
+            if "sys.sp_executesql" in sql:
                 raise DatabaseError("role grant failed")
 
     database = ConcurrentGrantDatabase(
@@ -172,6 +185,47 @@ def test_existing_or_privileged_runtime_access_is_not_regranted(principal_row):
     ):
         module.setup_service_broker(output=lambda _: None)
     assert not any("ALTER ROLE" in sql for sql, _ in database.statements)
+
+
+@pytest.mark.unit
+def test_missing_runtime_principal_fails_instead_of_granting():
+    module = importlib.import_module("apps.tasks.management.commands.setup_service_broker")
+
+    class MissingPrincipalDatabase(Database):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            if "sys.sp_executesql" in sql:
+                # Simulates the batch aborting via THROW for an unknown principal.
+                raise DatabaseError("THROW 50001: principal not found")
+
+    database = MissingPrincipalDatabase([(True, True), ("dbo", 1), None, None])
+    with (
+        patch.object(module, "connections", {"default": database}),
+        patch(
+            "ansible_base.lib.mssql.notify.sql_server_conn_string_from_settings_dict",
+            return_value="synthetic-connection",
+        ),
+        patch("dispatcherd.brokers.sqlserver.Broker.setup_database"),
+        pytest.raises(CommandError, match="Service Broker setup failed"),
+    ):
+        module.setup_service_broker(runtime_principal="ghost_principal", output=lambda _: None)
+    grants = [(sql, params) for sql, params in database.statements if "sys.sp_executesql" in sql]
+    assert len(grants) == 1
+    assert grants[0][1] == ["ghost_principal"]
+    assert "ghost_principal" not in grants[0][0]
+
+
+@pytest.mark.unit
+def test_grant_batch_is_fixed_and_builds_ddl_from_catalog():
+    module = importlib.import_module("apps.tasks.management.commands.setup_service_broker")
+    batch = module._GRANT_MEMBERSHIP_SQL
+    assert batch.count("%s") == 1
+    assert "sys.database_principals" in batch
+    assert "QUOTENAME(name)" in batch
+    assert "nvarchar(4000)" in batch
+    assert "THROW" in batch
+    assert "sys.sp_executesql" in batch
+    assert "ALTER ROLE dispatcherd_runtime ADD MEMBER" in batch
 
 
 @pytest.mark.unit
