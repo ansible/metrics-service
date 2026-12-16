@@ -213,9 +213,7 @@ class TestScopedFilterOptions:
             ("labels", 11, 12),
         ],
     )
-    def test_view_only_dropdown_access(
-        self, route, allowed_id, other_id, unassigned_user, org_a, awx_connection
-    ):
+    def test_view_only_dropdown_access(self, route, allowed_id, other_id, unassigned_user, org_a, awx_connection):
         client = APIClient()
         client.force_authenticate(user=unassigned_user)
         url = reverse(f"v1:{route}-list")
