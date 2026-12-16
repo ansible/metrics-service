@@ -43,13 +43,23 @@ flowchart LR
 ## Authentication and Permissions
 
 Most dashboard endpoints require **Platform Auditor** or system admin
-(`IsSystemAdminOrAuditor` via `BaseAdminViewSet` or equivalent on report views).
+(`IsSystemAdminOrAuditor` via `BaseAdminViewSet`).
+The `/report/` endpoints — the dashboard report table and KPIs, not the whole
+Dashboard UI — are gated by **`CanReadDashboardReport`**: any caller whose RBAC
+read scope is not default-deny may use the six read actions (`list`, `query`,
+`details`, `details_query`, `export`, `export_query`). Read scope derives from a
+**view or change** permission: a global `view` or `change` permission grants a
+global scope (platform admin/auditor), while an org-level `view_automation_dashboard`
+or `change_automation_dashboard` permission (including custom org editors) grants
+an organization-scoped read scope over the caller's allowed orgs. Callers with no
+read scope are denied. All other actions/methods keep the usual admin-or-auditor
+behaviour.
 
 | Audience | Typical role |
 |----------|----------------|
-| Dashboard UI (automation-reports) | Platform Auditor+ |
-| Filter dropdowns / report analytics | Platform Auditor+ |
-| CSV export | Existing dashboard read permission: org Viewer or Org Admin (restricted to allowed orgs); platform admin/auditor still global |
+| Report table and KPIs (`/report/` endpoints) | Non-NONE read scope: global `view`/`change` (platform admin/auditor), or org-level `view_automation_dashboard`/`change_automation_dashboard` (incl. custom org editors), restricted to allowed orgs |
+| CSV export | Same read scope as the other report actions |
+| Other dashboard endpoints (filter options, admin views) | Their existing permissions, unchanged (typically Platform Auditor+) |
 | Saved filter sets | Authenticated users (see `FilterSetsViewSet`) |
 
 See [core-rbac.md](core-rbac.md) for JWT auth and role details.
@@ -73,12 +83,15 @@ Registered in `apps/dashboard_reports/urls.py`:
 
 ### Main report (`/report/`)
 
-`DashboardReportViewSet` — read-only aggregated analytics over `JobData`:
+`DashboardReportViewSet` — read-only aggregated analytics over `JobData`, gated by
+`CanReadDashboardReport` (non-NONE read scope on the six read actions below):
 
-- **List** — paginated report rows with filtering (`DateFilter`, `CustomReportFilter`)
-- **`summary`** action — summary stats, chart data, top users/projects
-- **`export`** action — CSV export via `GET /report/export/`
-- **`export_query`** action — CSV export via `POST /report/export/query/` (read-only POST counterpart for large filter selections)
+- **`list`** — paginated report rows with filtering (`DateFilter`, `CustomReportFilter`)
+- **`query`** — `POST /report/query/`, read-only body counterpart of `list` for large filter selections
+- **`details`** — summary stats, chart data, top users/projects
+- **`details_query`** — `POST /report/details/query/`, read-only body counterpart of `details`
+- **`export`** — CSV export via `GET /report/export/`
+- **`export_query`** — CSV export via `POST /report/export/query/` (read-only POST counterpart for large filter selections)
 
 Query parameters include date ranges, organization/project/template filters,
 and custom period validation via `validate_custom_period_dates`.

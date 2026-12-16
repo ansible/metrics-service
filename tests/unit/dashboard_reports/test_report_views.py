@@ -429,7 +429,7 @@ class TestDashboardReportViewSet:
         assert viewset.get_serializer_class() == ReportDetailSerializer
 
     # Test get_queryset with mocks
-    @patch("apps.dashboard_reports.viewsets.dashboard_report.SubscriptionCost.get")
+    @patch("apps.dashboard_reports.viewsets.dashboard_report.SubscriptionCost.get_or_default")
     @patch("apps.dashboard_reports.viewsets.dashboard_report.JobData.objects")
     def test_get_queryset(self, mock_jobdata, mock_subcost, viewset):
         mock_subcost.return_value.cost_employee_per_minute = 1
@@ -587,7 +587,7 @@ class TestDashboardReportViewSet:
         assert result["job_chart"]["items"][0]["value"] == 5
 
     # Test details endpoint logic with mocks
-    @patch("apps.dashboard_reports.viewsets.dashboard_report.SubscriptionCost.get")
+    @patch("apps.dashboard_reports.viewsets.dashboard_report.SubscriptionCost.get_or_default")
     @patch("apps.dashboard_reports.viewsets.dashboard_report.JobData.objects")
     @patch("apps.dashboard_reports.viewsets.dashboard_report.JobHostSummary.objects")
     @patch.object(DashboardReportViewSet, "get_chart_data")

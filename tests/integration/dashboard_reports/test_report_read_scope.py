@@ -1,6 +1,6 @@
 """Integration tests for read scope enforcement in the report read pipeline.
 
-Existing classes patch permission_classes out; TestExportRealPermissions exercises the real permission classes.
+All read routes are exercised through real (unpatched) permission enforcement.
 """
 
 import csv
@@ -8,7 +8,6 @@ import io
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 from ansible_base.rbac import permission_registry
@@ -23,7 +22,6 @@ from rest_framework.test import APIClient
 from apps.core.models import Organization
 from apps.dashboard_reports.models import JobData, JobStatusChoices, SubscriptionCost, TemplateMetadata
 from apps.dashboard_reports.read_scope import ReadScope, ReadScopeKind, resolve_read_scope
-from apps.dashboard_reports.viewsets.dashboard_report import DashboardReportViewSet
 
 User = get_user_model()
 
@@ -129,6 +127,17 @@ def org_viewer_user(org_a):
 
 
 @pytest.fixture
+def org_editor_user(org_a):
+    user = User.objects.create_user(
+        username="readscope-report-org-editor",
+        email="readscope-report-org-editor@example.com",
+        password="pw",  # noqa: S106
+    )
+    make_custom_role(["change_automation_dashboard"]).give_permission(user, org_a)
+    return user
+
+
+@pytest.fixture
 def auditor_user(db):
     user = User.objects.create_user(
         username="readscope-report-auditor",
@@ -151,6 +160,11 @@ def org_viewer_client(org_viewer_user):
 
 
 @pytest.fixture
+def org_editor_client(org_editor_user):
+    return standalone_client(org_editor_user)
+
+
+@pytest.fixture
 def org_admin_client(org_user):
     return standalone_client(org_user)
 
@@ -165,24 +179,6 @@ def no_roles_client(unassigned_user):
     return standalone_client(unassigned_user)
 
 
-@pytest.fixture
-def org_client(org_user):
-    """Org user client, permission_classes patched out; private client to avoid fixture ordering."""
-    client = APIClient()
-    client.force_authenticate(user=org_user)
-    with patch.object(DashboardReportViewSet, "permission_classes", []):
-        yield client
-
-
-@pytest.fixture
-def unassigned_client(unassigned_user):
-    """Authenticated user with no roles: reaches the view, scope denies everything."""
-    client = APIClient()
-    client.force_authenticate(user=unassigned_user)
-    with patch.object(DashboardReportViewSet, "permission_classes", []):
-        yield client
-
-
 def list_rows(response):
     assert response.status_code == 200
     return response.json()
@@ -194,76 +190,165 @@ def report_params(**extra):
     return params
 
 
+def call_read(route, client, get_url, post_url, **extra):
+    params = report_params(**extra)
+    if route == "get":
+        return client.get(get_url, params)
+    return client.post(post_url, params, format="json")
+
+
 @pytest.mark.integration
 @pytest.mark.django_db
 class TestReportListScope:
-    url = reverse("v1:report-list")
+    get_url = reverse("v1:report-list")
+    post_url = reverse("v1:report-query")
 
-    def test_global_unchanged(self, admin_client, seed_jobs):
-        data = list_rows(admin_client.get(self.url, report_params()))
+    def call(self, route, client, **extra):
+        return call_read(route, client, self.get_url, self.post_url, **extra)
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("global_client_fixture", ["admin_client", "auditor_client"])
+    def test_global_unchanged(self, request, global_client_fixture, seed_jobs, route):
+        client = request.getfixturevalue(global_client_fixture)
+        data = list_rows(self.call(route, client))
         assert data["count"] == 1
         row = data["results"][0]
         assert row["runs"] == 3
         assert Decimal(row["elapsed"]) == Decimal("1000.00")
         assert row["successful_runs"] == 3
 
-    def test_org_scope_limits_to_org_rows(self, org_client, seed_jobs):
-        data = list_rows(org_client.get(self.url, report_params()))
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_limits_to_org_rows(self, request, client_fixture, route, seed_jobs):
+        # Scoped users see only org A rows; the NULL-org job (103) is excluded.
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client))
         assert data["count"] == 1
         row = data["results"][0]
         assert row["runs"] == 1
         assert Decimal(row["elapsed"]) == Decimal("100.00")
 
-    def test_org_scope_ignores_other_org_filter_target(self, org_client, org_b, seed_jobs):
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_ignores_other_org_filter_target(self, request, client_fixture, route, org_b, seed_jobs):
         # Filters may narrow scope, never widen it: org A user asking for org B gets nothing.
-        data = list_rows(org_client.get(self.url, report_params(organization=org_b.id)))
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client, organization=[org_b.id]))
         assert data["count"] == 0
-        data = list_rows(org_client.get(self.url, report_params(or__organization=org_b.id)))
+        data = list_rows(self.call(route, client, or__organization=[org_b.id]))
         assert data["count"] == 0
 
-    def test_org_scope_intersection_with_matching_filter(self, org_client, org_a, seed_jobs):
-        data = list_rows(org_client.get(self.url, report_params(organization=org_a.id)))
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_intersection_with_matching_filter(self, request, client_fixture, route, org_a, seed_jobs):
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client, organization=[org_a.id]))
         assert data["count"] == 1
         assert data["results"][0]["runs"] == 1
 
-    def test_unassigned_user_gets_no_rows(self, unassigned_client, seed_jobs):
-        data = list_rows(unassigned_client.get(self.url, report_params()))
-        assert data["count"] == 0
-        assert data["results"] == []
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_mixed_filter_keeps_only_allowed_org(
+        self, request, client_fixture, route, org_a, org_b, seed_jobs
+    ):
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client, organization=[org_a.id, org_b.id]))
+        assert data["count"] == 1
+        assert data["results"][0]["runs"] == 1
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_unassigned_user_forbidden(self, no_roles_client, seed_jobs, route):
+        assert self.call(route, no_roles_client).status_code == 403
 
 
 @pytest.mark.integration
 @pytest.mark.django_db
 class TestReportDetailsScope:
-    url = reverse("v1:report-details")
+    get_url = reverse("v1:report-details")
+    post_url = reverse("v1:report-details-query")
 
-    def test_global_unchanged(self, admin_client, seed_jobs):
-        data = list_rows(admin_client.get(self.url, report_params()))
+    def call(self, route, client, **extra):
+        return call_read(route, client, self.get_url, self.post_url, **extra)
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("global_client_fixture", ["admin_client", "auditor_client"])
+    def test_global_unchanged(self, request, global_client_fixture, seed_jobs, route):
+        client = request.getfixturevalue(global_client_fixture)
+        data = list_rows(self.call(route, client))
         assert data["total_number_of_job_runs"] == 3
         assert data["total_number_of_successful_jobs"] == 3
         assert data["total_number_of_host_job_runs"] == 21
         assert data["total_hours_of_automation"] == pytest.approx(round(1000 / 3600, 2), abs=0.01)
 
-    def test_org_scope_totals(self, org_client, seed_jobs):
-        data = list_rows(org_client.get(self.url, report_params()))
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_totals(self, request, client_fixture, route, seed_jobs):
+        # Scoped users see only org A (job 101); the NULL-org job (103) is excluded.
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client))
         assert data["total_number_of_job_runs"] == 1
         assert data["total_number_of_successful_jobs"] == 1
         assert data["total_number_of_host_job_runs"] == 3
         assert data["total_hours_of_automation"] == pytest.approx(round(100 / 3600, 2), abs=0.01)
 
-    def test_org_scope_automation_cost_excludes_other_orgs_from_denominator(self, org_client, admin_client, seed_jobs):
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_chart_counts(self, request, client_fixture, route, seed_jobs):
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client))
+        assert sum(item["value"] for item in data["job_chart"]["items"]) == 1
+        assert sum(item["value"] for item in data["host_chart"]["items"]) == 3
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_unauthorized_filter_yields_zeros(self, request, client_fixture, route, org_b, seed_jobs):
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client, organization=[org_b.id]))
+        assert data["total_number_of_job_runs"] == 0
+        assert data["total_number_of_successful_jobs"] == 0
+        assert data["total_number_of_host_job_runs"] == 0
+        assert data["total_hours_of_automation"] == 0
+        assert sum(item["value"] for item in data["job_chart"]["items"]) == 0
+        assert sum(item["value"] for item in data["host_chart"]["items"]) == 0
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    @pytest.mark.parametrize("client_fixture", ["org_viewer_client", "org_editor_client"])
+    def test_org_scope_mixed_filter_keeps_only_allowed_org(
+        self, request, client_fixture, route, org_a, org_b, seed_jobs
+    ):
+        client = request.getfixturevalue(client_fixture)
+        data = list_rows(self.call(route, client, organization=[org_a.id, org_b.id]))
+        assert data["total_number_of_job_runs"] == 1
+        assert data["total_number_of_host_job_runs"] == 3
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_org_scope_automation_cost_excludes_other_orgs_from_denominator(
+        self, org_viewer_client, admin_client, seed_jobs, route
+    ):
         # Scoped denominator (org A only) ≈ global cost; global denominator would dilute 10x.
-        scoped = list_rows(org_client.get(self.url, report_params()))
-        global_data = list_rows(admin_client.get(self.url, report_params()))
+        scoped = list_rows(self.call(route, org_viewer_client))
+        global_data = list_rows(self.call(route, admin_client))
         assert scoped["cost_of_automated_execution"] == pytest.approx(
             global_data["cost_of_automated_execution"], abs=0.01
         )
 
-    def test_unassigned_user_details_are_zero(self, unassigned_client, seed_jobs):
-        data = list_rows(unassigned_client.get(self.url, report_params()))
-        assert data["total_number_of_job_runs"] == 0
-        assert data["total_number_of_host_job_runs"] == 0
-        assert data["cost_of_automated_execution"] == 0
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_unassigned_user_details_forbidden(self, no_roles_client, seed_jobs, route):
+        assert self.call(route, no_roles_client).status_code == 403
+
+
+@pytest.mark.integration
+@pytest.mark.django_db
+class TestReportGetNoWrite:
+    """GET report routes must not create the default SubscriptionCost row (empty table stays empty)."""
+
+    @pytest.mark.parametrize("get_url", [reverse("v1:report-list"), reverse("v1:report-details")])
+    def test_org_viewer_get_does_not_create_subscription_cost(self, org_viewer_client, seed_jobs, get_url):
+        SubscriptionCost.objects.all().delete()
+        assert SubscriptionCost.objects.count() == 0
+        response = org_viewer_client.get(get_url, report_params())
+        assert response.status_code == 200
+        assert SubscriptionCost.objects.count() == 0
 
 
 @pytest.mark.integration

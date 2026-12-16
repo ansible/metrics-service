@@ -481,29 +481,24 @@ class TestQueryEndpointsHaveNoSideEffects:
         assert response.status_code == 200
         assert not SubscriptionCost.objects.exists()
 
-    # The CSV export GET route is non-writing too (both CSV routes use SubscriptionCost.get_or_default());
-    # the JSON GET routes create the default row via SubscriptionCost.get().
+    # No report route writes the default row: the query actions, both CSV routes, and the JSON GET routes
+    # all use SubscriptionCost.get_or_default().
     @pytest.mark.parametrize(
-        ("get_name", "post_name", "get_creates_row"),
+        ("get_name", "post_name"),
         [
-            ("dashboard_reports:report-list", "dashboard_reports:report-query", True),
-            ("dashboard_reports:report-details", "dashboard_reports:report-details-query", True),
-            ("dashboard_reports:report-export", "dashboard_reports:report-export-query", False),
+            ("dashboard_reports:report-list", "dashboard_reports:report-query"),
+            ("dashboard_reports:report-details", "dashboard_reports:report-details-query"),
+            ("dashboard_reports:report-export", "dashboard_reports:report-export-query"),
         ],
         ids=["report", "details", "export"],
     )
-    def test_default_subscription_cost_matches_get(
-        self, admin_client, report_jobs, get_name, post_name, get_creates_row
-    ):
-        """On the empty table the query actions return what GET returns; only the JSON GET routes create the default row."""
+    def test_default_subscription_cost_matches_get(self, admin_client, report_jobs, get_name, post_name):
+        """On the empty table the query actions return what GET returns; no route creates the default row."""
         post_response = admin_client.post(reverse(post_name), data={"report_type": "summary"}, format="json")
         get_response = admin_client.get(reverse(get_name), data={"report_type": "summary"})
 
         assert _payload(post_response) == _payload(get_response)
-        if get_creates_row:
-            assert SubscriptionCost.objects.exists()  # created by GET (SubscriptionCost.get()), not by POST
-        else:
-            assert not SubscriptionCost.objects.exists()  # CSV GET route does not write either
+        assert not SubscriptionCost.objects.exists()
 
     @pytest.mark.parametrize("url_name", QUERY_URL_NAMES)
     def test_configured_subscription_cost_is_used(self, admin_client, report_jobs, url_name):

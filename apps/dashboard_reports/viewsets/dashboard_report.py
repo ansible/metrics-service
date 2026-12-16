@@ -138,16 +138,19 @@ PAGINATION_QUERY_PARAMETERS = [
 ]
 
 
-class CanExportDashboardReport(IsSystemAdminOrAuditorReadQuery):
-    """Allow the export actions for any caller whose read scope is not default-deny.
+READ_ACTIONS = frozenset({"list", "query", "details", "details_query", "export", "export_query"})
 
-    Non-export actions (e.g. unsupported methods on the export routes, where ``view.action`` is
+
+class CanReadDashboardReport(IsSystemAdminOrAuditorReadQuery):
+    """Allow the read actions for any caller whose read scope is not default-deny.
+
+    Non-read actions (e.g. unsupported methods on the report routes, where ``view.action`` is
     ``None``) defer to the read-query permission so they keep the usual 403/405 behaviour.
     """
 
     def has_permission(self, request: Request, view: Any) -> bool:
-        """Grant access unless the caller's read scope is NONE on the export actions; defer to the parent otherwise."""
-        if getattr(view, "action", None) not in {"export", "export_query"}:
+        """Grant access unless the caller's read scope is NONE on the read actions; defer to the parent otherwise."""
+        if getattr(view, "action", None) not in READ_ACTIONS:
             return super().has_permission(request, view)
         return request_read_scope(request).kind is not ReadScopeKind.NONE
 
@@ -499,8 +502,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
     DefaultPaginator), not absolute URLs.
     """
 
-    permission_classes = [IsSystemAdminOrAuditorReadQuery]
-    # POST query actions that only read data (filters in the JSON body); auditors are allowed on them.
+    permission_classes = [CanReadDashboardReport]
+    # POST query actions that only read data (filters in the JSON body); any non-NONE read scope is allowed on them.
     # They must stay free of side effects, see IsSystemAdminOrAuditorReadQuery.
     read_only_query_actions = frozenset({"query", "details_query", "export_query"})
     pagination_class = DashboardReportPagination
@@ -591,13 +594,10 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Return the subscription cost configuration used for the report calculations.
 
-        The read-only query actions and the export action must not write, so they never create the default row
-        (SubscriptionCost.get() does); they use the same default values unsaved instead.
+        Report reads must not write, so this never creates the default row
+        (SubscriptionCost.get() does); it uses the same default values unsaved instead.
         """
-        action = getattr(self, "action", None)
-        if action in self.read_only_query_actions or action == "export":
-            return SubscriptionCost.get_or_default()
-        return SubscriptionCost.get()
+        return SubscriptionCost.get_or_default()
 
     def _read_scope(self) -> ReadScope:
         """Resolve the read scope for the current request, cached on it; default-deny otherwise."""
@@ -736,8 +736,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Same as GET report/, with the filters in the JSON body.
 
-        Read-only query action: it must never write anything (auditors are allowed to call it,
-        see IsSystemAdminOrAuditorReadQuery).
+        Read-only query action: it must never write anything (any non-NONE read scope is allowed,
+        see CanReadDashboardReport).
         """
         return self._report_response()
 
@@ -1097,8 +1097,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Same as GET report/details/, with the filters in the JSON body.
 
-        Read-only query action: it must never write anything (auditors are allowed to call it,
-        see IsSystemAdminOrAuditorReadQuery).
+        Read-only query action: it must never write anything (any non-NONE read scope is allowed,
+        see CanReadDashboardReport).
         """
         return self._details_response()
 
@@ -1202,7 +1202,6 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         detail=False,
         url_path="export",
         renderer_classes=[PassthroughRenderer],
-        permission_classes=[CanExportDashboardReport],
     )
     @require_date_range
     def export(self, request: Request, *args: Any, **kwargs: Any) -> HttpResponse | JsonResponse:
@@ -1225,15 +1224,14 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         url_path="export/query",
         renderer_classes=[PassthroughRenderer],
         parser_classes=[JSONParser],
-        permission_classes=[CanExportDashboardReport],
     )
     @require_date_range
     def export_query(self, request: Request, *args: Any, **kwargs: Any) -> HttpResponse | JsonResponse:
         """
         Same as GET report/export/, with the filters and export options in the JSON body.
 
-        Read-only query action: it must never write anything (its permission is CanExportDashboardReport,
-        which allows any non-NONE read scope).
+        Read-only query action: it must never write anything (any non-NONE read scope is allowed,
+        see CanReadDashboardReport).
         """
         return self._export_response()
 
