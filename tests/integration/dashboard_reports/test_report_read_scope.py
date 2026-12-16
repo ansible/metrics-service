@@ -333,6 +333,24 @@ class TestReportDetailsScope:
         )
 
     @pytest.mark.parametrize("route", ["get", "post"])
+    def test_org_scope_mixed_filter_cost_and_roi_match_org_a_only(
+        self, org_viewer_client, org_a, org_b, seed_jobs, route
+    ):
+        # A+B replay by an A-only viewer must not let B's elapsed dilute the per-second rate.
+        a_only = list_rows(self.call(route, org_viewer_client, organization=[org_a.id]))
+        assert a_only["cost_of_automated_execution"] > 0
+        assert a_only["cost_of_manual_automation"] > 0
+        JobData.objects.filter(job_id=102).update(elapsed=Decimal("4000.00"))
+        mixed = list_rows(self.call(route, org_viewer_client, organization=[org_a.id, org_b.id]))
+        for field in (
+            "cost_of_automated_execution",
+            "cost_of_manual_automation",
+            "total_saving",
+            "total_time_saving",
+        ):
+            assert mixed[field] == pytest.approx(a_only[field], abs=0.01)
+
+    @pytest.mark.parametrize("route", ["get", "post"])
     def test_unassigned_user_details_forbidden(self, no_roles_client, seed_jobs, route):
         assert self.call(route, no_roles_client).status_code == 403
 
@@ -453,6 +471,15 @@ class TestExportRealPermissions:
         org_cost = Decimal(rows[0]["Automation Cost"].replace("$", "").replace(",", ""))
         assert org_cost == pytest.approx(expected, abs=Decimal("0.01"))
         assert SubscriptionCost.objects.count() == 0
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_org_viewer_roi_csv_mixed_filter_matches_org_a_only(
+        self, org_viewer_client, org_a, org_b, seed_jobs, route
+    ):
+        mixed_rows = parse_csv(call_export(route, org_viewer_client, "roi", organization=[org_a.id, org_b.id]))
+        a_only_rows = parse_csv(call_export(route, org_viewer_client, "roi", organization=[org_a.id]))
+        assert len(mixed_rows) == len(a_only_rows) == 1
+        assert mixed_rows == a_only_rows
 
     # Summary/trends scope and org-viewer ROI are covered by the dedicated scope tests above;
     # this checks the ROI CSV shape for the non-viewer roles on both routes.

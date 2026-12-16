@@ -115,6 +115,13 @@ Full CRUD for authenticated users (not limited to auditor-only admin base).
 Singleton-style `SubscriptionCost` record (monthly cost, engineer hourly rate,
 template creation time toggle). List + update for admin/auditor.
 
+### Scoped ROI
+
+ROI and cost-per-elapsed-second figures treat the subscription as a fixed period cost,
+divided by the elapsed seconds of the caller's readable, eligible jobs. Report filters
+only narrow which rows are shown and do not change the rate; unreadable elapsed time
+does not affect the figures.
+
 ### Template metadata (`/template_metadata/`)
 
 Per job-template estimated run time used in cost calculations. Retrieve + update.
