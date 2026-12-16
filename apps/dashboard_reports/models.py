@@ -8,6 +8,7 @@ with related JobLabel and JobHostSummary for storing AWX job execution records.
 
 import calendar
 import decimal
+import json
 import logging
 import uuid
 from collections.abc import Sequence
@@ -17,34 +18,15 @@ from typing import TYPE_CHECKING, Any, Self
 if TYPE_CHECKING:
     from apps.dashboard_reports.read_scope import ReadScope
 
+from ansible_base.lib.abstract_models import CommonModel
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import IntegrityError, models, transaction
 from django.db.models import Case, Exists, F, Lookup, OuterRef, Q, Sum, When
+from django.utils import timezone
 from metrics_utility.library.collectors.dashboard import AWXJobType
 
 from apps.dashboard_reports.job_definition import dashboard_visibility_filter, is_nan, parse_uuid
-
-# Import base classes, handling both DAB and simple fallbacks
-try:
-    from ansible_base.lib.abstract_models import CommonModel
-
-    DAB_AVAILABLE = True
-except ImportError:
-    # Provide simple alternative when DAB is not available
-    DAB_AVAILABLE = False
-
-    class CommonModel(models.Model):
-        """Minimal fallback base model providing created/modified timestamps when DAB is unavailable."""
-
-        created = models.DateTimeField(auto_now_add=True)
-        modified = models.DateTimeField(auto_now=True)
-
-        class Meta:
-            """Mark CommonModel as abstract so it is not created as a DB table."""
-
-            abstract = True
-
 
 logger = logging.getLogger(__name__)
 DEFAULT_TIME_TAKEN_TO_CREATE_AUTOMATION_MINUTES = 60
@@ -370,9 +352,12 @@ class TemplateMetadata(CommonModel):
         """
         instance = cls._lookup_by_id(awx_id) or cls._lookup_or_create_by_name(name, awx_id)
 
-        update_fields = cls._apply_time_estimate_defaults(instance, elapsed)
-        if update_fields:
-            instance.save(update_fields=update_fields)
+        for field in cls._apply_time_estimate_defaults(instance, elapsed):
+            # Conditional update: never overwrite an estimate a user set since the row was read.
+            if not cls.objects.filter(pk=instance.pk, **{f"{field}__isnull": True}).update(
+                **{field: getattr(instance, field)}, modified=timezone.now()
+            ):
+                instance.refresh_from_db(fields=[field])
 
         return instance
 
@@ -416,8 +401,13 @@ class TemplateMetadata(CommonModel):
             try:
                 # Savepoint: a unique violation must not abort the outer transaction.
                 with transaction.atomic():
+                    # Conditional update: only a row that is still a placeholder may be promoted.
+                    if not cls.objects.filter(pk=instance.pk, template_id__lt=0).update(
+                        template_id=awx_id, modified=timezone.now()
+                    ):
+                        # Another writer promoted this placeholder first; use the row of our own ID.
+                        return cls._lookup_by_id(awx_id) or cls._create_with_race_handling(name, awx_id)
                     instance.template_id = awx_id
-                    instance.save(update_fields=["template_id"])
             except IntegrityError:
                 # A concurrent transaction already created the row for this Controller template.
                 return cls.objects.get(template_id=awx_id)
@@ -456,7 +446,7 @@ class TemplateMetadata(CommonModel):
     def _apply_time_estimate_defaults(cls, instance: "TemplateMetadata", elapsed: decimal.Decimal | None) -> list[str]:
         """
         Set default time estimates on instance if they are not already present.
-        Returns the list of field names that were changed (for use with save(update_fields=...)).
+        Returns the names of the fields that were set, so the caller can write each one with a conditional update.
         """
         update_fields = []
         if elapsed is not None and instance.time_taken_manually_execute_minutes is None:
@@ -485,10 +475,10 @@ class JobStatusChoices(models.TextChoices):
 
 class AnyArray(Lookup):
     """
-    ``<column> = ANY(%s)`` with the IDs passed as one Postgres array parameter.
+    Match IDs using one parameter, as a PostgreSQL array or SQL Server JSON array.
 
     Used instead of ``__in`` for ID filters, which can hold thousands of IDs (large report filter
-    selections): the IDs are bound as one array parameter instead of one placeholder per ID.
+    selections): the IDs are bound as one parameter instead of one placeholder per ID.
     Used directly as a filter expression, e.g. ``qs.filter(AnyArray(F("template_id"), ids))``;
     it is not registered as a field lookup.
     """
@@ -499,6 +489,17 @@ class AnyArray(Lookup):
         """Render ``lhs = ANY(%s)`` with the right-hand side as a single list parameter."""
         lhs, lhs_params = self.process_lhs(compiler, connection)
         return f"{lhs} = ANY(%s)", [*lhs_params, list(self.rhs)]
+
+    def as_microsoft(self, compiler: Any, connection: Any) -> tuple[str, list[Any]]:
+        """Use one JSON parameter, ignoring values that cannot match an integer ID."""
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+        # These dashboard ID columns are IntegerFields (SQL Server int). Filtering out
+        # unrepresentable IDs is essential: NULL in an IN set would poison NOT IN.
+        # lhs is compiled by Django; the IDs are bound, not interpolated.
+        sql = (
+            f"{lhs} IN (SELECT TRY_CONVERT(int, [value]) FROM OPENJSON(%s) WHERE TRY_CONVERT(int, [value]) IS NOT NULL)"  # noqa: S608
+        )
+        return sql, [*lhs_params, json.dumps(list(self.rhs))]
 
 
 # Report filter field -> JobData ID column (labels are matched through JobLabel instead).

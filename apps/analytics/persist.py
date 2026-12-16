@@ -35,7 +35,12 @@ def _get_cluster_id(db_connection: Any) -> str | None:
 
     try:
         with db_connection.cursor() as cursor:
-            cursor.execute("SELECT value FROM conf_setting WHERE key = %s", ["INSTALL_UUID"])
+            query = (
+                "SELECT value FROM conf_setting WHERE [key] = %s"
+                if getattr(db_connection, "vendor", None) == "microsoft"
+                else "SELECT value FROM conf_setting WHERE key = %s"
+            )
+            cursor.execute(query, ["INSTALL_UUID"])
             row = cursor.fetchone()
         if not row or not row[0]:
             return None

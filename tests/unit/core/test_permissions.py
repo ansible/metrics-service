@@ -1,15 +1,18 @@
 """Unit tests for apps.core.permissions.IsSystemAdminOrAuditorReadQuery."""
 
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import AnonymousUser
 from rest_framework.test import APIRequestFactory
 
 from apps.core.permissions import IsSystemAdminOrAuditorReadQuery
-from apps.dashboard_reports.viewsets.dashboard_report import DashboardReportViewSet
+from apps.dashboard_reports.read_scope import ReadScope, ReadScopeKind
+from apps.dashboard_reports.viewsets.dashboard_report import CanReadDashboardReport, DashboardReportViewSet
 
 QUERY_ACTIONS = frozenset({"query", "details_query", "export_query"})
+READ_ACTIONS = frozenset({"list", "query", "details", "details_query", "export", "export_query"})
 WRITE_METHODS = ("post", "put", "patch", "delete")
 
 
@@ -72,10 +75,44 @@ class TestIsSystemAdminOrAuditorReadQuery:
 
 @pytest.mark.unit
 class TestDashboardReportViewSetPermissionConfig:
-    """DashboardReportViewSet uses the read-query permission for exactly its POST query actions."""
+    """DashboardReportViewSet gates its six read actions on a non-NONE read scope."""
 
     def test_permission_classes(self):
-        assert DashboardReportViewSet.permission_classes == [IsSystemAdminOrAuditorReadQuery]
+        assert DashboardReportViewSet.permission_classes == [CanReadDashboardReport]
 
     def test_read_only_query_actions(self):
         assert DashboardReportViewSet.read_only_query_actions == QUERY_ACTIONS
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestCanReadDashboardReport:
+    """The read actions require a non-NONE read scope; anything else defers to the read-query permission."""
+
+    def _has_permission(self, user, method: str, action: str | None, scope) -> bool:
+        request = getattr(APIRequestFactory(), method)("/")
+        request.user = user
+        request._read_scope = scope
+        view = SimpleNamespace(action=action)
+        return CanReadDashboardReport().has_permission(request, view)
+
+    @pytest.mark.parametrize("action", sorted(READ_ACTIONS))
+    def test_non_none_read_scope_allowed_on_read_actions(self, rando, action):
+        scope = ReadScope(ReadScopeKind.ORGANIZATIONS, (uuid4(),))
+        assert self._has_permission(rando, "get", action, scope) is True
+
+    @pytest.mark.parametrize("action", sorted(READ_ACTIONS))
+    def test_none_read_scope_forbidden_on_read_actions(self, rando, action):
+        assert self._has_permission(rando, "get", action, ReadScope()) is False
+
+    def test_global_scope_allowed_on_read_actions(self, rando):
+        assert self._has_permission(rando, "get", "list", ReadScope(ReadScopeKind.GLOBAL)) is True
+
+    @pytest.mark.parametrize("method", WRITE_METHODS)
+    def test_non_read_actions_fall_back_to_superclass(self, platform_auditor, method):
+        """Actions outside the six defer to IsSystemAdminOrAuditorReadQuery (auditor writes stay forbidden)."""
+        scope = ReadScope(ReadScopeKind.GLOBAL)
+        assert self._has_permission(platform_auditor, method, "create", scope) is False
+
+    def test_unauthenticated_forbidden(self):
+        assert self._has_permission(AnonymousUser(), "get", "list", ReadScope()) is False

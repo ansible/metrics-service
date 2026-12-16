@@ -20,6 +20,7 @@ from apps.dashboard_reports.read_scope import (
     allowed_organization_ids_for_request,
     apply_read_scope,
     request_read_scope,
+    resolve_change_scope,
     resolve_read_scope,
 )
 
@@ -138,10 +139,101 @@ def test_org_member_role_denied(db, org):
 
 
 @pytest.mark.unit
-def test_change_only_role_denied(db, org):
+def test_change_only_role_grants_view_and_change_scope(db, org):
+    # Direct role fixture: the public API rejects change-only custom roles.
     user = User.objects.create_user(username="readscope-change")
     make_custom_role(["change_automation_dashboard"]).give_permission(user, org)
+    read_scope = resolve_read_scope(user)
+    assert read_scope.kind is ReadScopeKind.ORGANIZATIONS
+    assert read_scope.organization_ansible_ids == (org_resource(org).ansible_id,)
+    change_scope = resolve_change_scope(user)
+    assert change_scope.kind is ReadScopeKind.ORGANIZATIONS
+    assert change_scope.organization_ansible_ids == (org_resource(org).ansible_id,)
+
+
+@pytest.mark.unit
+def test_change_only_role_without_resource_denied(db, org):
+    user = User.objects.create_user(username="readscope-change-noreg")
+    make_custom_role(["change_automation_dashboard"]).give_permission(user, org)
+    drop_resource(org)
     assert resolve_read_scope(user).kind is ReadScopeKind.NONE
+    assert resolve_change_scope(user).kind is ReadScopeKind.NONE
+
+
+@pytest.mark.unit
+def test_mixed_view_a_change_b(db, org, other_org):
+    user = User.objects.create_user(username="readscope-mixed-read-change")
+    # DAB-supported grants: view-only custom role on A, Organization Admin (view+change) on B.
+    make_custom_role(["view_automation_dashboard"]).give_permission(user, org)
+    RoleDefinition.objects.get(name="Organization Admin").give_permission(user, other_org)
+    read_scope = resolve_read_scope(user)
+    assert read_scope.kind is ReadScopeKind.ORGANIZATIONS
+    assert set(read_scope.organization_ansible_ids) == {
+        org_resource(org).ansible_id,
+        org_resource(other_org).ansible_id,
+    }
+    change_scope = resolve_change_scope(user)
+    assert change_scope.kind is ReadScopeKind.ORGANIZATIONS
+    assert change_scope.organization_ansible_ids == (org_resource(other_org).ansible_id,)
+
+
+@pytest.mark.unit
+def test_view_only_custom_role_grants_no_change_scope(db, org):
+    user = User.objects.create_user(username="readscope-view-nochange")
+    make_custom_role(["view_automation_dashboard"]).give_permission(user, org)
+    assert resolve_change_scope(user).kind is ReadScopeKind.NONE
+
+
+@pytest.mark.unit
+def test_platform_auditor_global_read_not_change(db, org):
+    user = User.objects.create_user(username="readscope-auditor-nochange")
+    RoleDefinition.objects.get(name="Platform Auditor").give_global_permission(user)
+    assert resolve_read_scope(user).kind is ReadScopeKind.GLOBAL
+    assert resolve_change_scope(user).kind is ReadScopeKind.NONE
+
+
+@pytest.mark.unit
+def test_explicit_global_change_grants_global_view_and_change(db, org):
+    # Direct role fixture: global change-only roles are not creatable via the public API.
+    user = User.objects.create_user(username="readscope-global-change")
+    rd = RoleDefinition.objects.create(
+        name=f"ReadScope Global Change {uuid.uuid4().hex[:8]}", content_type=None, managed=False
+    )
+    rd.permissions.add(*DABPermission.objects.filter(codename="change_automation_dashboard"))
+    rd.give_global_permission(user)
+    assert resolve_read_scope(user).kind is ReadScopeKind.GLOBAL
+    assert resolve_change_scope(user).kind is ReadScopeKind.GLOBAL
+
+
+@pytest.mark.unit
+def test_superuser_global_change(db, org):
+    user = User.objects.create_superuser(username="readscope-root-change", email="root@example.com", password="pw")
+    assert resolve_change_scope(user).kind is ReadScopeKind.GLOBAL
+
+
+@pytest.mark.unit
+def test_anonymous_user_change_denied(db):
+    assert resolve_change_scope(AnonymousUser()).kind is ReadScopeKind.NONE
+
+
+@pytest.mark.unit
+def test_none_user_change_denied():
+    assert resolve_change_scope(None).kind is ReadScopeKind.NONE
+
+
+@pytest.mark.unit
+def test_unassigned_user_change_denied(db, org):
+    user = User.objects.create_user(username="readscope-unassigned-change")
+    assert resolve_change_scope(user).kind is ReadScopeKind.NONE
+
+
+@pytest.mark.unit
+def test_org_admin_change_scope(db, org):
+    user = User.objects.create_user(username="readscope-admin-change")
+    RoleDefinition.objects.get(name="Organization Admin").give_permission(user, org)
+    scope = resolve_change_scope(user)
+    assert scope.kind is ReadScopeKind.ORGANIZATIONS
+    assert scope.organization_ansible_ids == (org_resource(org).ansible_id,)
 
 
 @pytest.mark.unit

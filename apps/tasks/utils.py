@@ -2,14 +2,32 @@
 Utility functions for task management and execution.
 """
 
+import contextlib
 import logging
 from datetime import UTC
 from typing import Any
 
+from ansible_base.lib.mssql.vendor import is_mssql
 from django.db import transaction
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
+
+# Engine string of DAB's transparent Microsoft SQL Server backend, as configured through
+# METRICS_SERVICE_DATABASES__default__ENGINE. Checked without opening a connection.
+MSSQL_ENGINE = "ansible_base.backends.mssql"
+
+
+def default_database_is_sql_server() -> bool:
+    """
+    Return True when the service's own database is configured for Microsoft SQL Server.
+
+    Reads the configured engine only, so no database connection or round-trip is needed;
+    safe to call during task registration and in task entry points before any SQL.
+    """
+    from django.conf import settings
+
+    return getattr(settings, "DATABASES", {}).get("default", {}).get("ENGINE") == MSSQL_ENGINE
 
 
 def ignore_database_override(task_name: str, kwargs: dict[str, Any]) -> None:
@@ -318,14 +336,14 @@ def parse_datetime_string(date_str: str | None) -> Any:
 _AWX_PROBE_TABLES = ("main_unifiedjob",)
 
 
-def _check_db_ready(connection, probe_tables):
+def _check_db_ready(connection, probe_tables, *, vendor="postgresql"):
     """Return True if at least one probe table exists in the database."""
     with connection.cursor() as cursor:
         for table in probe_tables:
-            cursor.execute(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = %s)",
-                [table],
-            )
+            if vendor == "microsoft":
+                cursor.execute("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = %s", [table])
+            else:
+                cursor.execute("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = %s)", [table])
             if cursor.fetchone()[0]:
                 return True
     return False
@@ -333,17 +351,16 @@ def _check_db_ready(connection, probe_tables):
 
 def get_db_connection(db_name: str = "awx"):
     """
-    Get a raw database connection that supports PostgreSQL COPY commands.
+    Get a collector connection for the selected database.
 
-    Django's CursorDebugWrapper doesn't support the COPY command, so we need
-    to use the raw connection for metrics-utility collectors that use COPY
-    for efficient data extraction.
+    PostgreSQL uses its raw connection to retain COPY support. SQL Server uses
+    the Django wrapper so its cursor translates parameters and returns tuples.
 
     Args:
         db_name: Database name from Django settings (default: 'awx')
 
     Returns:
-        Raw database connection object (psycopg3 connection)
+        The raw psycopg3 connection or the Django SQL Server connection wrapper.
 
     Note:
         DO NOT CLOSE the returned connection. It is a Django-managed singleton
@@ -372,6 +389,8 @@ def get_db_connection(db_name: str = "awx"):
 
     django_connection.ensure_connection()
 
+    if is_mssql(django_connection):
+        return django_connection
     return django_connection.connection
 
 
@@ -387,9 +406,15 @@ def awx_db_ready() -> bool:
         True if at least one AWX probe table exists, False otherwise
     """
     try:
+        from django.db import connections
+
         # Use get_db_connection() to inherit stale-connection recovery logic
         # (SELECT 1 probe + reconnect), preventing false negatives on transient stale connections
         raw_conn = get_db_connection("awx")
+        django_connection = connections["awx"]
+        if is_mssql(django_connection):
+            # Django's cursor translates %s placeholders to pyodbc's qmark style.
+            return _check_db_ready(django_connection, _AWX_PROBE_TABLES, vendor="microsoft")
         return _check_db_ready(raw_conn, _AWX_PROBE_TABLES)
     except Exception as e:
         logger.debug(f"AWX DB readiness check failed: {e}")
@@ -398,7 +423,7 @@ def awx_db_ready() -> bool:
 
 def run_with_lock(lock_key: str, task_name: str, fn, **kwargs):
     """
-    Execute a task function under a PostgreSQL advisory lock.
+    Execute a task function under a database advisory lock.
 
     If the lock cannot be acquired (another instance of the same task is running),
     returns an error result which triggers auto-retry.
@@ -410,12 +435,21 @@ def run_with_lock(lock_key: str, task_name: str, fn, **kwargs):
         **kwargs: Arguments to pass to fn
     """
     from django.db import close_old_connections, connection
-    from metrics_utility.library.lock import lock
 
     # Close any stale/unusable connections before acquiring lock
     close_old_connections()
 
-    with lock(lock_key, wait=False, db=connection) as acquired:
+    if is_mssql(connection):
+        from ansible_base.lib.utils.db import advisory_lock
+
+        task_lock = advisory_lock(lock_key, wait=False)
+    else:
+        # Preserve the existing PostgreSQL lock IDs and rolling-upgrade behavior.
+        from metrics_utility.library.lock import lock
+
+        task_lock = lock(lock_key, wait=False, db=connection)
+
+    with task_lock as acquired:
         if not acquired:
             msg = f"Could not acquire lock '{lock_key}' — another {task_name} instance is running"
             logger.warning(msg)
@@ -514,6 +548,20 @@ def _persist_collection(
     )
 
 
+def _record_collection_failure(collection_model: Any, collector_type: str, timestamp: Any, failure: dict) -> None:
+    """Record a failed bucket only if a concurrent collection hasn't already succeeded."""
+    with contextlib.suppress(Exception), transaction.atomic():
+        collection, created = collection_model.objects.select_for_update().get_or_create(
+            collector_type=collector_type,
+            collection_timestamp=timestamp,
+            defaults=failure,
+        )
+        if not created and collection.status not in ("collected", "processed"):
+            for field, value in failure.items():
+                setattr(collection, field, value)
+            collection.save(update_fields=[*failure, "modified"])
+
+
 def generic_collect_metrics(
     collector_type: str,
     collector_registry: dict[str, dict[str, Any]],
@@ -525,8 +573,6 @@ def generic_collect_metrics(
     post_collect_hook=None,
 ) -> dict[str, Any]:
     """Generic metrics collection for hourly/snapshot collectors with optional rollup processing."""
-    import contextlib
-
     from apps.tasks.models import HourlyMetricsCollection
 
     if collector_type not in collector_registry:
@@ -550,8 +596,8 @@ def generic_collect_metrics(
     try:
         # For snapshot collectors, filter out collection_time (audit-only param, not used by collector)
         actual_collector_kwargs = collector_kwargs.copy() if collector_kwargs else {}
-        if collection_mode == "snapshot" and "collection_time" in actual_collector_kwargs:
-            actual_collector_kwargs.pop("collection_time")
+        if collection_mode == "snapshot":
+            actual_collector_kwargs.pop("collection_time", None)
 
         collector = config["collector_func"](db=db_connection, **actual_collector_kwargs)
         gather_started = timezone.now()
@@ -613,23 +659,18 @@ def generic_collect_metrics(
         # Lock and recheck the bucket so a failure cannot overwrite a concurrent success.
         # Analytics-only collectors deliberately do not use the hourly collection table.
         if config.get("persist_to_hourly", True):
-            with contextlib.suppress(Exception), transaction.atomic():
-                failure = {
+            _record_collection_failure(
+                HourlyMetricsCollection,
+                collector_type,
+                timestamp,
+                {
                     "raw_data": {},
                     "status": "failed",
                     "error_message": str(e),
                     "collection_parameters": collection_params,
                     "task_execution": task_execution_instance,
-                }
-                collection, created = HourlyMetricsCollection.objects.select_for_update().get_or_create(
-                    collector_type=collector_type,
-                    collection_timestamp=timestamp,
-                    defaults=failure,
-                )
-                if not created and collection.status not in ("collected", "processed"):
-                    for field, value in failure.items():
-                        setattr(collection, field, value)
-                    collection.save(update_fields=[*failure, "modified"])
+                },
+            )
 
         return create_task_result(
             "error",

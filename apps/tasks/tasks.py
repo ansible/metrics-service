@@ -668,7 +668,10 @@ TASK_METADATA = {
     "daily_reconcile_dashboard_data": {
         "queue": "dashboard",
         "category": _DASHBOARD_REPORTS_CATEGORY,
-        "description": "Check one UTC day of dashboard data against the Controller and repair missing jobs, host summaries and labels",
+        "description": (
+            "Check one UTC day of dashboard data against the Controller and repair missing jobs, host "
+            "summaries and labels (not available on Microsoft SQL Server in this Technology Preview)"
+        ),
         "parameters": {
             "date": {
                 "type": "string",

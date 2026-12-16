@@ -9,13 +9,16 @@ from datetime import UTC, datetime
 from functools import wraps
 from typing import Any
 
+from ansible_base.lib.mssql.vendor import is_mssql
 from ansible_base.rest_pagination import DefaultPaginator
 from dateutil.relativedelta import relativedelta
+from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import models
+from django.db import connections, models
 from django.db.models import Case, Count, F, OuterRef, Q, QuerySet, Subquery, Sum, Value, When
 from django.db.models.functions import Cast, Coalesce, Trunc
 from django.http import HttpResponse, JsonResponse
+from django.utils import timezone
 from django_generate_series.models import generate_series  # PostgreSQL-only; revisit if other DB support is added
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
@@ -43,7 +46,7 @@ from apps.dashboard_reports.filters import (
     validate_custom_period_dates,
 )
 from apps.dashboard_reports.models import JobData, JobHostSummary, JobLabel, JobStatusChoices, SubscriptionCost
-from apps.dashboard_reports.read_scope import ReadScope, apply_read_scope, request_read_scope
+from apps.dashboard_reports.read_scope import ReadScope, ReadScopeKind, apply_read_scope, request_read_scope
 from apps.dashboard_reports.serializers import (
     ReportDetailSerializer,
     ReportQuerySerializer,
@@ -133,6 +136,23 @@ PAGINATION_QUERY_PARAMETERS = [
         ),
     ),
 ]
+
+
+READ_ACTIONS = frozenset({"list", "query", "details", "details_query", "export", "export_query"})
+
+
+class CanReadDashboardReport(IsSystemAdminOrAuditorReadQuery):
+    """Allow the read actions for any caller whose read scope is not default-deny.
+
+    Non-read actions (e.g. unsupported methods on the report routes, where ``view.action`` is
+    ``None``) defer to the read-query permission so they keep the usual 403/405 behaviour.
+    """
+
+    def has_permission(self, request: Request, view: Any) -> bool:
+        """Grant access unless the caller's read scope is NONE on the read actions; defer to the parent otherwise."""
+        if getattr(view, "action", None) not in READ_ACTIONS:
+            return super().has_permission(request, view)
+        return request_read_scope(request).kind is not ReadScopeKind.NONE
 
 
 class PassthroughRenderer(BaseRenderer):
@@ -482,8 +502,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
     DefaultPaginator), not absolute URLs.
     """
 
-    permission_classes = [IsSystemAdminOrAuditorReadQuery]
-    # POST query actions that only read data (filters in the JSON body); auditors are allowed on them.
+    permission_classes = [CanReadDashboardReport]
+    # POST query actions that only read data (filters in the JSON body); any non-NONE read scope is allowed on them.
     # They must stay free of side effects, see IsSystemAdminOrAuditorReadQuery.
     read_only_query_actions = frozenset({"query", "details_query", "export_query"})
     pagination_class = DashboardReportPagination
@@ -574,12 +594,10 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Return the subscription cost configuration used for the report calculations.
 
-        The read-only query actions must not write, so they never create the default row
-        (SubscriptionCost.get() does); they use the same default values unsaved instead.
+        Report reads must not write, so this never creates the default row
+        (SubscriptionCost.get() does); it uses the same default values unsaved instead.
         """
-        if getattr(self, "action", None) in self.read_only_query_actions:
-            return SubscriptionCost.get_or_default()
-        return SubscriptionCost.get()
+        return SubscriptionCost.get_or_default()
 
     def _read_scope(self) -> ReadScope:
         """Resolve the read scope for the current request, cached on it; default-deny otherwise."""
@@ -718,8 +736,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Same as GET report/, with the filters in the JSON body.
 
-        Read-only query action: it must never write anything (auditors are allowed to call it,
-        see IsSystemAdminOrAuditorReadQuery).
+        Read-only query action: it must never write anything (any non-NONE read scope is allowed,
+        see CanReadDashboardReport).
         """
         return self._report_response()
 
@@ -832,6 +850,35 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
             result["host_chart"]["items"].append({"label": row.term, "value": row.hosts})
         return result
 
+    def _get_mssql_chart_data(self, start_date: datetime, end_date: datetime, kind: str) -> dict[str, Any]:
+        """Aggregate once and fill the same inclusive UTC series as PostgreSQL."""
+        database = connections[JobData.objects.db]
+        # mssql-django truncates non-UTC values using a current fixed offset, not
+        # the offset at each row's timestamp. Refuse to silently misbucket DST.
+        if not settings.USE_TZ or database.timezone_name != "UTC" or timezone.get_current_timezone_name() != "UTC":
+            raise NotImplementedError("SQL Server chart grouping requires UTC database and active timezone settings")
+
+        integer = models.BigIntegerField()
+        rows = (
+            self._filter_raw_jobdata_queryset(JobData.objects.all())
+            .order_by()
+            .values(date=Trunc("finished", kind=kind, output_field=models.DateTimeField(), tzinfo=UTC))
+            .annotate(
+                runs=Cast(Sum(Cast(Value(1), output_field=integer)), output_field=integer),
+                hosts=Cast(Sum(Cast("num_hosts", output_field=integer)), output_field=integer),
+            )
+        )
+        by_date = {row["date"]: row for row in rows}
+        result = {"host_chart": {"kind": kind, "items": []}, "job_chart": {"kind": kind, "items": []}}
+        step = relativedelta(**{f"{kind}s": 1})
+        term = start_date
+        while term <= end_date:
+            row = by_date.get(term, {})
+            result["job_chart"]["items"].append({"label": term, "value": row.get("runs", 0)})
+            result["host_chart"]["items"].append({"label": term, "value": row.get("hosts") or 0})
+            term += step
+        return result
+
     def get_chart_data(self) -> dict[str, Any]:
         """
         Returns chart data for jobs and hosts over a time range, grouped by kind (hour, day, month, year).
@@ -840,12 +887,15 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         if not start_date or not end_date or not kind:
             return {"host_chart": {"kind": "", "items": []}, "job_chart": {"kind": "", "items": []}}
 
+        if is_mssql(connections[JobData.objects.db]):
+            return self._get_mssql_chart_data(start_date, end_date, kind)
+
         job_chart_qs, host_chart_qs = self._prepare_chart_querysets(kind)
 
         # Generate a time series from start_date to end_date using PostgreSQL's generate_series function.
         # - start/stop: Define the date range boundaries
         # - step: Interval between each point (e.g., "1 hours", "1 days", "1 months", "1 years")
-        # - span: Number of intervals to include beyond the stop date (buffer for edge cases)
+        # - span: Used for range fields, not DateTimeField terms; stop is inclusive
         # - output_field: Ensures the series generates DateTimeField values
         # The resulting queryset contains a 'term' column with each timestamp in the series.
         date_sequence_queryset = generate_series(
@@ -1047,8 +1097,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Same as GET report/details/, with the filters in the JSON body.
 
-        Read-only query action: it must never write anything (auditors are allowed to call it,
-        see IsSystemAdminOrAuditorReadQuery).
+        Read-only query action: it must never write anything (any non-NONE read scope is allowed,
+        see CanReadDashboardReport).
         """
         return self._details_response()
 
@@ -1147,7 +1197,12 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
             ),
         },
     )
-    @action(methods=["get"], detail=False, url_path="export", renderer_classes=[PassthroughRenderer])
+    @action(
+        methods=["get"],
+        detail=False,
+        url_path="export",
+        renderer_classes=[PassthroughRenderer],
+    )
     @require_date_range
     def export(self, request: Request, *args: Any, **kwargs: Any) -> HttpResponse | JsonResponse:
         """Exports report data as CSV based on the specified report type and format query parameters."""
@@ -1175,8 +1230,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Same as GET report/export/, with the filters and export options in the JSON body.
 
-        Read-only query action: it must never write anything (auditors are allowed to call it,
-        see IsSystemAdminOrAuditorReadQuery).
+        Read-only query action: it must never write anything (any non-NONE read scope is allowed,
+        see CanReadDashboardReport).
         """
         return self._export_response()
 

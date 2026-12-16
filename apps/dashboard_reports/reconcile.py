@@ -44,7 +44,7 @@ from apps.dashboard_reports.tasks import (
     _store_dashboard_page,
     sync_dashboard_host_summaries,
 )
-from apps.tasks.utils import create_task_result, get_db_connection, log_task_execution
+from apps.tasks.utils import create_task_result, default_database_is_sql_server, get_db_connection, log_task_execution
 
 logger = logging.getLogger(__name__)
 
@@ -632,12 +632,16 @@ def daily_reconcile_dashboard_data(**kwargs: Any) -> dict[str, Any]:
     Check one UTC day of dashboard data against the Controller and repair missing jobs, host summaries and labels.
 
     Runs daily for the previous UTC day; the scheduler pins ``date`` so retries check the same day.
+    Not scheduled on Microsoft SQL Server in this Technology Preview (see ``postgres_only`` in
+    ``apps/tasks/task_groups.py``).
 
     Result ``reconcile_status``:
 
     - ``completed``: the day matched or the gaps were repaired;
-    - ``skipped``: another run of the day holds the lock or ``DASHBOARD_COLLECTION`` is disabled. When hooks of
-      the day may still be running it is also ``skipped``, but returned as an error so the task is retried;
+    - ``skipped``: another run of the day holds the lock, ``DASHBOARD_COLLECTION`` is disabled,
+      or the database is Microsoft SQL Server (reconciliation is PostgreSQL-only in this
+      Technology Preview). When hooks of the day may still be running it is also ``skipped``,
+      but returned as an error so the task is retried;
     - ``failed``: Controller error or a failed repair; returned as an error so the task is retried.
 
     Args:
@@ -653,7 +657,25 @@ def daily_reconcile_dashboard_data(**kwargs: Any) -> dict[str, Any]:
         _save_telemetry_details(TASK_NAME, False, (time.monotonic() - started_at) * 1000, 0, None, None)
         return create_task_result("error", error=f"Invalid reconciliation parameters: {e}")
 
-    report = ReconcileReport(day=day.isoformat())
+    # Checked here as well because manually created tasks have no schedule gating: the
+    # reconciliation path (advisory lock, ordered string aggregation, per-minute digests)
+    # is PostgreSQL-only in this Technology Preview. Skip before any lock or SQL instead of
+    # failing at the first PostgreSQL statement.
+    skip_reason = (
+        "reconciliation is not supported on Microsoft SQL Server in this Technology Preview"
+        if default_database_is_sql_server()
+        else None
+    )
+    report = ReconcileReport(
+        day=day.isoformat(), reconcile_status=SKIPPED if skip_reason else COMPLETED, skip_reason=skip_reason
+    )
+    if skip_reason:
+        _save_telemetry_details(TASK_NAME, True, (time.monotonic() - started_at) * 1000, 0, None, None)
+        log_task_execution(
+            task_name=TASK_NAME, operation="completed", details=f"Reconciliation of {report.day} skipped: {skip_reason}"
+        )
+        return create_task_result("success", data=report.to_data())
+
     log_task_execution(task_name=TASK_NAME, operation="processing", details=f"Reconciling dashboard data of {day}")
 
     try:

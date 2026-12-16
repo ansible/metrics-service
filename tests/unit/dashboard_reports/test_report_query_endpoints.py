@@ -481,14 +481,24 @@ class TestQueryEndpointsHaveNoSideEffects:
         assert response.status_code == 200
         assert not SubscriptionCost.objects.exists()
 
-    @pytest.mark.parametrize(("get_name", "post_name"), ENDPOINTS)
+    # No report route writes the default row: the query actions, both CSV routes, and the JSON GET routes
+    # all use SubscriptionCost.get_or_default().
+    @pytest.mark.parametrize(
+        ("get_name", "post_name"),
+        [
+            ("dashboard_reports:report-list", "dashboard_reports:report-query"),
+            ("dashboard_reports:report-details", "dashboard_reports:report-details-query"),
+            ("dashboard_reports:report-export", "dashboard_reports:report-export-query"),
+        ],
+        ids=["report", "details", "export"],
+    )
     def test_default_subscription_cost_matches_get(self, admin_client, report_jobs, get_name, post_name):
-        """On the empty table the query actions return what GET returns with the default row it creates."""
+        """On the empty table the query actions return what GET returns; no route creates the default row."""
         post_response = admin_client.post(reverse(post_name), data={"report_type": "summary"}, format="json")
         get_response = admin_client.get(reverse(get_name), data={"report_type": "summary"})
 
-        assert SubscriptionCost.objects.exists()  # created by GET (SubscriptionCost.get()), not by POST
         assert _payload(post_response) == _payload(get_response)
+        assert not SubscriptionCost.objects.exists()
 
     @pytest.mark.parametrize("url_name", QUERY_URL_NAMES)
     def test_configured_subscription_cost_is_used(self, admin_client, report_jobs, url_name):

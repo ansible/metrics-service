@@ -4,9 +4,9 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
 from ansible_base.rest_pagination import DefaultPaginator
 from rest_framework import status
+from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
@@ -22,6 +22,15 @@ from apps.tasks.utils import get_db_connection
 logger = logging.getLogger(__name__)
 
 
+class HasDashboardReadScope(BasePermission):
+    """Require dashboard read access to at least one organization or globally."""
+
+    message = "You do not have permission to view dashboard filter options."
+
+    def has_permission(self, request: Request, view: Any) -> bool:
+        return request_read_scope(request).kind is not ReadScopeKind.NONE
+
+
 class FilterOptionsViewSet(GenericViewSet):
     """
     Base ViewSet for AWX filter dropdowns (labels, organizations, projects, job templates).
@@ -31,7 +40,7 @@ class FilterOptionsViewSet(GenericViewSet):
     awx_query_function: Callable[..., tuple[list[dict[str, Any]], int]] | None = None  # To be defined in subclasses
     versioning_class = None  # Disable versioning for this viewset
     pagination_class = DefaultPaginator
-    permission_classes = [IsSystemAdminOrAuditor]
+    permission_classes = [IsAuthenticated, HasDashboardReadScope]
 
     list_error_msg = "Failed to fetch records"
     retrieve_error_msg = "Failed to fetch record"

@@ -177,11 +177,13 @@ class DashboardCollectionStatusViewSet(ViewSet):
         initial_collection_status reflects the status of the one-shot initial collection task:
         "pending", "running", "completed", "failed", or "cancelled".
         """
-        is_system_admin_or_auditor = IsSystemAdminOrAuditor().has_permission(request, self)
         enabled = get_feature_enabled_from_db("DASHBOARD_COLLECTION", default=True)
         show_leaderboard = get_feature_enabled_from_db("SHOW_LEADERBOARD", default=True)
-        show_dashboard = get_feature_enabled_from_db("SHOW_DASHBOARD", default=True) and is_system_admin_or_auditor
         scope = request_read_scope(request)
+        show_dashboard = get_feature_enabled_from_db("SHOW_DASHBOARD", default=True) and scope.kind in (
+            ReadScopeKind.GLOBAL,
+            ReadScopeKind.ORGANIZATIONS,
+        )
         scope_label = _SCOPE_LABELS.get(scope.kind, "none")
         organizations = _organization_access(request, scope)
         last_sync = None
@@ -225,7 +227,7 @@ class DashboardCollectionStatusViewSet(ViewSet):
                 "initial_collection_status": initial_collection_status,
                 "min_collection_timestamp": min_collection_timestamp,
                 "show_leaderboard": show_leaderboard,  # toggle-able by admins/system-auditors
-                "show_dashboard": show_dashboard,  # only if user == admin
+                "show_dashboard": show_dashboard,
                 "scope": scope_label,
                 "organizations": organizations,
             }

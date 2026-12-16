@@ -288,6 +288,12 @@ Each run checks one UTC day (`00:00`–`24:00`), by default the previous one. Th
 `task_data.date` (at dispatch, or on the first attempt of a manual run), so retries check the same
 day. Another day can be checked by passing `date`.
 
+On Microsoft SQL Server (Technology Preview) the reconciliation schedule is not registered, and
+manual runs return `skipped` with the reason
+`reconciliation is not supported on Microsoft SQL Server in this Technology Preview`: the
+per-minute digest and its aggregation queries are PostgreSQL-specific. Hourly collection,
+backfill and the dashboard reports are unaffected.
+
 Retries: `max_attempts = 6`, `retry_delay_seconds = 1800` (30 min, 1 h, 2 h, 4 h, 8 h; about
 15.5 h in total).
 
@@ -414,9 +420,6 @@ jobs of the batch are counted as failed, including jobs that had no local rows l
 `collect_dashboard_reports_data` performed scheduled incremental sync from
 the last known timestamp. Ongoing sync now uses hooks. The function remains in
 `TASK_FUNCTIONS` for manual/API invocation only — it is **not** in `task_groups.py`.
-
-`DASHBOARD_COLLECTION.COLLECTION_SCHEDULE_CRON` in `apps/settings/defaults.py`
-(`"0 */6 * * *"`) is unused legacy configuration from the pre-hook design.
 
 ## Cleanup Tasks
 

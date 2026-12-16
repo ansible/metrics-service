@@ -204,6 +204,34 @@ def awx_connection(awx_tables):
 @pytest.mark.integration
 @pytest.mark.django_db
 class TestScopedFilterOptions:
+    @pytest.mark.parametrize(
+        ("route", "allowed_id", "other_id"),
+        [
+            ("organizations", 1, 2),
+            ("projects", 101, 102),
+            ("templates", 1, 2),
+            ("labels", 11, 12),
+        ],
+    )
+    def test_view_only_dropdown_access(self, route, allowed_id, other_id, unassigned_user, org_a, awx_connection):
+        client = APIClient()
+        client.force_authenticate(user=unassigned_user)
+        url = reverse(f"v1:{route}-list")
+        assert client.get(url).status_code == 403
+
+        ct = permission_registry.content_type_model.objects.get_for_model(Organization)
+        role = RoleDefinition.objects.create(name="Dashboard options viewer", content_type=ct, managed=False)
+        role.permissions.add(role.permissions.model.objects.get(content_type=ct, codename="view_automation_dashboard"))
+        role.give_permission(unassigned_user, org_a)
+        client.force_authenticate(user=User.objects.get(pk=unassigned_user.pk))
+
+        response = client.get(url)
+        assert response.status_code == 200
+        assert response.data["count"] == 1
+        assert [row["id"] for row in response.data["results"]] == [allowed_id]
+        assert client.get(reverse(f"v1:{route}-detail", kwargs={"pk": allowed_id})).status_code == 200
+        assert client.get(reverse(f"v1:{route}-detail", kwargs={"pk": other_id})).status_code == 404
+
     def test_organizations_list_scoped_to_authorized_orgs(self, org_client, awx_connection):
         response = org_client.get(reverse("v1:organizations-list"))
         assert response.status_code == 200

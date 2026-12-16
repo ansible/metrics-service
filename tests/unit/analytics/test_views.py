@@ -1,13 +1,14 @@
 """Tests for the read-only analytics API."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.analytics.models import AnalyticsPayload, APIUsageCounter
-from apps.analytics.v1.views import _fail_stale
+from apps.analytics.v1.views import _fail_stale, live_collector_tasks
 from apps.tasks.models import Task, TaskExecution
 
 pytestmark = [pytest.mark.unit, pytest.mark.django_db]
@@ -634,6 +635,43 @@ def test_collect_does_not_requeue_a_failed_window_while_another_is_in_flight(aut
     assert retry.status_code == 409
     assert retry.json()["task_id"] == live.json()["task_id"]
     assert Task.objects.get(pk=failed.json()["task_id"]).status == "failed"
+
+
+def test_requeue_path_uses_the_backend_aware_lookup(authenticated_client):
+    """Requeueing a failed window must use the same lookup as a new window.
+
+    The failure this replaces: ``_settle`` ran the containment lookup before
+    retrying, so on SQL Server every retry of a failed on-demand collection
+    raised ``NotSupportedError`` -> HTTP 500, even with nothing else in flight.
+
+    A PostgreSQL test cannot reproduce that compile error (the statement
+    compiles here), so this asserts the call site delegates to the helper with
+    the requeued task excluded. The helper's SQL Server compilation is covered
+    in ``test_blocking_task_mssql.py``.
+    """
+    failed = _collect(
+        authenticated_client,
+        UNIFIED,
+        {"since": "2026-08-17T10:00:00Z", "until": "2026-08-17T11:00:00Z"},
+    )
+    failed_pk = failed.json()["task_id"]
+    Task.objects.filter(pk=failed_pk).update(status="failed")
+    live = _collect(
+        authenticated_client,
+        UNIFIED,
+        {"since": "2026-08-17T11:00:00Z", "until": "2026-08-17T12:00:00Z"},
+    )
+
+    with patch("apps.analytics.v1.views.live_collector_tasks", wraps=live_collector_tasks) as lookup:
+        retry = _collect(
+            authenticated_client,
+            UNIFIED,
+            {"since": "2026-08-17T10:00:00Z", "until": "2026-08-17T11:00:00Z"},
+        )
+
+    assert retry.status_code == 409
+    assert retry.json()["task_id"] == live.json()["task_id"]
+    assert lookup.call_args.kwargs["exclude_pk"] == failed_pk
 
 
 def test_collect_reuses_completed_window_while_another_is_in_flight(authenticated_client):
