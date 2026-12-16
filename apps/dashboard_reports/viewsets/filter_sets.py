@@ -153,6 +153,9 @@ class FilterSetsViewSet(ListModelMixin, CreateModelMixin, UpdateModelMixin, Dest
     object mapping parameters to arrays of strings). The stored (old) and effective new filters are both
     checked on update; deletion checks the stored filters.
 
+    Listing additionally requires a dashboard read scope: a caller with no dashboard permission gets 403;
+    authenticated view-only callers and global readers may list their own filter sets.
+
     Endpoints:
         GET    api/v1/dashboard_reports/filter_sets - list all filter sets (with pagination)
         POST   api/v1/dashboard_reports/filter_sets - create a new filter set entry
@@ -170,6 +173,12 @@ class FilterSetsViewSet(ListModelMixin, CreateModelMixin, UpdateModelMixin, Dest
     permission_classes = [IsAuthenticated]
     serializer_class = FilterSetSerializer
     pagination_class = DefaultPaginator
+
+    def check_permissions(self, request: Request) -> None:
+        """Require a dashboard read scope for list requests; other actions use the default checks."""
+        super().check_permissions(request)
+        if self.action == "list" and request_read_scope(request).kind is ReadScopeKind.NONE:
+            raise PermissionDenied("You do not have permission to view saved filter sets.")
 
     def get_queryset(self) -> QuerySet[FilterSet]:
         """Return filter sets belonging to the currently authenticated user."""

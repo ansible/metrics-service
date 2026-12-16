@@ -301,3 +301,28 @@ class TestMixedViewEditWriteScope:
         after = mixed_client.post(self.url, create_payload("B Set 2", FILTERS_B), format="json")
         assert after.status_code == 403
         assert FilterSet.objects.filter(user=mixed_user).count() == 1
+
+
+@pytest.mark.integration
+@pytest.mark.django_db
+class TestListReadScope:
+    url = reverse("v1:filter_sets-list")
+
+    def test_view_only_lists_exactly_own_filter_set(self, view_only_client, view_only_user, other_user):
+        own = seed_filter_set(view_only_user, "Mine", FILTERS_A)
+        seed_filter_set(other_user, "Theirs", FILTERS_A)
+
+        response = view_only_client.get(self.url)
+
+        assert response.status_code == 200
+        assert response.data["count"] == 1
+        assert [entry["id"] for entry in response.data["results"]] == [own.pk]
+
+    def test_authenticated_user_without_dashboard_permission_denied(self, other_user):
+        seed_filter_set(other_user, "Theirs", FILTERS_A)
+        client = APIClient()
+        client.force_authenticate(user=other_user)
+
+        response = client.get(self.url)
+
+        assert response.status_code == 403
