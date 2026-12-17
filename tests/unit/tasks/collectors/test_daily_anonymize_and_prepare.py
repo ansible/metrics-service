@@ -14,7 +14,9 @@ from unittest.mock import patch
 import pytest
 from django.utils import timezone
 
+from apps.analytics.models import APIUsageCounter
 from apps.tasks.collectors.daily_anonymize_and_prepare import daily_anonymize_and_prepare
+from apps.tasks.segment_types import segment_payload_adapter
 
 
 @pytest.mark.unit
@@ -22,35 +24,23 @@ from apps.tasks.collectors.daily_anonymize_and_prepare import daily_anonymize_an
 class TestDailyAnonymizeAndPrepare:
     """Test daily_anonymize_and_prepare task."""
 
-    @patch("metrics_utility.anonymized_rollups.anonymize_rollups")
     @patch("apps.tasks.collectors.daily_anonymize_and_prepare.generate_salt")
-    def test_success_path_creates_payload(self, mock_generate_salt, mock_anonymize_rollups, daily_summary_factory):
+    def test_success_path_creates_payload(self, mock_generate_salt, daily_summary_factory):
         """Test successful anonymization creates AnonymizedMetricsPayload."""
         # Arrange
         summary_date = timezone.now().date() - timedelta(days=1)
         mock_salt = "test-salt-123"
         mock_generate_salt.return_value = mock_salt
+        APIUsageCounter.record_request(summary_date, "reports", 2)
 
         daily_summary = daily_summary_factory(
             summary_date=summary_date,
             status="aggregated",
-            aggregated_metrics={
-                "job_host_summary_service": {"test": "rollup1"},
-                "main_jobevent_service": {"test": "rollup2"},
-                "unified_jobs": {"test": "rollup3"},
-                "execution_environments": {"test": "rollup4"},
-                "credentials_service": {"test": "rollup5"},
-            },
+            aggregated_metrics={},
             hourly_collections_count=24,
             missing_hours=[],
             aggregation_completed_at=timezone.now(),
         )
-
-        mock_anonymized = {
-            "statistics": {"total": 100},
-            "jobs_by_template": [],
-        }
-        mock_anonymize_rollups.return_value = mock_anonymized
 
         # Act
         result = daily_anonymize_and_prepare(summary_date=summary_date.isoformat())
@@ -67,9 +57,8 @@ class TestDailyAnonymizeAndPrepare:
         assert payload.status == "pending"
         assert payload.daily_summary == daily_summary
 
-        # Verify anonymized data includes required sections
-        assert "statistics" in payload.anonymized_data
-        assert "summary_metadata" in payload.anonymized_data
+        segment_payload_adapter().validate_python(payload.anonymized_data, strict=True)
+        assert payload.anonymized_data["api_usage_telemetry"]["by_endpoint"]["reports"]["2xx"] == 1
 
     @patch("metrics_utility.anonymized_rollups.anonymize_rollups")
     @patch("apps.tasks.collectors.daily_anonymize_and_prepare.generate_salt")

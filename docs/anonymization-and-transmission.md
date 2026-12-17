@@ -219,6 +219,26 @@ Event name default: `Controller Metrics Daily Rollup` (or test suffix).
 Controller events include `properties.version: "v1"` so downstream consumers can
 identify the payload schema independently of the event name.
 
+## Segment Payload Contract
+
+The final payload sent through Segment combines the `AnonymizedPayload` contract
+provided by `metrics-utility` with `summary_metadata`, `dashboard_telemetry`,
+`leaderboard_telemetry`, and `api_usage_telemetry`. Generate its OpenAPI schema with:
+
+```bash
+make generate-segment-schema
+```
+
+The canonical generated schema is stored at
+`tools/segment-schema/metrics-service.yaml`; pull-request checks regenerate it
+and fail if the committed file is stale.
+
+Validate a captured payload with:
+
+```bash
+uv run python tools/validate_segment_contract.py path/to/payload.json
+```
+
 ## Opt-Out
 
 Customers can disable upstream transmission while keeping local collection:
