@@ -22,6 +22,10 @@ generate-openapi-schema:
 	@echo "Generating OpenAPI schema..."
 	bash tools/generate-openapi.sh
 
+generate-data-dictionary:
+	@echo "Generating Markdown analytics data dictionary..."
+	uv run --frozen python tools/generate_data_dictionary.py
+
 # Validate committed OpenAPI schema files against OpenAPI 3.0 spec (no server required)
 validate-openapi-schema: generate-openapi-schema
 	@echo "Validating generated OpenAPI schema files..."
@@ -30,7 +34,7 @@ validate-openapi-schema: generate-openapi-schema
 	@echo "✓ OpenAPI schema files are valid!"
 
 help:
-	@echo help test coverage lint fix sync-requirements requirements-check generate-openapi-schema validate-openapi-schema compose compose-service compose-pytest-svc clean psql
+	@echo help test coverage lint fix sync-requirements requirements-check generate-openapi-schema generate-data-dictionary validate-openapi-schema compose compose-service compose-pytest-svc clean psql
 
 test:
 	uv run pytest -s -v
@@ -65,4 +69,4 @@ clean:
 psql:
 	$(COMPOSE_CMD) -f $(METRICS_UTILITY_COMPOSE) exec postgres psql -U awx
 
-.PHONY: help test coverage lint fix sync-requirements requirements requirements-check generate-openapi-schema validate-openapi-schema compose compose-service compose-pytest-svc clean psql
+.PHONY: help test coverage lint fix sync-requirements requirements requirements-check generate-openapi-schema generate-data-dictionary validate-openapi-schema compose compose-service compose-pytest-svc clean psql

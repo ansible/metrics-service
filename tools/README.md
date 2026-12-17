@@ -2,6 +2,8 @@ Developer tools, unrelated to production.
 
 - `tasks/` — task dashboard and runner scripts (talk to local API)
 - `dev.sh` — dev server with auto-reload (runserver + dispatcherd + scheduler)
+- `generate_data_dictionary.py` — generate the Markdown analytics data dictionary from OpenAPI
+- `generate-openapi.sh` — regenerate OpenAPI and the Markdown analytics data dictionary
 - `seed-awx-demo.sql` — disposable AWX data for exercising collectors locally
 
 Seed the local AWX database after starting the compose stack:

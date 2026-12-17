@@ -300,8 +300,19 @@ bash tools/generate-openapi.sh
 This will write/update:
 - `tools/openapi-schema/openapi.yaml`
 - `tools/openapi-schema/openapi.json`
+- `docs/analytics-data-dictionary.md`
 
 Commit these files along with any API changes.
+
+To regenerate only the Markdown dictionary from the committed JSON schema:
+
+```bash
+uv run --frozen python tools/generate_data_dictionary.py
+```
+
+The OpenAPI files use local `/api/v1/` paths. The generated dictionary documents
+the platform-mounted analytics paths as `/api/metrics/v1/`; the platform health
+check is `/metrics/health/`, not `/api/metrics/v1/health/`.
 
 #### Validating the schema
 
