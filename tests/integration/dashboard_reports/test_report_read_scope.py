@@ -8,6 +8,7 @@ import io
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 import pytest
 from ansible_base.rbac import permission_registry
@@ -20,7 +21,13 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from apps.core.models import Organization
-from apps.dashboard_reports.models import JobData, JobStatusChoices, SubscriptionCost, TemplateMetadata
+from apps.dashboard_reports.models import (
+    JobData,
+    JobStatusChoices,
+    SubscriptionCost,
+    TemplateMetadata,
+    TemplateMetadataOverride,
+)
 from apps.dashboard_reports.read_scope import ReadScope, ReadScopeKind, resolve_read_scope
 
 User = get_user_model()
@@ -135,6 +142,39 @@ def org_editor_user(org_a):
     )
     make_custom_role(["change_automation_dashboard"]).give_permission(user, org_a)
     return user
+
+
+@pytest.fixture
+def org_editor_b_user(org_a):
+    user = User.objects.create_user(
+        username="readscope-report-org-editor-b",
+        email="readscope-report-org-editor-b@example.com",
+        password="pw",  # noqa: S106
+    )
+    make_custom_role(["change_automation_dashboard"]).give_permission(user, org_a)
+    return user
+
+
+@pytest.fixture
+def org_editor_b_client(org_editor_b_user):
+    return standalone_client(org_editor_b_user)
+
+
+@pytest.fixture
+def multi_org_editor_user(org_a, org_b):
+    user = User.objects.create_user(
+        username="readscope-report-multi-org-editor",
+        email="readscope-report-multi-org-editor@example.com",
+        password="pw",  # noqa: S106
+    )
+    make_custom_role(["change_automation_dashboard"]).give_permission(user, org_a)
+    make_custom_role(["change_automation_dashboard"]).give_permission(user, org_b)
+    return user
+
+
+@pytest.fixture
+def multi_org_editor_client(multi_org_editor_user):
+    return standalone_client(multi_org_editor_user)
 
 
 @pytest.fixture
@@ -477,3 +517,232 @@ class TestExportRealPermissions:
         org_ids = {"org_a": [org_a.id], "org_b": [org_b.id], "mixed": [org_a.id, org_b.id]}[which]
         rows = parse_csv(call_export("post", org_viewer_client, "summary", organization=org_ids))
         assert len(rows) == expected_rows
+
+
+PATCH_AWX_CONNECTION = "apps.dashboard_reports.viewsets.template_metadata.get_db_connection"
+PATCH_AWX_ORG_DETAILS = "apps.dashboard_reports.viewsets.template_metadata.fetch_organization_details_for_uuids"
+
+
+@pytest.mark.integration
+@pytest.mark.django_db
+class TestScopedOverrideInReports:
+    """
+    A scoped (?organization=<Controller org id>) template_metadata PATCH must flow into the
+    report cost math for the caller only: the caller's report reflects the override, an
+    also-granted editor without an override falls back to the shared values, and other
+    users (global admin) are unchanged. The AWX registry lookup is mocked; everything
+    else (authz, linkage witness, override write, report aggregation) is real.
+    """
+
+    get_url = reverse("v1:report-details")
+    post_url = reverse("v1:report-details-query")
+    list_url = reverse("v1:report-list")
+
+    def call_details(self, route, client, **extra):
+        return call_read(route, client, self.get_url, self.post_url, **extra)
+
+    def _scoped_patch(self, client, org, template_metadata, **fields):
+        url = f"/api/v1/dashboard_reports/template_metadata/{template_metadata.pk}/?organization={org.id}"
+        details = [(org.id, org.name, org_resource(org).ansible_id)]
+        with (
+            patch(PATCH_AWX_CONNECTION),
+            patch(PATCH_AWX_ORG_DETAILS, return_value=details),
+        ):
+            return client.patch(url, fields, format="json")
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_scoped_patch_changes_editor_report_details(
+        self, org_editor_client, org_editor_user, org_a, template_metadata, seed_jobs, route
+    ):
+        before = list_rows(self.call_details(route, org_editor_client))
+        assert before["total_number_of_job_runs"] == 1
+        assert before["cost_of_manual_automation"] == pytest.approx(30.0)  # shared estimate
+        assert before["total_time_saving"] == pytest.approx(0.31, abs=0.01)
+
+        response = self._scoped_patch(
+            org_editor_client,
+            org_a,
+            template_metadata,
+            time_taken_manually_execute_minutes=120,
+            time_taken_create_automation_minutes=50,
+        )
+        assert response.status_code == 200
+
+        # Shared row untouched; override written for (user, org A, template).
+        template_metadata.refresh_from_db()
+        assert template_metadata.time_taken_manually_execute_minutes == 30
+        assert template_metadata.time_taken_create_automation_minutes == 10
+        override = TemplateMetadataOverride.objects.get(
+            user=org_editor_user,
+            organization_ansible_id=org_resource(org_a).ansible_id,
+            template_metadata=template_metadata,
+        )
+        assert override.time_taken_manually_execute_minutes == 120
+        assert override.time_taken_create_automation_minutes == 50
+
+        after = list_rows(self.call_details(route, org_editor_client))
+        assert after["total_number_of_job_runs"] == before["total_number_of_job_runs"]
+        assert after["cost_of_manual_automation"] == pytest.approx(120.0)
+        assert after["total_time_saving"] == pytest.approx(1.14, abs=0.01)
+        # Create estimate 10 -> 50 minutes at 1.00/minute; subscription term unchanged.
+        assert after["cost_of_automated_execution"] == pytest.approx(
+            before["cost_of_automated_execution"] + 40.0, abs=0.01
+        )
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_scoped_patch_null_field_falls_back_to_shared_field_by_field(
+        self, org_editor_client, org_editor_user, org_a, template_metadata, seed_jobs, route
+    ):
+        before = list_rows(self.call_details(route, org_editor_client))
+        response = self._scoped_patch(
+            org_editor_client,
+            org_a,
+            template_metadata,
+            time_taken_manually_execute_minutes=120,
+        )
+        assert response.status_code == 200
+        # Null create field stays null on the override and falls back to the shared 10.
+        override = TemplateMetadataOverride.objects.get(
+            user=org_editor_user,
+            organization_ansible_id=org_resource(org_a).ansible_id,
+            template_metadata=template_metadata,
+        )
+        assert override.time_taken_manually_execute_minutes == 120
+        assert override.time_taken_create_automation_minutes is None
+        after = list_rows(self.call_details(route, org_editor_client))
+        assert after["cost_of_automated_execution"] == pytest.approx(before["cost_of_automated_execution"], abs=0.01)
+        assert after["total_time_saving"] == pytest.approx(1.81, abs=0.01)
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_also_granted_editor_without_override_falls_back_to_shared(
+        self, org_editor_b_client, org_editor_client, org_a, template_metadata, seed_jobs, route
+    ):
+        b_before = list_rows(self.call_details(route, org_editor_b_client))
+        response = self._scoped_patch(
+            org_editor_client,
+            org_a,
+            template_metadata,
+            time_taken_manually_execute_minutes=120,
+            time_taken_create_automation_minutes=50,
+        )
+        assert response.status_code == 200
+        b_after = list_rows(self.call_details(route, org_editor_b_client))
+        assert b_after["total_number_of_job_runs"] == b_before["total_number_of_job_runs"]
+        for key in (
+            "cost_of_manual_automation",
+            "cost_of_automated_execution",
+            "total_time_saving",
+            "total_saving",
+        ):
+            assert b_after[key] == pytest.approx(b_before[key], abs=0.01)
+        assert b_after["cost_of_manual_automation"] == pytest.approx(30.0)
+
+    @pytest.mark.parametrize("route", ["get", "post"])
+    def test_global_user_unchanged(
+        self, admin_client, auditor_client, org_editor_client, org_a, template_metadata, seed_jobs, route
+    ):
+        admin_before = list_rows(self.call_details(route, admin_client))
+        auditor_before = list_rows(self.call_details(route, auditor_client))
+        response = self._scoped_patch(
+            org_editor_client,
+            org_a,
+            template_metadata,
+            time_taken_manually_execute_minutes=120,
+            time_taken_create_automation_minutes=50,
+        )
+        assert response.status_code == 200
+        for client, before in ((admin_client, admin_before), (auditor_client, auditor_before)):
+            after = list_rows(self.call_details(route, client))
+            assert after["total_number_of_job_runs"] == before["total_number_of_job_runs"]
+            for key in (
+                "cost_of_manual_automation",
+                "cost_of_automated_execution",
+                "total_time_saving",
+                "total_saving",
+            ):
+                assert after[key] == pytest.approx(before[key], abs=0.01)
+
+    def test_template_reused_across_orgs_manual_differing_reports_null_estimate(
+        self, multi_org_editor_client, org_a, org_b, template_metadata, seed_jobs
+    ):
+        before = list_rows(self.call_details("get", multi_org_editor_client))
+        # Override manual in org A only; org B jobs keep the shared estimate (manual differs).
+        response = self._scoped_patch(
+            multi_org_editor_client,
+            org_a,
+            template_metadata,
+            time_taken_manually_execute_minutes=120,
+        )
+        assert response.status_code == 200
+
+        response = multi_org_editor_client.get(self.list_url, report_params())
+        data = list_rows(response)
+        # One row per template; no single per-run manual estimate across disagreeing jobs.
+        assert data["count"] == 1
+        row = data["results"][0]
+        assert row["runs"] == 2
+        assert Decimal(row["elapsed"]) == Decimal("500.00")
+        assert row["time_taken_manually_execute_minutes"] is None
+        # Create estimate is uniform (shared 10 everywhere): reported as-is.
+        assert row["time_taken_create_automation_minutes"] == 10
+        # Manual costs sum the per-job effective estimates: 120 + 30 at 1.00/minute.
+        assert Decimal(row["manual_costs"]) == Decimal("150.00")
+
+        after = list_rows(self.call_details("get", multi_org_editor_client))
+        assert after["total_number_of_job_runs"] == 2
+        assert after["cost_of_manual_automation"] == pytest.approx(150.0)
+        assert before["cost_of_manual_automation"] == pytest.approx(60.0)
+        # Σ manual minutes = (120 + 30) * 60 = 9000s; minus elapsed 500 and shared create 10*60.
+        assert after["total_time_saving"] == pytest.approx(round((9000 - 500 - 600) / 3600, 2), abs=0.01)
+
+    def test_template_reused_across_orgs_create_differing_charges_creation_once(
+        self, multi_org_editor_client, org_a, org_b, template_metadata, seed_jobs
+    ):
+        before = list_rows(self.call_details("get", multi_org_editor_client))
+        # Override creation minutes in org A only; org B jobs keep the shared 10.
+        response = self._scoped_patch(
+            multi_org_editor_client,
+            org_a,
+            template_metadata,
+            time_taken_create_automation_minutes=50,
+        )
+        assert response.status_code == 200
+
+        response = multi_org_editor_client.get(self.list_url, report_params())
+        data = list_rows(response)
+        assert data["count"] == 1
+        row = data["results"][0]
+        assert row["runs"] == 2
+        assert row["time_taken_manually_execute_minutes"] == 30  # uniform manual estimate kept
+        assert row["time_taken_create_automation_minutes"] == 50  # MAX effective creation minutes, once
+
+        after = list_rows(self.call_details("get", multi_org_editor_client))
+        # Creation cost charged once per template row, not once per effective-estimate set.
+        assert after["cost_of_automated_execution"] == pytest.approx(
+            before["cost_of_automated_execution"] + 40.0, abs=0.01
+        )
+        # The max estimate is subtracted from time savings exactly once.
+        assert before["total_time_saving"] == pytest.approx(round(2500 / 3600, 2), abs=0.01)
+        assert after["total_time_saving"] == pytest.approx(round(100 / 3600, 2), abs=0.01)
+
+    def test_creation_estimate_ignored_when_template_creation_time_disabled(
+        self, multi_org_editor_client, org_a, org_b, template_metadata, seed_jobs
+    ):
+        SubscriptionCost.objects.all().delete()
+        SubscriptionCost.objects.create(
+            monthly_subscription_cost=Decimal("5000.00"),
+            engineer_avg_hourly_rate=Decimal("60.00"),
+            include_template_creation_time_in_costs=False,
+        )
+        before = list_rows(self.call_details("get", multi_org_editor_client))
+        response = self._scoped_patch(
+            multi_org_editor_client,
+            org_a,
+            template_metadata,
+            time_taken_create_automation_minutes=50,
+        )
+        assert response.status_code == 200
+        after = list_rows(self.call_details("get", multi_org_editor_client))
+        # Toggle off: the creation estimate is ignored by the cost math entirely.
+        assert after["cost_of_automated_execution"] == pytest.approx(before["cost_of_automated_execution"], abs=0.01)
+        assert after["total_time_saving"] == pytest.approx(before["total_time_saving"], abs=0.01)
