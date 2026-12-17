@@ -29,8 +29,11 @@ validate-openapi-schema: generate-openapi-schema
 	@uv run openapi-spec-validator tools/openapi-schema/openapi.json
 	@echo "✓ OpenAPI schema files are valid!"
 
+generate-segment-schema:
+	uv run --frozen python tools/generate_segment_schema.py --output tools/segment-schema/metrics-service.yaml
+
 help:
-	@echo help test coverage lint fix sync-requirements requirements-check generate-openapi-schema validate-openapi-schema compose compose-service compose-pytest-svc clean psql
+	@echo help test coverage lint fix sync-requirements requirements-check generate-openapi-schema validate-openapi-schema generate-segment-schema compose compose-service compose-pytest-svc clean psql
 
 test:
 	uv run pytest -s -v
@@ -65,4 +68,4 @@ clean:
 psql:
 	$(COMPOSE_CMD) -f $(METRICS_UTILITY_COMPOSE) exec postgres psql -U awx
 
-.PHONY: help test coverage lint fix sync-requirements requirements requirements-check generate-openapi-schema validate-openapi-schema compose compose-service compose-pytest-svc clean psql
+.PHONY: help test coverage lint fix sync-requirements requirements requirements-check generate-openapi-schema validate-openapi-schema generate-segment-schema compose compose-service compose-pytest-svc clean psql

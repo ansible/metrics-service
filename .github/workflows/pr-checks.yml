@@ -72,6 +72,21 @@ jobs:
         run: |
           uv run ruff format --check
 
+      - name: "Check Segment payload schema is up to date"
+        run: |
+          make generate-segment-schema
+          if ! git diff --exit-code -- tools/segment-schema/metrics-service.yaml; then
+            echo "::error::Run 'make generate-segment-schema' and commit the updated schema."
+            exit 1
+          fi
+          uv run --frozen python -c "
+          from openapi_spec_validator import validate
+          import yaml
+          with open('tools/segment-schema/metrics-service.yaml') as schema_file:
+              validate(yaml.safe_load(schema_file))
+          print('Segment payload schema is valid')
+          "
+
       - name: "Check for missing migrations"
         env:
           METRICS_SERVICE_DATABASES__default__HOST: localhost
