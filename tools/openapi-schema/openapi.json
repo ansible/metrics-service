@@ -3461,7 +3461,7 @@
         "/api/v1/dashboard_reports/template_metadata/{id}/": {
             "get": {
                 "operationId": "dashboard_reports_template_metadata_retrieve",
-                "description": "Returns a specific template metadata by ID.",
+                "description": "Returns a specific template metadata by ID. With ?organization=<ID>, returns the caller's effective values (user-specific override over the shared values).",
                 "summary": "Get specific template metadata ID.",
                 "parameters": [
                     {
@@ -3472,6 +3472,14 @@
                         },
                         "description": "A unique integer value identifying this Template Metadata.",
                         "required": true
+                    },
+                    {
+                        "in": "query",
+                        "name": "organization",
+                        "schema": {
+                            "type": "integer"
+                        },
+                        "description": "Scope the request to a Controller organization (numeric ID). Requires view permission for GET and change permission for updates, granted to the organization via DAB; the template must be linked to jobs in that organization. Reads and writes apply to a user-specific override; nullable fields fall back to the shared values. The shared record is never modified by scoped requests."
                     }
                 ],
                 "tags": [
@@ -3501,7 +3509,7 @@
             },
             "put": {
                 "operationId": "dashboard_reports_template_metadata_update",
-                "description": "Update a specific template metadata by ID.",
+                "description": "Update a specific template metadata by ID. With ?organization=<ID>, writes the caller's user-specific override instead of the shared record.",
                 "summary": "Update a specific template metadata by ID.",
                 "parameters": [
                     {
@@ -3512,6 +3520,14 @@
                         },
                         "description": "A unique integer value identifying this Template Metadata.",
                         "required": true
+                    },
+                    {
+                        "in": "query",
+                        "name": "organization",
+                        "schema": {
+                            "type": "integer"
+                        },
+                        "description": "Scope the request to a Controller organization (numeric ID). Requires view permission for GET and change permission for updates, granted to the organization via DAB; the template must be linked to jobs in that organization. Reads and writes apply to a user-specific override; nullable fields fall back to the shared values. The shared record is never modified by scoped requests."
                     }
                 ],
                 "tags": [
@@ -3561,7 +3577,7 @@
             },
             "patch": {
                 "operationId": "dashboard_reports_template_metadata_partial_update",
-                "description": "Partially update a specific template metadata by ID.",
+                "description": "Partially update a specific template metadata by ID. With ?organization=<ID>, writes the caller's user-specific override instead of the shared record.",
                 "summary": "Partially update a specific template metadata by ID.",
                 "parameters": [
                     {
@@ -3572,6 +3588,14 @@
                         },
                         "description": "A unique integer value identifying this Template Metadata.",
                         "required": true
+                    },
+                    {
+                        "in": "query",
+                        "name": "organization",
+                        "schema": {
+                            "type": "integer"
+                        },
+                        "description": "Scope the request to a Controller organization (numeric ID). Requires view permission for GET and change permission for updates, granted to the organization via DAB; the template must be linked to jobs in that organization. Reads and writes apply to a user-specific override; nullable fields fall back to the shared values. The shared record is never modified by scoped requests."
                     }
                 ],
                 "tags": [
