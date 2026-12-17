@@ -61,13 +61,15 @@ INSERT INTO conf_setting ([key], value) VALUES ('INSTALL_UUID', '"2f4be6ee-f81b-
 INSERT INTO django_content_type (id, model) VALUES (1, 'job');
 INSERT INTO main_organization (id, name) VALUES (1, 'Smoke test organization');
 INSERT INTO main_unifiedjobtemplate (id, name) VALUES (13, 'Smoke test template');
-INSERT INTO main_job (unifiedjob_ptr_id, forks) VALUES (41, 5), (42, 5);
+INSERT INTO main_job (unifiedjob_ptr_id, forks) VALUES (40, 5), (41, 5), (42, 5);
 INSERT INTO main_jobhostsummary (job_id) VALUES (41), (41);
 INSERT INTO main_unifiedjob (
     id, polymorphic_ctype_id, organization_id, created, modified, name, unified_job_template_id,
     launch_type, cancel_flag, status, failed, started, finished, elapsed, installed_collections
 ) VALUES
-    (41, 1, 1, '2026-01-01T00:13:00', '2026-01-01T00:14:00', 'Smoke test job', 13,
-     'manual', 0, 'successful', 0, '2026-01-01T00:13:00', '2026-01-01T00:14:00', 60, '{}'),
+    (40, 1, 1, '2025-12-31T23:58:59', '2025-12-31T23:59:59', 'Job before the window', 13,
+     'manual', 0, 'successful', 0, '2025-12-31T23:58:59', '2025-12-31T23:59:59', 60, '{}'),
+    (41, 1, 1, '2025-12-31T23:59:00', '2026-01-01T00:00:00', 'Smoke test job', 13,
+     'manual', 0, 'successful', 0, '2025-12-31T23:59:00', '2026-01-01T00:00:00', 60, '{}'),
     (42, 1, 1, '2026-01-01T00:59:00', '2026-01-01T01:00:00', 'Job at the exclusive end', 13,
      'manual', 0, 'successful', 0, '2026-01-01T00:59:00', '2026-01-01T01:00:00', 60, '{}');

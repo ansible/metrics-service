@@ -1,6 +1,6 @@
 """Live SQL Server smoke test, run explicitly by the pytest-mssql workflow."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.db import DatabaseError, connections
@@ -30,6 +30,12 @@ def test_service_broker_is_provisioned_for_metrics_login():
     with connections["default"].cursor() as cursor:
         cursor.execute("SELECT IS_ROLEMEMBER('dispatcherd_runtime')")
         assert cursor.fetchone()[0] == 1
+        cursor.execute(
+            "SELECT name FROM sys.service_queues "
+            "WHERE schema_id = SCHEMA_ID('dbo') AND is_receive_enabled = 1 AND is_enqueue_enabled = 1 "
+            "AND name IN ('DispatcherdInbox', 'DispatcherdOutbox')"
+        )
+        assert {row[0] for row in cursor.fetchall()} == {"DispatcherdInbox", "DispatcherdOutbox"}
 
 
 def test_controller_alias_is_read_only():
@@ -47,6 +53,7 @@ def test_hourly_collection_persists_analytics_and_dashboard_data():
     assert collected["status"] == "success", collected
 
     payload = AnalyticsPayload.objects.get(collector="controller.unified_jobs_dashboard", since=HOUR)
+    assert payload.until == HOUR + timedelta(hours=1)
     assert [(row["id"], row["status"]) for row in payload.payload] == [(41, "successful")]
 
     sync_task = Task.objects.get(function_name="sync_dashboard_job_records", is_system_task=False)

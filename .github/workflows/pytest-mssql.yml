@@ -64,16 +64,26 @@ jobs:
           echo "::add-mask::$METRICS_CI_READER_PASSWORD"
 
           # Developer Edition on a disposable test runner, with a self-signed certificate.
-          docker run --detach --rm --name metrics-service-mssql-ci --publish 127.0.0.1::1433 \
+          docker run --detach --name metrics-service-mssql-ci --publish 127.0.0.1::1433 \
             --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD mcr.microsoft.com/mssql/server:2025-latest
+          ready=false
           for _ in {1..30}; do
             if docker exec metrics-service-mssql-ci sh -c '
-              SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b -Q "SELECT 1"
+              SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b -l 3 -Q "SELECT 1"
             ' >/dev/null 2>&1; then
+              ready=true
               break
             fi
-            sleep 4
+            if [[ "$(docker inspect --format '{{.State.Running}}' metrics-service-mssql-ci)" != true ]]; then
+              break
+            fi
+            sleep 2
           done
+          if [[ "$ready" != true ]]; then
+            echo "::error::SQL Server did not become ready"
+            docker logs metrics-service-mssql-ci
+            exit 1
+          fi
           docker exec -i --env METRICS_CI_WRITER_PASSWORD --env METRICS_CI_READER_PASSWORD \
             metrics-service-mssql-ci sh -c '
               SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b -i /dev/stdin
@@ -94,3 +104,7 @@ jobs:
 
       - name: Run live Metrics service tests
         run: uv run --frozen --extra mssql pytest -v tests/integration/mssql_service_smoke.py
+
+      - name: Remove SQL Server container
+        if: always()
+        run: docker rm --force metrics-service-mssql-ci 2>/dev/null || true
