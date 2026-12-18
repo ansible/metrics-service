@@ -297,16 +297,7 @@ def daily_metrics_rollup(**kwargs) -> dict[str, Any]:
         if not config:
             logger.warning("No config collection found for summary date")
 
-        # Narrow replay short-circuit: skip re-merging only when config is the sole grouped
-        # input and the persisted summary already reflects it. Bounds:
-        #  - at least one collected config row exists and nothing else is grouped
-        #  - the summary exists with a completed aggregation (aggregation_completed_at set)
-        #  - every collected config row was created and last modified at or before that
-        #    completion (a new or touched config row falls through)
-        #  - the chosen config equals the stored config_data
-        #  - no DashboardTelemetry row for the date was created or modified after that
-        #    completion (telemetry is outside the collection map, so it warrants a re-merge);
-        #    a telemetry-store error aborts via the outer handler without rewriting the summary
+        # Config stays collected after aggregation, so it can trigger a replay with no new data.
         if config_collections and not collections_by_type:
             from ..models import DailyMetricsSummary
 
