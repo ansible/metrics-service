@@ -344,8 +344,12 @@ class UnifiedTaskScheduler:
         from .models import Task
         from .tasks_system import _schedule_retry
 
-        retryable = Task.objects.filter(Task.non_recurring_filter(), status="failed").exclude(
-            attempts__gte=F("max_attempts")
+        # Defer the result payload so failed tasks are not scanned with their large
+        # JSONB columns; task_data is kept because _schedule_retry reads retry_delay_seconds.
+        retryable = (
+            Task.objects.filter(Task.non_recurring_filter(), status="failed")
+            .exclude(attempts__gte=F("max_attempts"))
+            .defer("result_data", "error_message", "description")
         )
 
         for task in retryable:

@@ -749,6 +749,61 @@ class TestSchedulerQueryEfficiency:
         assert "error_message" not in sql
         assert "description" not in sql
 
+    def test_retry_failed_tasks_scan_defers_large_columns(self, user):
+        """The retry scan omits result payloads but keeps task_data for the retry delay."""
+        from apps.tasks.models import Task
+
+        retryable_ids = []
+        for index in range(3):
+            task = Task.objects.create(
+                name=f"Retry Scan {index}",
+                function_name="hello_world",
+                task_data={"retry_delay_seconds": 10},
+                created_by=user,
+                status="failed",
+                max_attempts=3,
+                result_data={"blob": "x" * 1000},
+                error_message="boom",
+                description="heavy description",
+            )
+            Task.objects.filter(id=task.id).update(attempts=index)
+            retryable_ids.append(task.id)
+        exhausted = Task.objects.create(
+            name="Retry Scan Exhausted",
+            function_name="hello_world",
+            task_data={"retry_delay_seconds": 10},
+            created_by=user,
+            status="failed",
+            max_attempts=3,
+            result_data={"blob": "x" * 1000},
+        )
+        Task.objects.filter(id=exhausted.id).update(attempts=3)
+
+        scheduler = UnifiedTaskScheduler()
+        with CaptureQueriesContext(connection) as ctx:
+            scheduler._retry_failed_tasks()
+
+        task_selects = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if 'FROM "tasks_task"' in q["sql"] and q["sql"].lstrip().upper().startswith("SELECT")
+        ]
+        # Exactly one SELECT: the deferred scan itself. Reading a deferred column
+        # would issue an additional per-row lazy SELECT.
+        assert len(task_selects) == 1
+        sql = task_selects[0]
+        assert "task_data" in sql
+        assert "result_data" not in sql
+        assert "error_message" not in sql
+        assert "description" not in sql
+
+        retryable = Task.objects.filter(id__in=retryable_ids).order_by("attempts")
+        assert list(retryable.values_list("status", flat=True)) == ["pending", "pending", "pending"]
+        assert list(retryable.values_list("attempts", flat=True)) == [0, 1, 2]
+        exhausted.refresh_from_db()
+        assert exhausted.status == "failed"
+        assert exhausted.scheduled_time is None
+
 
 @pytest.mark.unit
 class TestInjectDispatchTimestamps:
@@ -970,6 +1025,57 @@ class TestRetryFailedTasks:
         task.refresh_from_db()
         assert task.status == "pending"
         assert task.scheduled_time is not None
+
+    def test_retries_multiple_rows_state_delay_and_attempts(self, user):
+        """Multiple failed rows are retried with backoff delays; attempts are preserved."""
+        from apps.tasks.models import Task
+        from apps.tasks.tasks_system import compute_retry_delay
+
+        before = timezone.now()
+        rows = []
+        for attempts in (0, 1, 2):
+            task = Task.objects.create(
+                name=f"Backoff {attempts}",
+                function_name="hello_world",
+                task_data={"retry_delay_seconds": 10},
+                created_by=user,
+                status="failed",
+                max_attempts=5,
+                result_data={"blob": "x" * 500},
+                error_message="boom",
+            )
+            Task.objects.filter(id=task.id).update(attempts=attempts)
+            rows.append((task, attempts))
+
+        exhausted = Task.objects.create(
+            name="Backoff Exhausted",
+            function_name="hello_world",
+            task_data={"retry_delay_seconds": 10},
+            created_by=user,
+            status="failed",
+            max_attempts=2,
+            error_message="boom",
+        )
+        Task.objects.filter(id=exhausted.id).update(attempts=2)
+
+        UnifiedTaskScheduler()._retry_failed_tasks()
+
+        for task, attempts in rows:
+            task.refresh_from_db()
+            assert task.status == "pending"
+            assert task.attempts == attempts  # attempts are not reset by a retry
+            assert task.error_message == ""
+            assert task.started_at is None
+            assert task.completed_at is None
+            expected_delay = compute_retry_delay(10, attempts)
+            assert expected_delay == (10 if attempts <= 1 else 20)
+            assert task.scheduled_time is not None
+            delta = (task.scheduled_time - before).total_seconds()
+            assert expected_delay - 1 <= delta <= expected_delay + 10
+
+        exhausted.refresh_from_db()
+        assert exhausted.status == "failed"
+        assert exhausted.scheduled_time is None
 
     def test_skips_failed_task_at_max_attempts(self, user):
         """A failed task with attempts >= max_attempts is not retried."""
