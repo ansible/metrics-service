@@ -13,6 +13,7 @@ from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+from apscheduler.triggers.date import DateTrigger
 from django.conf import settings
 from django.db import OperationalError, connection
 from django.test.utils import CaptureQueriesContext
@@ -748,6 +749,61 @@ class TestSchedulerQueryEfficiency:
         assert "error_message" not in sql
         assert "description" not in sql
 
+    def test_retry_failed_tasks_scan_defers_large_columns(self, user):
+        """The retry scan omits result payloads but keeps task_data for the retry delay."""
+        from apps.tasks.models import Task
+
+        retryable_ids = []
+        for index in range(3):
+            task = Task.objects.create(
+                name=f"Retry Scan {index}",
+                function_name="hello_world",
+                task_data={"retry_delay_seconds": 10},
+                created_by=user,
+                status="failed",
+                max_attempts=3,
+                result_data={"blob": "x" * 1000},
+                error_message="boom",
+                description="heavy description",
+            )
+            Task.objects.filter(id=task.id).update(attempts=index)
+            retryable_ids.append(task.id)
+        exhausted = Task.objects.create(
+            name="Retry Scan Exhausted",
+            function_name="hello_world",
+            task_data={"retry_delay_seconds": 10},
+            created_by=user,
+            status="failed",
+            max_attempts=3,
+            result_data={"blob": "x" * 1000},
+        )
+        Task.objects.filter(id=exhausted.id).update(attempts=3)
+
+        scheduler = UnifiedTaskScheduler()
+        with CaptureQueriesContext(connection) as ctx:
+            scheduler._retry_failed_tasks()
+
+        task_selects = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if 'FROM "tasks_task"' in q["sql"] and q["sql"].lstrip().upper().startswith("SELECT")
+        ]
+        # Exactly one SELECT: the deferred scan itself. Reading a deferred column
+        # would issue an additional per-row lazy SELECT.
+        assert len(task_selects) == 1
+        sql = task_selects[0]
+        assert "task_data" in sql
+        assert "result_data" not in sql
+        assert "error_message" not in sql
+        assert "description" not in sql
+
+        retryable = Task.objects.filter(id__in=retryable_ids).order_by("attempts")
+        assert list(retryable.values_list("status", flat=True)) == ["pending", "pending", "pending"]
+        assert list(retryable.values_list("attempts", flat=True)) == [0, 1, 2]
+        exhausted.refresh_from_db()
+        assert exhausted.status == "failed"
+        assert exhausted.scheduled_time is None
+
 
 @pytest.mark.unit
 class TestInjectDispatchTimestamps:
@@ -970,6 +1026,57 @@ class TestRetryFailedTasks:
         assert task.status == "pending"
         assert task.scheduled_time is not None
 
+    def test_retries_multiple_rows_state_delay_and_attempts(self, user):
+        """Multiple failed rows are retried with backoff delays; attempts are preserved."""
+        from apps.tasks.models import Task
+        from apps.tasks.tasks_system import compute_retry_delay
+
+        before = timezone.now()
+        rows = []
+        for attempts in (0, 1, 2):
+            task = Task.objects.create(
+                name=f"Backoff {attempts}",
+                function_name="hello_world",
+                task_data={"retry_delay_seconds": 10},
+                created_by=user,
+                status="failed",
+                max_attempts=5,
+                result_data={"blob": "x" * 500},
+                error_message="boom",
+            )
+            Task.objects.filter(id=task.id).update(attempts=attempts)
+            rows.append((task, attempts))
+
+        exhausted = Task.objects.create(
+            name="Backoff Exhausted",
+            function_name="hello_world",
+            task_data={"retry_delay_seconds": 10},
+            created_by=user,
+            status="failed",
+            max_attempts=2,
+            error_message="boom",
+        )
+        Task.objects.filter(id=exhausted.id).update(attempts=2)
+
+        UnifiedTaskScheduler()._retry_failed_tasks()
+
+        for task, attempts in rows:
+            task.refresh_from_db()
+            assert task.status == "pending"
+            assert task.attempts == attempts  # attempts are not reset by a retry
+            assert task.error_message == ""
+            assert task.started_at is None
+            assert task.completed_at is None
+            expected_delay = compute_retry_delay(10, attempts)
+            assert expected_delay == (10 if attempts <= 1 else 20)
+            assert task.scheduled_time is not None
+            delta = (task.scheduled_time - before).total_seconds()
+            assert expected_delay - 1 <= delta <= expected_delay + 10
+
+        exhausted.refresh_from_db()
+        assert exhausted.status == "failed"
+        assert exhausted.scheduled_time is None
+
     def test_skips_failed_task_at_max_attempts(self, user):
         """A failed task with attempts >= max_attempts is not retried."""
         from apps.tasks.models import Task
@@ -1031,3 +1138,58 @@ class TestRetryFailedTasks:
         task.refresh_from_db()
         assert task.status == "pending"
         assert task.scheduled_time is not None
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestRegisterTaskJob:
+    """Test _register_task_job success and failure handling."""
+
+    def test_tracks_job_after_successful_registration(self):
+        scheduler = UnifiedTaskScheduler()
+        task = MagicMock(id=7)
+        trigger = DateTrigger(run_date=timezone.now() + timedelta(hours=1))
+
+        with patch.object(scheduler.scheduler, "add_job") as add_job:
+            assert scheduler._register_task_job(task, "db_task_7", trigger, "DB Task: seven", "scheduled") is True
+
+        add_job.assert_called_once()
+        assert scheduler._db_task_jobs[7] == "db_task_7"
+
+    def test_returns_false_and_skips_tracking_when_registration_fails(self):
+        scheduler = UnifiedTaskScheduler()
+        task = MagicMock(id=8)
+        trigger = DateTrigger(run_date=timezone.now() + timedelta(hours=1))
+
+        with patch.object(scheduler.scheduler, "add_job", side_effect=Exception("scheduler unavailable")):
+            assert scheduler._register_task_job(task, "db_task_8", trigger, "DB Task: eight", "scheduled") is False
+
+        assert 8 not in scheduler._db_task_jobs
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestTaskFeatureFlagCache:
+    """Test _task_feature_flag_enabled caching semantics."""
+
+    def test_caches_flag_lookup_in_supplied_dict(self):
+        scheduler = UnifiedTaskScheduler()
+        task = MagicMock(task_data={"_feature_flag": "CACHED_FLAG"})
+        feature_flags = {}
+
+        with patch("apps.tasks.task_groups.get_feature_enabled_from_db", return_value=False) as mock_get:
+            assert scheduler._task_feature_flag_enabled(task, feature_flags) is False
+            assert scheduler._task_feature_flag_enabled(task, feature_flags) is False
+
+        mock_get.assert_called_once_with("CACHED_FLAG")
+        assert feature_flags == {"CACHED_FLAG": False}
+
+    def test_bypasses_cache_without_a_flag_dict(self):
+        scheduler = UnifiedTaskScheduler()
+        task = MagicMock(task_data={"_feature_flag": "UNCACHED_FLAG"})
+
+        with patch("apps.tasks.task_groups.get_feature_enabled_from_db", return_value=True) as mock_get:
+            assert scheduler._task_feature_flag_enabled(task) is True
+            assert scheduler._task_feature_flag_enabled(task) is True
+
+        assert mock_get.call_count == 2
