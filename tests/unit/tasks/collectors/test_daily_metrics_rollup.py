@@ -310,3 +310,185 @@ def test_raw_only_collections_are_not_attached_to_daily_summary(hourly_collectio
             "status", flat=True
         )
     ) == {"processed"}
+
+
+def _make_completed_summary(summary_date, config_data, aggregation_completed_at, status="aggregated"):
+    """Completed summary fixture: aggregated unified_jobs metrics, telemetry, and IDs persisted."""
+    from apps.tasks.models import DailyMetricsSummary
+
+    return DailyMetricsSummary.objects.create(
+        summary_date=summary_date,
+        aggregated_metrics={"unified_jobs": {"jobs_total": 2}, "dashboard_telemetry": []},
+        hourly_collection_ids={"unified_jobs": [100]},
+        config_data=config_data,
+        status=status,
+        hourly_collections_count=1,
+        missing_hours=[],
+        aggregation_completed_at=aggregation_completed_at,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_fresh_config_only_day_still_creates_summary(hourly_collection_factory):
+    """Fresh day with only a config collection is aggregated normally (no prior summary to skip against)."""
+    from apps.tasks.collectors.daily_metrics_rollup import daily_metrics_rollup
+    from apps.tasks.models import DailyMetricsSummary
+
+    target_date = date(2024, 1, 16)
+    ts = timezone.make_aware(datetime.combine(target_date, datetime.min.time())) + timedelta(hours=23)
+    raw_config = {"controller_version": "4.6.6", "license_type": "enterprise"}
+    hourly_collection_factory(
+        collector_type="config",
+        collection_timestamp=ts,
+        raw_data=raw_config,
+        status="collected",
+    )
+
+    result = daily_metrics_rollup(summary_date=target_date.isoformat())
+
+    assert result["status"] == "success"
+    assert result["created"] is True
+    summary = DailyMetricsSummary.objects.get(summary_date=target_date)
+    assert summary.config_data == raw_config
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_replay_with_aged_unchanged_config_preserves_sent_summary(hourly_collection_factory):
+    """Aged, unchanged config-only replay is a safe no-op: sent state and stored aggregates survive."""
+    from apps.tasks.collectors.daily_metrics_rollup import daily_metrics_rollup
+    from apps.tasks.models import HourlyMetricsCollection
+
+    target_date = date(2024, 1, 18)
+    completed_at = timezone.make_aware(datetime(2024, 1, 18, 12, 0))
+    raw_config = {"controller_version": "4.6.6", "license_type": "enterprise"}
+    config_collection = hourly_collection_factory(
+        collector_type="config",
+        collection_timestamp=timezone.make_aware(datetime(2024, 1, 18, 6, 0)),
+        raw_data=raw_config,
+        status="collected",
+    )
+    # created/modified are auto-managed; age them past the prior aggregation completion.
+    aged = completed_at - timedelta(hours=2)
+    HourlyMetricsCollection.objects.filter(id=config_collection.id).update(created=aged, modified=aged)
+    _make_completed_summary(target_date, raw_config, completed_at, status="sent")
+
+    result = daily_metrics_rollup(summary_date=target_date.isoformat())
+
+    assert result["status"] == "success"
+    assert result["created"] is False
+    assert result["hourly_collections_count"] == 1
+
+    from apps.tasks.models import DailyMetricsSummary
+
+    summary = DailyMetricsSummary.objects.get(summary_date=target_date)
+    assert summary.status == "sent"
+    assert summary.aggregated_metrics["unified_jobs"]["jobs_total"] == 2
+    assert summary.hourly_collection_ids == {"unified_jobs": [100]}
+    assert summary.config_data == raw_config
+    assert summary.aggregation_completed_at == completed_at
+    config_collection.refresh_from_db()
+    assert config_collection.status == "collected"  # config stays collected; not re-marked
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_replay_with_new_hourly_row_is_not_skipped_and_keeps_config(hourly_collection_factory):
+    """A newly collected hourly row falls through to aggregation; stored config is not stripped."""
+    from apps.tasks.collectors.daily_metrics_rollup import daily_metrics_rollup
+    from apps.tasks.models import DailyMetricsSummary, HourlyMetricsCollection
+
+    target_date = date(2024, 1, 19)
+    completed_at = timezone.make_aware(datetime(2024, 1, 19, 12, 0))
+    raw_config = {"controller_version": "4.6.6", "license_type": "enterprise"}
+    config_collection = hourly_collection_factory(
+        collector_type="config",
+        collection_timestamp=timezone.make_aware(datetime(2024, 1, 19, 6, 0)),
+        raw_data=raw_config,
+        status="collected",
+    )
+    aged = completed_at - timedelta(hours=2)
+    HourlyMetricsCollection.objects.filter(id=config_collection.id).update(created=aged, modified=aged)
+    _make_completed_summary(target_date, raw_config, completed_at)
+    new_row = hourly_collection_factory(
+        collector_type="unified_jobs",
+        collection_timestamp=timezone.make_aware(datetime(2024, 1, 19, 7, 0)),
+        raw_data={"jobs_total": 1},
+        status="collected",
+    )
+
+    result = daily_metrics_rollup(summary_date=target_date.isoformat())
+
+    assert result["status"] == "success"
+    new_row.refresh_from_db()
+    assert new_row.status == "processed"
+    summary = DailyMetricsSummary.objects.get(summary_date=target_date)
+    assert summary.config_data == raw_config  # config retained, not stripped
+    assert summary.aggregation_completed_at > completed_at  # aggregation actually re-ran
+    config_collection.refresh_from_db()
+    assert config_collection.status == "collected"  # config remains collected (unchanged semantics)
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_replay_with_fresh_config_row_is_not_skipped(hourly_collection_factory):
+    """A config row created after the prior aggregation falls through to re-aggregation."""
+    from apps.tasks.collectors.daily_metrics_rollup import daily_metrics_rollup
+    from apps.tasks.models import DailyMetricsSummary
+
+    target_date = date(2024, 1, 20)
+    completed_at = timezone.make_aware(datetime(2024, 1, 20, 12, 0))
+    raw_config = {"controller_version": "4.7.0"}
+    # created/modified default to now (2026) — newer than the 2024 completion timestamp.
+    hourly_collection_factory(
+        collector_type="config",
+        collection_timestamp=timezone.make_aware(datetime(2024, 1, 20, 6, 0)),
+        raw_data=raw_config,
+        status="collected",
+    )
+    _make_completed_summary(target_date, raw_config, completed_at)
+
+    result = daily_metrics_rollup(summary_date=target_date.isoformat())
+
+    assert result["status"] == "success"
+    summary = DailyMetricsSummary.objects.get(summary_date=target_date)
+    assert summary.aggregation_completed_at > completed_at  # aggregation actually re-ran
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_replay_with_fresh_dashboard_telemetry_is_not_skipped(hourly_collection_factory):
+    """Dashboard telemetry created after the prior aggregation blocks the no-op skip."""
+    import decimal
+
+    from apps.dashboard_reports.models import DashboardTelemetry
+    from apps.tasks.collectors.daily_metrics_rollup import daily_metrics_rollup
+    from apps.tasks.models import DailyMetricsSummary, HourlyMetricsCollection
+
+    target_date = date(2024, 1, 21)
+    completed_at = timezone.make_aware(datetime(2024, 1, 21, 12, 0))
+    raw_config = {"controller_version": "4.6.6"}
+    config_collection = hourly_collection_factory(
+        collector_type="config",
+        collection_timestamp=timezone.make_aware(datetime(2024, 1, 21, 6, 0)),
+        raw_data=raw_config,
+        status="collected",
+    )
+    aged = completed_at - timedelta(hours=2)
+    HourlyMetricsCollection.objects.filter(id=config_collection.id).update(created=aged, modified=aged)
+    _make_completed_summary(target_date, raw_config, completed_at)
+    # Telemetry dated within the summary day, created now — after the 2024 completion.
+    DashboardTelemetry.objects.create(
+        task_name="collect_dashboard_reports_initial_data",
+        collection_run_date=target_date,
+        success=True,
+        collection_duration_ms=decimal.Decimal("1000.00"),
+        number_of_records_processed=5,
+    )
+
+    result = daily_metrics_rollup(summary_date=target_date.isoformat())
+
+    assert result["status"] == "success"
+    summary = DailyMetricsSummary.objects.get(summary_date=target_date)
+    assert summary.aggregation_completed_at > completed_at  # aggregation actually re-ran
