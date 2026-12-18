@@ -11,7 +11,12 @@ from django.conf import settings
 from django.db import connection, transaction
 
 from apps.analytics.parquet_generation import generation_path, load_manifest, open_dataset, store_root
-from apps.dashboard_reports.job_definition import DASHBOARD_COLUMNS, DASHBOARD_JOB_STATUSES, serialize_dashboard_record
+from apps.dashboard_reports.job_definition import (
+    DASHBOARD_COLUMNS,
+    DASHBOARD_JOB_STATUSES,
+    OPTIONAL_DASHBOARD_COLUMNS,
+    serialize_dashboard_record,
+)
 from apps.dashboard_reports.models import JobData
 from apps.dashboard_reports.tasks import _assemble_dashboard_job
 from apps.tasks.task_groups import get_feature_enabled_from_db
@@ -27,7 +32,7 @@ HOSTS = "controller.job_host_summary_service"
 def _jobs(path, manifest, since: datetime | None = None, until: datetime | None = None):
     # Fail before modifying the projection if either required artifact is missing or corrupt.
     required = {
-        JOBS: set(DASHBOARD_COLUMNS) - {"launched_by_username"},
+        JOBS: set(DASHBOARD_COLUMNS) - set(OPTIONAL_DASHBOARD_COLUMNS) - {"launched_by_username"},
         HOSTS: {"id", "job_remote_id", "host_remote_id", "host_name"},
     }
     for dataset, columns in required.items():

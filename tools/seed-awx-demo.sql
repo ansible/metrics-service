@@ -26,6 +26,7 @@ DECLARE
     job_id integer;
     host_id integer;
     event_number integer;
+    event_counter integer;
     hour_index integer;
     job_index integer;
     host_index integer;
@@ -35,6 +36,8 @@ DECLARE
     job_status text;
     job_launch_type text;
     job_name text;
+    demo_job_template_ujt integer;
+    demo_project_ujt integer;
     event_time timestamptz;
     event_name text;
     event_data text;
@@ -129,6 +132,12 @@ BEGIN
     ON CONFLICT (app_label, model) DO UPDATE SET model = EXCLUDED.model
     RETURNING id INTO demo_workflow_ctype_id;
 
+    -- The fixture creates separate polymorphic rows for the project (id=1) and the
+    -- job template (id=2) on a fresh database; resolve them instead of assuming ids.
+    -- On a database that already holds other templates, the lowest ptr is used.
+    SELECT unifiedjobtemplate_ptr_id INTO demo_job_template_ujt FROM main_jobtemplate ORDER BY unifiedjobtemplate_ptr_id LIMIT 1;
+    SELECT unifiedjobtemplate_ptr_id INTO demo_project_ujt FROM main_project ORDER BY unifiedjobtemplate_ptr_id LIMIT 1;
+
     -- The local fixture's original job template predates content-type metadata.
     -- Completing it lets unified_job_template_table return a useful row.
     UPDATE main_unifiedjobtemplate
@@ -136,7 +145,7 @@ BEGIN
         organization_id = demo_org_id,
         execution_environment_id = demo_ee_id,
         modified = demo_now
-    WHERE id = 1;
+    WHERE id = demo_job_template_ujt;
 
     INSERT INTO main_credentialtype (
         created, modified, description, name, kind, managed, inputs, injectors, namespace
@@ -191,7 +200,7 @@ BEGIN
         all_parents_must_converge, identifier, execution_environment_id
     )
     VALUES (
-        demo_now, demo_now, 1, demo_workflow_template_id, '{}', demo_inventory_id,
+        demo_now, demo_now, demo_job_template_ujt, demo_workflow_template_id, '{}', demo_inventory_id,
         '{}', '{}', true, 'metrics-demo-workflow-node', demo_ee_id
     );
 
@@ -245,7 +254,7 @@ BEGIN
                 job_finished, extract(epoch FROM job_finished - job_started), '{}', '/runner',
                 CASE WHEN job_status = 'failed' THEN 'Demo failure for status distribution' ELSE '' END,
                 '{}', CASE WHEN job_status = 'failed' THEN 'demo traceback' ELSE '' END,
-                gen_random_uuid()::text, 1, 'metrics-demo-controller', 3,
+                gen_random_uuid()::text, demo_job_template_ujt, 'metrics-demo-controller', 3,
                 'metrics-demo-controller', true, '{"demo":true}', '2.16.0',
                 1, '{"demo":true}',
                 (SELECT id FROM django_content_type WHERE app_label = 'main' AND model = 'job'),
@@ -263,7 +272,7 @@ BEGIN
             )
             VALUES (
                 job_id, 'run', 'site.yml', 5, '', 0, '{}', '', false, '', '', false,
-                demo_inventory_id, 1, 1, false, '{}', 0, '', false, false, 1, 0, '',
+                demo_inventory_id, demo_job_template_ujt, demo_project_ujt, false, '{}', 0, '', false, false, 1, 0, '',
                 gen_random_uuid()::text, '', '{}', false
             );
 
@@ -294,6 +303,9 @@ BEGIN
                 event_number := 0;
                 FOREACH event_name IN ARRAY ARRAY['runner_on_start', 'runner_on_ok', 'playbook_on_stats'] LOOP
                     event_number := event_number + 1;
+                    -- AWX >= c38c2f7 enforces main_jobevent_counter_uniq (job_id, job_created, counter);
+                    -- renumber per job so events from different hosts on the same job stay unique.
+                    event_counter := (host_index - 1) * 3 + event_number;
                     event_time := job_started + make_interval(secs => event_number * 10 + host_index);
                     event_data := jsonb_build_object(
                         'task_action', CASE WHEN event_number = 1 THEN 'ansible.builtin.setup' ELSE 'ansible.builtin.debug' END,
@@ -317,8 +329,8 @@ BEGIN
                         job_status = 'failed' AND event_number = 2,
                         event_number = 2, h.name, 'site', 'demo',
                         CASE WHEN event_number = 1 THEN 'Gather facts' ELSE 'Apply demo task' END,
-                        event_number, h.id, job_id, gen_random_uuid()::text, '',
-                        event_number, 'site.yml', event_number, format('%s on %s', event_name, h.name), 0,
+                        event_counter, h.id, job_id, gen_random_uuid()::text, '',
+                        event_counter, 'site.yml', event_counter, format('%s on %s', event_name, h.name), 0,
                         job_created
                     FROM main_host h
                     WHERE h.id = host_id;
@@ -331,7 +343,7 @@ BEGIN
                 all_parents_must_converge, identifier, char_prompts, survey_passwords
             )
             VALUES (
-                job_started, job_finished, job_id, 1, NULL, demo_inventory_id,
+                job_started, job_finished, job_id, demo_job_template_ujt, NULL, demo_inventory_id,
                 '{}', '{}', false, true, format('metrics-demo-node-%s', job_id), '{}', '{}'
             );
         END LOOP;

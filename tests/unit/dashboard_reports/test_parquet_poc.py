@@ -58,6 +58,7 @@ JOBS_SCHEMA = pa.schema(
         ("unified_job_template_id", pa.int64()),
         ("organization_id", pa.int64()),
         ("organization_name", pa.string()),
+        ("organization_ansible_id", pa.string()),
         ("started", pa.timestamp("us", tz="UTC")),
         ("finished", pa.timestamp("us", tz="UTC")),
         ("status", pa.string()),
@@ -95,6 +96,7 @@ def _job_row(
     launched_by_id=42,
     org_id=7,
     org_name="Org Seven",
+    org_ansible_id="11111111-2222-3333-4444-555555555555",
     num_hosts=0,
     project_name=None,
     label_ids=None,
@@ -106,6 +108,7 @@ def _job_row(
         "unified_job_template_id": 9000 + job_id,
         "organization_id": org_id,
         "organization_name": org_name,
+        "organization_ansible_id": org_ansible_id,
         "started": finished - timedelta(hours=1),
         "finished": finished,
         "status": status,
@@ -257,6 +260,7 @@ class TestProjectDashboard:
         assert stored.launched_by_username is None  # public Parquet carries no username
         assert stored.job_type == "job"
         assert stored.organization_name == "Org Seven"
+        assert str(stored.organization_ansible_id) == "11111111-2222-3333-4444-555555555555"
         assert JobHostSummary.objects.filter(job_data=stored).count() == 2
         # The running job was skipped by the dashboard definition.
         assert not JobData.objects.filter(job_id=3).exists()
