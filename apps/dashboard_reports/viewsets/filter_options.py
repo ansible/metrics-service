@@ -2,10 +2,11 @@
 
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from ansible_base.rest_pagination import DefaultPaginator
 from rest_framework import status
+from rest_framework.exceptions import NotFound
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -20,6 +21,9 @@ from apps.tasks.api_utils import build_error_response
 from apps.tasks.utils import get_db_connection
 
 logger = logging.getLogger(__name__)
+
+# Postgres OFFSET/LIMIT are bigints; anything beyond this overflows the SQL parameter.
+_SQL_BIGINT_MAX = 2**63 - 1
 
 
 class HasDashboardReadScope(BasePermission):
@@ -75,39 +79,82 @@ class FilterOptionsViewSet(GenericViewSet):
 
         Pagination happens at the DB layer: limit and offset are computed from the paginator
         and forwarded to awx_query_function, which applies them via SQL LIMIT/OFFSET and also
-        runs a COUNT(*) query.  The paginator is then initialised with a range() of the total
+        runs a COUNT(*) query.  The page parameter is validated (DRF semantics, including the
+        'last' alias) before any SQL OFFSET is computed or executed; invalid, nonpositive, or
+        too-large pages (whose OFFSET would exceed Postgres' signed 64-bit bigint range) raise
+        DRF's NotFound (404 "Invalid page.") rather than selecting page 1, issuing a negative
+        OFFSET, or failing the query.  A page beyond the page range raises NotFound
+        from the paginator.  The paginator is then initialised with a range() of the total
         count so that next/previous links are built correctly without slicing an in-memory list.
         """
         try:
+            paginator = cast(DefaultPaginator, self.paginator)
+            page_size = paginator.get_page_size(request)
+            # Validate the page parameter before any SQL OFFSET is computed or executed,
+            # mirroring DRF's get_page_number semantics (including the 'last' alias).
+            # Syntactically invalid or nonpositive pages raise DRF's NotFound (404 "Invalid page.")
+            # instead of silently selecting page 1 or issuing a negative OFFSET.
+            raw_page = request.query_params.get(paginator.page_query_param) or 1
+            is_last_page_alias = raw_page in paginator.last_page_strings
+            page_num: int | None = None
+            offset = 0
+            if not is_last_page_alias:
+                try:
+                    page_num = int(raw_page)
+                except (TypeError, ValueError):
+                    raise NotFound(paginator.invalid_page_message) from None
+                if page_num < 1:
+                    raise NotFound(paginator.invalid_page_message)
+                offset = (page_num - 1) * (page_size or 0)
+                if offset > _SQL_BIGINT_MAX:
+                    # Postgres OFFSET is a bigint; refuse before any SQL is issued.
+                    # Such a page is beyond any possible page range, so this matches
+                    # DRF's out-of-range behaviour (404 "Invalid page.").
+                    raise NotFound(paginator.invalid_page_message)
             scope = request_read_scope(request)
             if scope.kind is ReadScopeKind.NONE:
                 # Denied scope: empty page, no AWX query.
                 items: list[dict[str, Any]] = []
                 total = 0
             else:
+                awx_query_function = self.awx_query_function
+                if awx_query_function is None:
+                    # Subclasses must set awx_query_function; keep the pre-existing 500-with-log behavior.
+                    raise TypeError("awx_query_function is not set on this viewset")
                 db_connection = get_db_connection("awx")
-                page_size = self.paginator.get_page_size(request)
-                try:
-                    page_num = int(request.query_params.get(self.paginator.page_query_param, 1))
-                except (ValueError, TypeError):
-                    page_num = 1
-                offset = (page_num - 1) * (page_size or 0)
                 scope_kwargs: dict[str, Any] = {}
                 allowed_ids = allowed_organization_ids_for_request(request, db_connection)
                 if allowed_ids is not None:
                     scope_kwargs["allowed_organization_ids"] = allowed_ids
-                items, total = self.awx_query_function(
+                items, total = awx_query_function(
                     db_connection=db_connection,
                     search_str=FilterOptionsViewSet.search(request),
                     limit=page_size,
                     offset=offset,
                     **scope_kwargs,
                 )
+                if page_num is None:
+                    # 'last' alias: resolve the final page now that the total is known and fetch it.
+                    num_pages = max(1, -(-total // page_size)) if page_size else 1
+                    last_offset = (num_pages - 1) * page_size
+                    if last_offset:
+                        items, total = awx_query_function(
+                            db_connection=db_connection,
+                            search_str=FilterOptionsViewSet.search(request),
+                            limit=page_size,
+                            offset=last_offset,
+                            **scope_kwargs,
+                        )
             # Initialise paginator state (count, page, request) using a zero-cost range so
             # that get_paginated_response can build correct next/previous links and the count
-            # field — without slicing the full result set in Python.
+            # field — without slicing the full result set in Python. Raises NotFound (DRF's
+            # invalid page response) when the requested page exceeds the page range.
             self.paginate_queryset(range(total))
             return self.get_paginated_response(items)
+        except NotFound:
+            # Let DRF's dispatch convert this into the standard 404 invalid page response;
+            # it must not be swallowed by the broad 500 handler below.
+            raise
         except Exception:
             logger.exception(self.list_error_msg)
             error_response = build_error_response(self.list_error_msg, status_code=500)
