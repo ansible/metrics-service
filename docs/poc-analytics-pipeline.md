@@ -1,5 +1,9 @@
 # Controller analytics pipeline POC
 
+See [storage and collection decisions](poc-controller-parquet-design.md) for the
+planned S3 backend, candidate daily datasets, SQL source locations and future
+backup-import scope.
+
 ## Run the Dashboard and anonymized pipeline from Parquet
 
 The hourly producer is the Controller reader. After the generation is published, the dashboard
