@@ -297,6 +297,45 @@ def daily_metrics_rollup(**kwargs) -> dict[str, Any]:
         if not config:
             logger.warning("No config collection found for summary date")
 
+        # Narrow replay short-circuit: skip re-merging only when config is the sole grouped
+        # input and the persisted summary already reflects it. Bounds:
+        #  - at least one collected config row exists and nothing else is grouped
+        #  - the summary exists with a completed aggregation (aggregation_completed_at set)
+        #  - every collected config row was created and last modified at or before that
+        #    completion (a new or touched config row falls through)
+        #  - the chosen config equals the stored config_data
+        #  - no DashboardTelemetry row for the date was created or modified after that
+        #    completion (telemetry is outside the collection map, so it warrants a re-merge);
+        #    a telemetry-store error aborts via the outer handler without rewriting the summary
+        if config_collections and not collections_by_type:
+            from ..models import DailyMetricsSummary
+
+            summary = DailyMetricsSummary.objects.filter(summary_date=summary_date).first()
+            completed_at = summary.aggregation_completed_at if summary is not None else None
+            if (
+                summary is not None
+                and completed_at is not None
+                and config == (summary.config_data or {})
+                and all(c.created <= completed_at and c.modified <= completed_at for c in config_collections)
+                and not DashboardTelemetry.objects.filter(collection_run_date=summary_date)
+                .exclude(created__lte=completed_at, modified__lte=completed_at)
+                .exists()
+            ):
+                msg = f"No new input for {summary_date}; existing summary {summary.id} preserved"
+                log_task_execution("daily_metrics_rollup", "skipped", msg)
+                return create_task_result(
+                    "success",
+                    {
+                        "task_type": "daily_metrics_rollup",
+                        "summary_id": summary.id,
+                        "summary_date": str(summary_date),
+                        "hourly_collections_count": summary.hourly_collections_count,
+                        "missing_hours": summary.missing_hours,
+                        "aggregated_collectors": list((summary.aggregated_metrics or {}).keys()),
+                        "created": False,
+                    },
+                )
+
         # Merge hourly rollups into daily rollups
         daily_rollup, missing_hours = _merge_hourly_rollups(collections_by_type)
 
