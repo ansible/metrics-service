@@ -23,6 +23,32 @@ export METRICS_SERVICE_POC_ANALYTICS_STORE=/absolute/path/to/analytics
 
 Use a completed window. Save the returned UUID as `GEN`. Files are at `$METRICS_SERVICE_POC_ANALYTICS_STORE/$GEN/`. The manifest records checksums, row counts, source, window and observation time. Snapshots are observed now, not reconstructed as of the historical window. All collectors must succeed before the generation becomes visible. Repeating the same source/window reuses the generation. Use a store accessible to the worker and web processes.
 
+### Reproduce and inspect a complete export
+
+Use paired `poc/controller-db-parquet` checkouts with the dependencies installed as above.
+From Metrics Service, with `initdb`, `pg_ctl`, and `psql` on `PATH`:
+
+```sh
+bash tools/poc_controller_generation_smoke.sh "$PWD/demo-export"
+```
+
+Supply a **new** absolute directory. The script starts a temporary Unix-socket-only PostgreSQL
+instance, loads the paired Utility's Controller schema and fixture data, and runs the service
+collector twice with a SELECT-only role for the same four completed hours. It checks that the
+generation and manifest are unchanged, stops PostgreSQL, verifies every file against the
+manifest, and uses DuckDB to compare all 216 exported event IDs with the source query.
+The synthetic export remains in the supplied directory for inspection.
+
+To check an export later, including one copied to another store, set
+`METRICS_SERVICE_POC_ANALYTICS_STORE` to the parent of the generation directory and run:
+
+```sh
+.venv/bin/python manage.py poc_analytics_pipeline verify "$GEN"
+```
+
+This checks inventory, SHA-256 and Parquet footer row counts offline. The manifest is
+trusted; verification detects file loss or corruption, not deliberate manifest replacement.
+
 For large event tables see [uncapped event collection and Controller index plans](poc-controller-event-scans.md), including the read-only plan inspector and fetch-size tuning.
 
 **To schedule collection:** configure `METRICS_SERVICE_FEATURE__PARQUET_COLLECTOR_POC=true`, `METRICS_SERVICE_POC_ANALYTICS_SOURCE_UUID` and the store on the scheduler/worker. Run `manage.py metrics_service init-system-tasks` through the normal deployment procedure. The `hourly_parquet_generation` task runs at minute 15 with the previous hour pinned in the dispatch record. Scheduling collects locally; delivery is a separate explicit operation.

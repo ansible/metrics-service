@@ -68,6 +68,22 @@ def open_dataset(path, manifest, name):
     return pq.ParquetFile(file)
 
 
+def verify_generation(generation: UUID) -> dict:
+    """Verify a complete local generation without connecting to Controller."""
+    path = generation_path(generation)
+    manifest = load_manifest(path)
+    datasets = manifest["datasets"]
+    expected_files = {f"{name}.parquet" for name in datasets}
+    actual_files = {file.name for file in path.glob("*.parquet")}
+    if not datasets or actual_files != expected_files:
+        raise ValueError("Parquet files do not match the manifest inventory")
+    for name, entry in datasets.items():
+        with open_dataset(path, manifest, name) as parquet:
+            if parquet.metadata.num_rows != entry["rows"]:
+                raise ValueError(f"Row count mismatch for {name}")
+    return {"generation": str(generation), "verified_datasets": len(datasets)}
+
+
 class DatasetWriter(RowBatchOutput):
     def __init__(self, path, excluded, key_field):
         # Transfer batch only: drain the cursor to EOF regardless of this setting.
