@@ -176,6 +176,30 @@ one `TemplateMetadata` row:
   estimates, so re-enter costs and time savings for those templates. Idempotent: a second run reports
   `updated_records=0` and `created_metadata=0`.
 
+### Post-upgrade backfill: `backfill_dashboard_organization_ids`
+
+One-time task after upgrading to the release with migration `0006_jobdata_organization_ansible_id`:
+rows stored before organization ansible_ids were collected have `organization_ansible_id` NULL.
+Run it once per deployment after the migration, while the Controller database is reachable.
+
+```
+python manage.py backfill_dashboard_organization_ids --dry-run
+python manage.py backfill_dashboard_organization_ids
+python manage.py backfill_dashboard_organization_ids --batch-size 500
+```
+
+- `--dry-run` reports how many rows would be updated (and the skip tally) without writing anything;
+  run it first, then run without the flag to apply. `--batch-size` defaults to 1000.
+- Only rows with NULL `organization_ansible_id` are scanned. Skips (no registry mapping, ambiguous
+  registry rows, source job missing/unverified, Controller organization mismatch, concurrent change)
+  keep `organization_ansible_id` NULL; such rows stay invisible to organization-scoped viewers.
+  Only global viewers see them.
+- Reruns are safe and idempotent: already-filled rows are not rescanned, and updates are guarded
+  (still-NULL, same `organization_id`), so a rerun after fixing the Controller registry or purged jobs
+  picks up what it can and reports the rest as skipped again.
+- The backfill updates `JobData` rows only. CSV exports are generated at request time, so no exported
+  file is rewritten; previously exported files keep the data they were generated with.
+
 ### Collection status API
 
 `apps/dashboard_reports/viewsets/collection_status.py` exposes:
