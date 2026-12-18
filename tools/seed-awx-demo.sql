@@ -3,11 +3,16 @@
 -- Run with:
 --   podman exec -i postgres psql -U awx -d awx < tools/seed-awx-demo.sql
 --
--- The seed covers the four completed UTC hours before the script runs. It is
--- intentionally separate from AWX migrations and safe to run more than once.
+-- The seed covers the four completed UTC hours before the anchor. The anchor is
+-- 'demo_now' by default; set the session option demo.anchor_now to pin every timestamp
+-- to a fixed instant, e.g.:
+--   psql -c "SET demo.anchor_now = '2026-12-16 12:00:00+00'" -f tools/seed-awx-demo.sql
+-- The seed is intentionally separate from AWX migrations and is safe to run more than once.
 
 DO $$
 DECLARE
+    -- Optional fixed clock for deterministic runs (psql: SET demo.anchor_now = '...').
+    demo_now timestamptz := coalesce(nullif(current_setting('demo.anchor_now', true), '')::timestamptz, now());
     demo_org_id integer;
     demo_inventory_id integer;
     demo_instance_uuid text;
@@ -44,7 +49,7 @@ BEGIN
 
     -- Shared objects used by jobs and inventory collectors.
     INSERT INTO main_organization (created, modified, description, name, max_hosts)
-    VALUES (now(), now(), 'Local metrics collector demo data', 'metrics-demo-organization', 1000)
+    VALUES (demo_now, demo_now, 'Local metrics collector demo data', 'metrics-demo-organization', 1000)
     ON CONFLICT (name) DO UPDATE SET modified = EXCLUDED.modified
     RETURNING id INTO demo_org_id;
 
@@ -55,7 +60,7 @@ BEGIN
         kind, pending_deletion, prevent_instance_group_fallback
     )
     VALUES (
-        now(), now(), 'Local metrics collector demo inventory', 'metrics-demo-inventory', '{}', false,
+        demo_now, demo_now, 'Local metrics collector demo inventory', 'metrics-demo-inventory', '{}', false,
         0, 0, 0, false, 0, 0, demo_org_id, '', false, false
     )
     ON CONFLICT (name, organization_id) DO UPDATE SET modified = EXCLUDED.modified
@@ -69,9 +74,9 @@ BEGIN
         node_state, health_check_started, managed
     )
     VALUES (
-        demo_instance_uuid, 'metrics-demo-controller', now(), now(), 100, '1.0', 1.0,
+        demo_instance_uuid, 'metrics-demo-controller', demo_now, demo_now, 100, '1.0', 1.0,
         4.0, 8589934592, 4, 8192, true, false, '192.0.2.10', 'hybrid',
-        now(), '', now(), 'running', now(), true
+        demo_now, '', demo_now, 'running', demo_now, true
     )
     ON CONFLICT (hostname) DO UPDATE SET modified = EXCLUDED.modified, last_seen = EXCLUDED.last_seen;
 
@@ -81,7 +86,7 @@ BEGIN
             inventory_id, ansible_facts, ansible_facts_modified
         )
         VALUES (
-            now(), now(), 'Demo managed host', format('metrics-demo-host-%s', host_index), true,
+            demo_now, demo_now, 'Demo managed host', format('metrics-demo-host-%s', host_index), true,
             demo_instance_uuid,
             jsonb_build_object(
                 'ansible_host', format('192.0.2.%s', 20 + host_index),
@@ -98,7 +103,7 @@ BEGIN
                 'ansible_architecture', 'x86_64',
                 'ansible_processor', 'Demo CPU'
             ),
-            now()
+            demo_now
         )
         ON CONFLICT (name, inventory_id) DO UPDATE SET modified = EXCLUDED.modified, enabled = true;
     END LOOP;
@@ -108,7 +113,7 @@ BEGIN
         organization_id
     )
     VALUES (
-        now(), now(), 'Local demo execution environment',
+        demo_now, demo_now, 'Local demo execution environment',
         'quay.io/ansible/awx-ee:latest', false, 'metrics-demo-ee', 'missing', demo_org_id
     )
     ON CONFLICT (name) DO UPDATE SET modified = EXCLUDED.modified
@@ -130,14 +135,14 @@ BEGIN
     SET polymorphic_ctype_id = demo_jobtemplate_ctype_id,
         organization_id = demo_org_id,
         execution_environment_id = demo_ee_id,
-        modified = now()
+        modified = demo_now
     WHERE id = 1;
 
     INSERT INTO main_credentialtype (
         created, modified, description, name, kind, managed, inputs, injectors, namespace
     )
     VALUES (
-        now(), now(), 'Credential type for local collector demo data',
+        demo_now, demo_now, 'Credential type for local collector demo data',
         'Metrics Demo Machine', 'ssh', true, '{}', '{}', NULL
     )
     ON CONFLICT (name, kind) DO UPDATE SET modified = EXCLUDED.modified
@@ -147,14 +152,14 @@ BEGIN
         created, modified, description, name, organization_id, inputs, credential_type_id, managed
     )
     VALUES (
-        now(), now(), 'Disposable credential metadata only', 'metrics-demo-credential',
+        demo_now, demo_now, 'Disposable credential metadata only', 'metrics-demo-credential',
         demo_org_id, '{"username":"demo"}', demo_credential_type_id, false
     )
     ON CONFLICT (organization_id, name, credential_type_id) DO UPDATE SET modified = EXCLUDED.modified
     RETURNING id INTO demo_credential_id;
 
     INSERT INTO main_label (created, modified, description, name, organization_id)
-    VALUES (now(), now(), 'Label used by the collector demo', 'metrics-demo', demo_org_id)
+    VALUES (demo_now, demo_now, 'Label used by the collector demo', 'metrics-demo', demo_org_id)
     ON CONFLICT (name, organization_id) DO UPDATE SET modified = EXCLUDED.modified
     RETURNING id INTO demo_label_id;
 
@@ -163,7 +168,7 @@ BEGIN
         polymorphic_ctype_id, organization_id, execution_environment_id, org_unique
     )
     VALUES (
-        now(), now(), 'Workflow template for collector demo data', 'metrics-demo-workflow',
+        demo_now, demo_now, 'Workflow template for collector demo data', 'metrics-demo-workflow',
         0, false, 'never updated', demo_workflow_ctype_id, demo_org_id, demo_ee_id, false
     )
     RETURNING id INTO demo_workflow_template_id;
@@ -186,13 +191,13 @@ BEGIN
         all_parents_must_converge, identifier, execution_environment_id
     )
     VALUES (
-        now(), now(), 1, demo_workflow_template_id, '{}', demo_inventory_id,
+        demo_now, demo_now, 1, demo_workflow_template_id, '{}', demo_inventory_id,
         '{}', '{}', true, 'metrics-demo-workflow-node', demo_ee_id
     );
 
     -- Four completed hours, three jobs per hour, with mixed statuses and launch types.
     FOR hour_index IN 0..3 LOOP
-        job_created := date_trunc('hour', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+        job_created := date_trunc('hour', demo_now AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
                        - make_interval(hours => 4 - hour_index);
 
         -- main_jobevent is partitioned by job_created. Create the partition before inserts.
@@ -314,7 +319,7 @@ BEGIN
                         CASE WHEN event_number = 1 THEN 'Gather facts' ELSE 'Apply demo task' END,
                         event_number, h.id, job_id, gen_random_uuid()::text, '',
                         event_number, 'site.yml', event_number, format('%s on %s', event_name, h.name), 0,
-                        partition_start
+                        job_created
                     FROM main_host h
                     WHERE h.id = host_id;
                 END LOOP;
@@ -333,7 +338,7 @@ BEGIN
     END LOOP;
 
     UPDATE main_inventory
-    SET modified = now(), total_hosts = (SELECT count(*) FROM main_host WHERE inventory_id = demo_inventory_id)
+    SET modified = demo_now, total_hosts = (SELECT count(*) FROM main_host WHERE inventory_id = demo_inventory_id)
     WHERE id = demo_inventory_id;
 
     -- Host-metric and monthly rows make the daily/snapshot collectors useful too.
@@ -344,7 +349,7 @@ BEGIN
         )
         VALUES (
             format('metrics-demo-host-%s', host_index),
-            now() - interval '30 days', now() - interval '2 days', NULL,
+            demo_now - interval '30 days', demo_now - interval '2 days', NULL,
             12 + host_index, 0, false, 1
         )
         ON CONFLICT (hostname) DO UPDATE SET

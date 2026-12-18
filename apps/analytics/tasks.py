@@ -9,12 +9,14 @@ database tasks.
 from __future__ import annotations
 
 import logging
+from time import monotonic
 from typing import Any
 
 from django.conf import settings
 
 from apps.analytics.persist import persist_analytics_payload
 from apps.analytics.registry import get_entry
+from apps.analytics.source_settings import dashboard_from_parquet
 from apps.tasks.utils import create_task_result, get_db_connection, parse_datetime_string
 
 logger = logging.getLogger(__name__)
@@ -38,12 +40,25 @@ def collect_parquet_window(hour_timestamp, **kwargs):
 def parquet_collection_result(manifest):
     """Optionally feed the Dashboard only after collection has committed."""
     result = {"generation": manifest["generation"], "datasets": len(manifest["datasets"])}
-    if getattr(settings, "POC_PARQUET_DASHBOARD", False):
+    if dashboard_from_parquet():
         from apps.dashboard_reports.parquet import project_dashboard
+        from apps.dashboard_reports.tasks import _save_telemetry_details
         from apps.tasks.task_groups import get_feature_enabled_from_db
 
         if get_feature_enabled_from_db("DASHBOARD_COLLECTION", raise_errors=True):
-            result["dashboard"] = project_dashboard(manifest["generation"])
+            started = monotonic()
+            try:
+                result["dashboard"] = project_dashboard(manifest["generation"])
+            finally:
+                projection = result.get("dashboard")
+                _save_telemetry_details(
+                    task_name="project_dashboard",
+                    success=projection is not None,
+                    collection_duration_ms=(monotonic() - started) * 1000,
+                    number_of_records_processed=projection["jobs_projected"] if projection else 0,
+                    database_query_time_ms=None,
+                    cache_hit_rate=None,
+                )
     return result
 
 

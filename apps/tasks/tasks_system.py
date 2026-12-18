@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 from dispatcherd.publish import task
 from django.db import models, transaction
 
+from apps.analytics.source_settings import dashboard_from_parquet, replaced_by_daily_parquet
+
 from .utils import (
     create_task_result,
     ensure_django_setup,
@@ -178,7 +180,10 @@ def _pin_collection_window(task) -> None:
         return
     data = dict(task.task_data)
     if not data.get("until"):
-        data["until"] = timezone.now().isoformat()
+        until = timezone.now()
+        if dashboard_from_parquet():
+            until = until.replace(minute=0, second=0, microsecond=0)
+        data["until"] = until.isoformat()
     if not data.get("since"):
         from apps.dashboard_reports.tasks import _parse_dt, _retention_window_start
 
@@ -224,7 +229,11 @@ def execute_claimed(task, execution):
     _pin_day(task)
     task_function = TASK_FUNCTIONS[task.function_name]
     locked = task.function_name in TASK_LOCKS
-    result = execute_function(task, execution, task_function, locked)
+    if task.is_system_task and replaced_by_daily_parquet(task.function_name, task.task_data or {}):
+        # A pre-cutover execution may already be queued. Complete it without reading Controller.
+        result = create_task_result("success", {"skipped": "Replaced by daily Parquet rollup"})
+    else:
+        result = execute_function(task, execution, task_function, locked)
 
     # Complete task execution
     status = "completed" if result.get("status") == "success" else "failed"

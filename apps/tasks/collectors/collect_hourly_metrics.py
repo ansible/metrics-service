@@ -9,9 +9,9 @@ import logging
 from datetime import timedelta
 from typing import Any
 
-from django.conf import settings
 from django.utils import timezone
 
+from apps.analytics.source_settings import dashboard_from_parquet
 from apps.dashboard_reports.job_definition import is_nan, prepare_dashboard_records, select_dashboard_jobs
 
 from ..utils import create_task_result, generic_collect_metrics, get_db_connection, parse_datetime_string
@@ -171,11 +171,8 @@ def collect_hourly_metrics(**kwargs) -> dict[str, Any]:
 
     collector_registry = _get_hourly_collectors()
     hook_factory = collector_registry.get(collector_type, {}).get("post_collect_hook_factory")
-    if hook_factory and getattr(settings, "POC_PARQUET_DASHBOARD", False):
-        from apps.tasks.task_groups import get_feature_enabled_from_db
-
-        if get_feature_enabled_from_db("PARQUET_COLLECTOR_POC", raise_errors=True):
-            hook_factory = None  # The scheduled Parquet projector owns incremental dashboard writes.
+    if dashboard_from_parquet():
+        hook_factory = None  # Even a manually requested live collection must not duplicate the publication hook.
     post_collect_hook = hook_factory(start_datetime) if hook_factory else None
 
     collector_kwargs: dict[str, Any] = {"since": start_datetime, "until": end_datetime}

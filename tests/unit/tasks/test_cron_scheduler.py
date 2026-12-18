@@ -26,6 +26,55 @@ from apps.tasks.cron_scheduler import UnifiedTaskScheduler, _inject_dispatch_tim
 class TestPeriodicDatabaseSync:
     """Test _periodic_database_sync task discovery and routing."""
 
+    def test_parquet_consumers_discovered_with_controller_offline(self, settings):
+        settings.POC_PARQUET_ROLLUPS = True
+        scheduler = UnifiedTaskScheduler()
+        with (
+            patch.object(scheduler, "_check_db_readiness_and_log") as probe,
+            patch.object(scheduler, "_process_immediate_tasks", return_value=0) as discover,
+            patch.object(scheduler, "_cleanup_stale_advisory_locks"),
+            patch("apps.tasks.cron_scheduler.close_old_connections"),
+        ):
+            scheduler._periodic_database_sync()
+        probe.assert_not_called()
+        discover.assert_called_once()
+
+    def test_daily_parquet_mode_replaces_legacy_system_schedules(self, settings):
+        from apps.tasks.models import Task
+        from apps.tasks.task_groups import get_all_tasks_for_init
+
+        settings.POC_PARQUET_ROLLUPS = True
+        tasks = get_all_tasks_for_init()
+        assert {
+            "hourly_parquet_generation",
+            "daily_metrics_rollup",
+            "daily_anonymize",
+            "daily_task_executions",
+        } <= tasks.keys()
+        assert not any(t["function"] in {"collect_hourly_metrics", "collect_snapshot_metrics"} for t in tasks.values())
+        assert "daily_collect_indirect_nodes" not in tasks
+
+        stale = Task.objects.create(
+            name="hourly_unified_jobs",
+            function_name="collect_hourly_metrics",
+            cron_expression="5 * * * *",
+            is_system_task=True,
+            task_data={"collector_type": "unified_jobs"},
+        )
+        scheduler = UnifiedTaskScheduler()
+        assert not scheduler._task_feature_flag_enabled(stale)
+        with patch("apps.tasks.cron_scheduler.close_old_connections"):
+            scheduler._execute_database_task(stale.pk)
+        assert not Task.objects.filter(name__startswith=f"{stale.name} (Execution ").exists()
+
+        settings.POC_PARQUET_ROLLUPS = False
+        assert scheduler._task_feature_flag_enabled(stale)
+        assert {
+            "hourly_unified_jobs",
+            "daily_execution_environments",
+            "daily_collect_indirect_nodes",
+        } <= get_all_tasks_for_init().keys()
+
     @patch("apps.tasks.models.Task")
     @patch("apps.tasks.utils.awx_db_ready", return_value=True)
     @patch.object(UnifiedTaskScheduler, "_execute_database_task")

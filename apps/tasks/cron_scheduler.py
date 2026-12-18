@@ -17,6 +17,8 @@ from django.conf import settings as django_settings
 from django.db import close_old_connections, transaction
 from django.utils import timezone
 
+from apps.analytics.source_settings import dashboard_from_parquet, replaced_by_daily_parquet
+
 logger = logging.getLogger(__name__)
 
 STUCK_TASK_TIMEOUT_SECONDS: int = django_settings.TASK_TIMEOUT
@@ -187,6 +189,13 @@ class UnifiedTaskScheduler:
         resolving the same flag once per task while preserving the uncached default
         behavior for task execution, where flags must be re-read on every fire.
         """
+        # Also handle old recurring templates when a worker switches mode before init-system-tasks.
+        if (
+            task.is_system_task
+            and task.cron_expression
+            and replaced_by_daily_parquet(task.function_name, task.task_data or {})
+        ):
+            return False
         feature_flag = task.task_data.get("_feature_flag") if task.task_data else None
         if not feature_flag:
             return True
@@ -293,7 +302,9 @@ class UnifiedTaskScheduler:
         # This prevents collector tasks from being scheduled before migrations complete,
         # without blocking API responses or individual tasks. The scheduler will retry
         # every 30s until the database becomes available.
-        if not self._check_db_readiness_and_log():
+        # In Parquet mode the producer reports Controller failures on its own pinned
+        # task. The independent consumers can still run against committed files.
+        if not dashboard_from_parquet() and not self._check_db_readiness_and_log():
             return
 
         try:
@@ -503,7 +514,6 @@ class UnifiedTaskScheduler:
         close_old_connections()
         try:
             from .models import Task
-            from .task_groups import get_feature_enabled_from_db
 
             # Get the task (don't filter by status for recurring tasks)
             try:
@@ -519,9 +529,8 @@ class UnifiedTaskScheduler:
                 return
 
             # Check feature flag at runtime so toggling takes effect without restart
-            feature_flag = task.task_data.get("_feature_flag") if task.task_data else None
-            if feature_flag and not get_feature_enabled_from_db(feature_flag):
-                logger.debug(f"Skipping task '{task.name}': feature flag '{feature_flag}' is disabled")
+            if not self._task_feature_flag_enabled(task):
+                logger.debug("Skipping disabled task %s", task.name)
                 if not task.cron_expression:
                     self._remove_database_task(task_id)
                 return

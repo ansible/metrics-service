@@ -1,0 +1,76 @@
+# Dockerfile.poc — local POC image for the Controller analytics (Parquet) pilot.
+#
+# Local verification only: not a product build, never pushed or deployed.
+# See docs/poc-image-build.md.
+#
+# Base: digest-pinned AAP Metrics Service product image (aarch64). It supplies
+# the packaged runtime; its own packages are not upgraded.
+#
+# The build context is produced by tools/poc_image_build.sh with
+# `git archive HEAD`, so only committed source of the paired worktrees is
+# packaged — uncommitted changes, ignored files and secrets are never copied.
+# The worktrees are installed into /opt/jobs-site, which shadows the packaged
+# site-packages via PYTHONPATH. Locked parquet dependencies (duckdb, pyarrow)
+# come from metrics-service/uv.lock with hash checking.
+#
+# Build context layout:
+#   metrics-service/                 committed service checkout
+#   metrics-utility/                 committed utility checkout
+#   locked-parquet-requirements.txt  host-generated from uv.lock (hash-checked)
+#   Dockerfile.poc
+
+ARG BASE_IMAGE
+
+FROM ${BASE_IMAGE}
+USER root
+
+# Pinned build tooling (independent of the base image's stripped-down pip).
+RUN python3.12 -m venv /opt/build-venv && \
+    /opt/build-venv/bin/pip install --no-cache-dir \
+        "pip==26.1.2" "setuptools==84.0.0" "wheel==0.45.1" "setuptools_scm[toml]==10.2.0"
+
+COPY metrics-utility /src/metrics-utility
+COPY metrics-service /src/metrics-service
+COPY locked-parquet-requirements.txt /tmp/locked-parquet-requirements.txt
+
+# One layer: build worktree wheels, download locked parquet deps with hash
+# verification, install everything into /opt/jobs-site, wipe the build tree.
+RUN cd /src/metrics-utility && \
+        /opt/build-venv/bin/pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/jobs-wheels . && \
+    cd /src/metrics-service && \
+        /opt/build-venv/bin/pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/jobs-wheels . && \
+    /opt/build-venv/bin/pip download --require-hashes --no-deps --only-binary :all: \
+        --dest /tmp/jobs-wheels \
+        --requirement /tmp/locked-parquet-requirements.txt && \
+    python3.12 -m venv --system-site-packages /tmp/jobs-pip && \
+    /tmp/jobs-pip/bin/pip install --no-index --no-deps --target=/opt/jobs-site /tmp/jobs-wheels/*.whl && \
+    sed -i '1s|^#!/tmp/jobs-pip/bin/python[^ ]*$|#!/usr/bin/python3.12|' /opt/jobs-site/bin/metrics-* && \
+    chmod -R a+rX /opt/jobs-site && \
+    rm -rf /opt/build-venv /tmp/jobs-pip /tmp/jobs-wheels /tmp/locked-parquet-requirements.txt /src/metrics-utility /src/metrics-service
+
+# Shadow the packaged install with the committed POC sources.
+ENV PYTHONPATH=/opt/jobs-site \
+    PATH=/opt/jobs-site/bin:$PATH
+
+# Keep the working-directory manage.py consistent with the installed package.
+COPY --chown=1001:997 metrics-service/manage.py /var/lib/ansible-automation-platform/metrics/manage.py
+RUN chmod 755 /var/lib/ansible-automation-platform/metrics/manage.py
+
+# Fail the build if the shadow installation does not take precedence.
+RUN /usr/bin/python3.12 -c "import duckdb, pyarrow, metrics_utility, metrics_service, apps; \
+shadowed = (duckdb, pyarrow, metrics_utility, metrics_service, apps); \
+bad = [m.__name__ for m in shadowed if not m.__file__.startswith('/opt/jobs-site/')]; \
+assert not bad, f'not shadowed by /opt/jobs-site: {bad}'; \
+print('shadow install OK:', ', '.join(sorted(m.__name__ for m in shadowed)))"
+
+ARG BASE_IMAGE
+ARG SERVICE_REVISION
+ARG UTILITY_REVISION
+LABEL \
+    poc.base.image="${BASE_IMAGE}" \
+    poc.service.revision="${SERVICE_REVISION}" \
+    poc.utility.revision="${UTILITY_REVISION}" \
+    poc.parquet.lock="metrics-service/uv.lock (extra: parquet-poc)"
+
+USER metrics
+# Entrypoint (dumb-init) and CMD are inherited unchanged from the base image.

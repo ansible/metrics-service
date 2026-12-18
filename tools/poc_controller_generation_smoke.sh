@@ -16,23 +16,14 @@ cleanup() {
 }
 trap cleanup EXIT
 export PGHOST="$work" PGPORT=5432 PGDATABASE=postgres PGUSER=awx PGTZ=UTC
-initdb -D "$pg" -U awx --auth-local=trust --auth-host=reject --no-locale >/dev/null
-pg_ctl -D "$pg" -l "$work/postgres.log" -o "-k '$work' -c listen_addresses=''" -w start >/dev/null
-fixture=../metrics-utility/tools/docker
+# shellcheck source=tools/poc_controller_fixture.sh
+source "$(dirname "${BASH_SOURCE[0]}")/poc_controller_fixture.sh"
+controller_fixture_init "$pg" "$work"
+controller_fixture_seed "$work" "$PGPORT"
 sql=(psql -Xq -v ON_ERROR_STOP=1)
-"${sql[@]}" -f "$fixture/latest.sql" >/dev/null
-for seed in conf_setting main_hostmetric main_instance main_jobhostsummary dab_feature_flags main_indirectmanagednodeaudit; do
-    "${sql[@]}" -f "$fixture/$seed.sql" >/dev/null
-done
-"${sql[@]}" -f tools/seed-awx-demo.sql >/dev/null
-"${sql[@]}" <<'SQL'
-CREATE ROLE collector LOGIN;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO collector;
-ALTER ROLE collector SET default_transaction_read_only = on;
-SQL
 source_id=$("${sql[@]}" -Atc "select value #>> '{}' from conf_setting where key='INSTALL_UUID'")
-since=$("${sql[@]}" -Atc "select max(job_created) - interval '3 hours' from main_jobevent")
-until=$("${sql[@]}" -Atc "select max(job_created) + interval '1 hour' from main_jobevent")
+since=$("${sql[@]}" -Atc "select date_trunc('hour', max(job_created)) - interval '3 hours' from main_jobevent")
+until=$("${sql[@]}" -Atc "select date_trunc('hour', max(job_created)) + interval '1 hour' from main_jobevent")
 "${sql[@]}" -At -v since="$since" -v until="$until" > "$work/event-ids" <<'SQL'
 SELECT id FROM main_jobevent WHERE modified >= :'since' AND modified < :'until' ORDER BY id;
 SQL
