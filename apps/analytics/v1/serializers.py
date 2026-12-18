@@ -1,5 +1,6 @@
 """Serializers for the analytics API and its collector-specific OpenAPI shapes."""
 
+import copy
 from dataclasses import replace
 from functools import cache
 
@@ -149,26 +150,25 @@ def _payload_field(schema: PayloadSchema, exclude_columns: tuple[str, ...] = ())
 @cache
 def collector_payload_serializer(entry: CollectorEntry) -> type[serializers.Serializer]:
     """Build the documented collection envelope for one registry entry."""
+    # Fresh copies of the envelope fields shared with AnalyticsPayloadSerializer; a field
+    # instance binds to one serializer, and deepcopy re-runs __init__ in attribute order.
+    shared = AnalyticsPayloadSerializer().fields
     attrs = {
         "__module__": __name__,
         "id": serializers.IntegerField(read_only=True, help_text="Unique stored collection envelope identifier."),
         "collector": serializers.ChoiceField(
             choices=[entry.name], default=entry.name, help_text="Public group.function collector name."
         ),
-        "source": serializers.CharField(read_only=True, help_text="Originating platform component, normally local."),
+        "source": copy.deepcopy(shared["source"]),
         "cluster_id": serializers.CharField(
             read_only=True,
             allow_null=True,
             help_text="Controller installation UUID (INSTALL_UUID), or null if unavailable.",
         ),
-        "since": serializers.DateTimeField(
-            read_only=True, allow_null=True, help_text="Inclusive start bound, or null for an open bound or snapshot."
-        ),
-        "until": serializers.DateTimeField(
-            read_only=True, allow_null=True, help_text="Exclusive end bound, or null for an open bound or snapshot."
-        ),
-        "started_at": serializers.DateTimeField(read_only=True, help_text="Time when collection started."),
-        "finished_at": serializers.DateTimeField(read_only=True, help_text="Time when collection finished."),
+        "since": copy.deepcopy(shared["since"]),
+        "until": copy.deepcopy(shared["until"]),
+        "started_at": copy.deepcopy(shared["started_at"]),
+        "finished_at": copy.deepcopy(shared["finished_at"]),
         "payload": _payload_field(entry.payload_schema, entry.exclude_columns),
     }
     return type(f"AnalyticsPayload{_serializer_name(entry.name)}", (serializers.Serializer,), attrs)
