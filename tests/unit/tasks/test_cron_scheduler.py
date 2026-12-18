@@ -756,6 +756,15 @@ class TestInjectDispatchTimestamps:
     task_data at dispatch time so retries always collect the originally intended window.
     """
 
+    @pytest.mark.parametrize("task", ["daily_metrics_rollup", "daily_anonymize_and_prepare"])
+    def test_summary_retry_keeps_its_reporting_date(self, task):
+        now = timezone.now()
+        with patch("apps.tasks.cron_scheduler.timezone.now", return_value=now):
+            dispatched = _inject_dispatch_timestamps(task, {})
+        with patch("apps.tasks.cron_scheduler.timezone.now", return_value=now + timedelta(days=1)):
+            retried = _inject_dispatch_timestamps(task, dispatched)
+        assert retried["summary_date"] == dispatched["summary_date"] == (now.date() - timedelta(days=1)).isoformat()
+
     def test_injects_hour_timestamp_for_hourly_collector(self):
         """collect_hourly_metrics tasks get hour_timestamp set to the previous full hour."""
         fixed_now = timezone.now().replace(minute=30, second=0, microsecond=0)

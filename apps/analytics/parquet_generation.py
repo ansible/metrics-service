@@ -3,7 +3,8 @@
 import errno
 import json
 import shutil
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import mkdtemp
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -12,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from django.conf import settings
 from django.db import transaction
+from django.db.backends.base.base import BaseDatabaseWrapper
 from metrics_utility.library.collectors.controller import workflow_job_node_table
 from metrics_utility.library.collectors.controller.hcc_tables import host_metric_table, unified_jobs_table
 from metrics_utility.library.collectors.row_batches import RowBatchOutput
@@ -51,6 +53,15 @@ def store_root():
 
 def generation_path(generation):
     return store_root() / str(UUID(str(generation)))
+
+
+def window_generation_id(source: UUID, since: datetime, until: datetime) -> UUID:
+    """Return the stable generation key used by producers and offline consumers."""
+    if since.utcoffset() is None or until.utcoffset() is None:
+        raise ValueError("Window timestamps require explicit timezone offsets")
+    return uuid5(
+        NAMESPACE_URL, f"controller:v1:{source}:{since.astimezone(UTC).isoformat()}:{until.astimezone(UTC).isoformat()}"
+    )
 
 
 def load_manifest(path):
@@ -160,7 +171,7 @@ def collect(connection, source, since, until):
     since, until = since.astimezone(UTC), until.astimezone(UTC)
     root = store_root()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    generation = str(uuid5(NAMESPACE_URL, f"controller:v1:{source}:{since.isoformat()}:{until.isoformat()}"))
+    generation = str(window_generation_id(source, since, until))
     path = root / generation
     stage = Path(mkdtemp(dir=root, prefix=".stage-"))
     try:
@@ -192,3 +203,33 @@ def collect(connection, source, since, until):
     finally:
         if stage.exists():
             shutil.rmtree(stage)
+
+
+def collect_hours(connection: BaseDatabaseWrapper, source: UUID, since: datetime, until: datetime) -> Iterator[dict]:
+    """Recover a range as individual scheduled generations, reusing verified hours."""
+    if since.utcoffset() is None or until.utcoffset() is None:
+        raise ValueError("Window timestamps require explicit timezone offsets")
+    since, until = since.astimezone(UTC), until.astimezone(UTC)
+    if (
+        since >= until
+        or until > datetime.now(UTC)
+        or any(t.minute or t.second or t.microsecond for t in (since, until))
+    ):
+        raise ValueError("Supply a completed range aligned to whole UTC hours")
+    while since < until:
+        end = since + timedelta(hours=1)
+        generation = window_generation_id(source, since, end)
+        path = generation_path(generation)
+        if path.exists():
+            verify_generation(generation)
+            manifest = load_manifest(path)
+            if (manifest["source"], manifest["since"], manifest["until"]) != (
+                str(source),
+                since.isoformat(),
+                end.isoformat(),
+            ):
+                raise ValueError(f"Manifest source or window mismatch for {generation}")
+            yield manifest
+        else:
+            yield collect(connection, source, since, end)
+        since = end

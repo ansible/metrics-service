@@ -51,7 +51,22 @@ trusted; verification detects file loss or corruption, not deliberate manifest r
 
 For large event tables see [uncapped event collection and Controller index plans](poc-controller-event-scans.md), including the read-only plan inspector and fetch-size tuning.
 
-**To schedule collection:** configure `METRICS_SERVICE_FEATURE__PARQUET_COLLECTOR_POC=true`, `METRICS_SERVICE_POC_ANALYTICS_SOURCE_UUID` and the store on the scheduler/worker. Run `manage.py metrics_service init-system-tasks` through the normal deployment procedure. The `hourly_parquet_generation` task runs at minute 15 with the previous hour pinned in the dispatch record. Scheduling collects locally; delivery is a separate explicit operation.
+**To schedule collection:** configure `METRICS_SERVICE_FEATURE__PARQUET_COLLECTOR_POC=true`, `METRICS_SERVICE_POC_ANALYTICS_SOURCE_UUID` and the store on the scheduler/worker. Run `manage.py metrics_service init-system-tasks` through the normal deployment procedure. `hourly_parquet_generation` starts at minute 0 with the previous hour pinned in the dispatch record, ahead of the first hourly rollup consumer at minute 5. Scheduling collection does not send data.
+
+**Missed hours:** recover the input files for a known gap with `collect-hours`. It writes the
+same one-hour generations as the scheduler. After an interruption, rerun the same command:
+committed hours are verified and reused, and only missing hours query Controller. Corruption
+stops recovery. Use `collect` instead when you explicitly want one file set for a wider window.
+
+```sh
+.venv/bin/python manage.py poc_analytics_pipeline collect-hours \
+    --expected-source "$CONTROLLER_INSTALL_UUID" \
+    --since 2026-11-28T00:00:00Z --until 2026-11-29T00:00:00Z
+```
+
+Recovery can only collect what Controller still retains. Windowed rows and observed-at
+snapshots have different semantics; a late backfill does not reconstruct historical snapshots.
+Recovering input files does not automatically requeue rollup tasks that exhausted their retries.
 
 ## Export or send
 

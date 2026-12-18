@@ -60,6 +60,9 @@ def _inject_dispatch_timestamps(function_name: str, task_data: dict) -> dict:
 
         task_data["date"] = previous_utc_day(timezone.now()).isoformat()
 
+    elif function_name in {"daily_metrics_rollup", "daily_anonymize_and_prepare"} and "summary_date" not in task_data:
+        task_data["summary_date"] = (timezone.now().date() - timedelta(days=1)).isoformat()
+
     return task_data
 
 

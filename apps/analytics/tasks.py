@@ -27,11 +27,11 @@ def collect_parquet_window(hour_timestamp, **kwargs):
 
     from django.db import connections
 
-    from apps.analytics.parquet_generation import collect
+    from apps.analytics.parquet_generation import collect_hours
 
     source = UUID(str(settings.POC_ANALYTICS_SOURCE_UUID))
     since = datetime.fromisoformat(hour_timestamp)
-    manifest = collect(connections["awx"], source, since, since + timedelta(hours=1))
+    (manifest,) = collect_hours(connections["awx"], source, since, since + timedelta(hours=1))
     return create_task_result("success", parquet_collection_result(manifest))
 
 

@@ -14,17 +14,18 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         subs = parser.add_subparsers(dest="action", required=True)
-        collect = subs.add_parser("collect")
-        collect.add_argument("--expected-source", required=True, type=UUID)
-        for arg in ("since", "until"):
-            collect.add_argument("--" + arg, required=True, type=datetime.fromisoformat)
+        for action in ("collect", "collect-hours"):
+            collect = subs.add_parser(action)
+            collect.add_argument("--expected-source", required=True, type=UUID)
+            for arg in ("since", "until"):
+                collect.add_argument("--" + arg, required=True, type=datetime.fromisoformat)
         for kind in ("verify", "prepare", "send-hcc", "send-segment", "project-dashboard"):
             subs.add_parser(kind).add_argument("generation", type=UUID)
 
     def handle(self, *args, **options):
         from apps.analytics.parquet_delivery import deliver
         from apps.analytics.parquet_exports import prepare
-        from apps.analytics.parquet_generation import collect, generation_path, verify_generation
+        from apps.analytics.parquet_generation import collect, collect_hours, generation_path, verify_generation
         from apps.analytics.tasks import parquet_collection_result
         from apps.dashboard_reports.parquet import project_dashboard
 
@@ -33,6 +34,11 @@ class Command(BaseCommand):
             if action == "collect":
                 manifest = collect(connections["awx"], options["expected_source"], options["since"], options["until"])
                 result = parquet_collection_result(manifest)
+            elif action == "collect-hours":
+                manifests = collect_hours(
+                    connections["awx"], options["expected_source"], options["since"], options["until"]
+                )
+                result = [parquet_collection_result(manifest) for manifest in manifests]
             elif action == "verify":
                 result = verify_generation(options["generation"])
             elif action == "project-dashboard":

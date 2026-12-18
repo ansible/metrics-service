@@ -456,7 +456,7 @@ TASK_GROUPS = [
             {
                 "task_id": "hourly_parquet_generation",
                 "function": "collect_parquet_window",
-                "cron": "15 * * * *",
+                "cron": "0 * * * *",  # Publish the closed hour before its rollup consumers start at :05.
                 "args": {},
                 "enabled": True,
                 "description": "Publish a complete Controller analytics generation for the previous hour",
