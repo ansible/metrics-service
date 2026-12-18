@@ -10,8 +10,9 @@ Retention policies:
 """
 
 import logging
-from datetime import timedelta
-from typing import Any
+import re
+from datetime import date, datetime, timedelta
+from typing import Any, overload
 
 from django.db.models import QuerySet
 from django.utils import timezone
@@ -20,6 +21,57 @@ from ..retention import get_controller_retention_days
 from ..utils import create_task_result, ignore_database_override, log_task_execution
 
 logger = logging.getLogger(__name__)
+
+
+class _RetentionInputError(ValueError):
+    """A retention kwarg is malformed or its cutoff date cannot be computed."""
+
+
+_INTEGER_STRING = re.compile(r"[+-]?\d+")
+
+
+def _validate_retention_days(name: str, value: Any) -> int:
+    """Coerce a retention kwarg to a positive number of days, or raise ``_RetentionInputError``.
+
+    Accepts ints, integral floats, and integer strings (e.g. ``"7"``). Booleans and
+    non-integer floats are rejected outright — never silently truncated.
+    """
+    if isinstance(value, bool):
+        raise _RetentionInputError(f"{name} must be a positive integer, got {value!r}")
+    if isinstance(value, int):
+        days = value
+    elif isinstance(value, float):
+        if not value.is_integer():  # also rejects nan and inf
+            raise _RetentionInputError(f"{name} must be a whole number of days, got {value!r}")
+        days = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if _INTEGER_STRING.fullmatch(text) is None:
+            raise _RetentionInputError(f"Invalid {name} value: {value!r}")
+        try:
+            days = int(text)
+        except ValueError:
+            # int() rejects digit strings beyond sys.get_int_max_str_digits();
+            # don't echo the (potentially enormous) input back.
+            raise _RetentionInputError(f"{name} value is too large to parse") from None
+    else:
+        raise _RetentionInputError(f"Invalid {name} value: {value!r}")
+    if days < 1:
+        raise _RetentionInputError(f"{name} must be > 0, got {value!r}")
+    return days
+
+
+@overload
+def _days_cutoff(name: str, days: int, base: datetime) -> datetime: ...
+@overload
+def _days_cutoff(name: str, days: int, base: date) -> date: ...
+def _days_cutoff(name: str, days: int, base: date | datetime) -> date | datetime:
+    """Subtract ``days`` from ``base`` (datetime or date), raising on overflow."""
+    try:
+        return base - timedelta(days=days)
+    except OverflowError:
+        # Don't interpolate days: it may be an arbitrarily large integer.
+        raise _RetentionInputError(f"{name} value is too large to compute a cutoff date") from None
 
 
 def _delete_old_rows(queryset: QuerySet, dry_run: bool, label: str | None = None) -> dict[str, int]:
@@ -59,6 +111,11 @@ def cleanup_metrics_data(**kwargs) -> dict[str, Any]:
               Applies to analytics payloads and API usage counters.
             - dry_run (bool): If true, only count without deleting (default: False)
 
+        Retention values accept ints, integral floats, and positive integer strings
+        (e.g. "30"). Booleans and non-integer floats are rejected, never truncated.
+        analytics_retention_days=None (or omitted) is the documented override that
+        defers to the Controller cleanup_jobs schedule.
+
     Returns:
         dict: Task result with cleanup statistics
     """
@@ -67,24 +124,36 @@ def cleanup_metrics_data(**kwargs) -> dict[str, Any]:
 
     task_name = "cleanup_metrics_data"
     ignore_database_override(task_name, kwargs)
-    hourly_retention_days = kwargs.get("hourly_retention_days", 7)
-    daily_retention_days = kwargs.get("daily_retention_days", 30)
-    payload_retention_days = kwargs.get("payload_retention_days", 7)
-    analytics_retention_days = kwargs.get("analytics_retention_days")
-    if analytics_retention_days is None:
-        analytics_retention_days = get_controller_retention_days()
-    else:
-        try:
-            analytics_retention_days = int(analytics_retention_days)
-        except (TypeError, ValueError):
-            return create_task_result(
-                "error", error=f"Invalid analytics_retention_days value: {analytics_retention_days!r}"
-            )
-        if analytics_retention_days < 1:
-            return create_task_result(
-                "error", error=f"analytics_retention_days must be > 0, got {analytics_retention_days!r}"
-            )
     dry_run = kwargs.get("dry_run", False)
+
+    # Validate every retention setting and compute every cutoff before touching the database,
+    # so a bad value can never leave earlier tables deleted.
+    try:
+        hourly_retention_days = _validate_retention_days(
+            "hourly_retention_days", kwargs.get("hourly_retention_days", 7)
+        )
+        daily_retention_days = _validate_retention_days("daily_retention_days", kwargs.get("daily_retention_days", 30))
+        payload_retention_days = _validate_retention_days(
+            "payload_retention_days", kwargs.get("payload_retention_days", 7)
+        )
+        analytics_override = kwargs.get("analytics_retention_days")
+        if analytics_override is None:
+            # Documented override: omitted (or explicit null) means "use the Controller schedule".
+            analytics_retention_days = _validate_retention_days(
+                "analytics_retention_days", get_controller_retention_days()
+            )
+        else:
+            analytics_retention_days = _validate_retention_days("analytics_retention_days", analytics_override)
+
+        now = timezone.now()
+        hourly_cutoff = _days_cutoff("hourly_retention_days", hourly_retention_days, now)
+        daily_cutoff_date = _days_cutoff("daily_retention_days", daily_retention_days, now.date())
+        sent_payload_cutoff = _days_cutoff("payload_retention_days", payload_retention_days, now)
+        unsent_payload_cutoff = now - timedelta(days=30)
+        analytics_cutoff = _days_cutoff("analytics_retention_days", analytics_retention_days, now)
+        api_usage_cutoff_date = _days_cutoff("analytics_retention_days", analytics_retention_days, now.date())
+    except _RetentionInputError as e:
+        return create_task_result("error", error=str(e))
 
     log_task_execution(task_name, "processing", f"Cleaning up metrics data (dry_run={dry_run})")
 
@@ -97,16 +166,12 @@ def cleanup_metrics_data(**kwargs) -> dict[str, Any]:
     }
 
     try:
-        now = timezone.now()
-
         # Cleanup hourly collections older than retention period
-        hourly_cutoff = now - timedelta(days=hourly_retention_days)
         results["hourly_collections"] = _delete_old_rows(
             HourlyMetricsCollection.objects.filter(collection_timestamp__lt=hourly_cutoff), dry_run
         )
 
         # Cleanup daily summaries older than retention period
-        daily_cutoff_date = now.date() - timedelta(days=daily_retention_days)
         results["daily_summaries"] = _delete_old_rows(
             DailyMetricsSummary.objects.filter(summary_date__lt=daily_cutoff_date),
             dry_run,
@@ -115,9 +180,6 @@ def cleanup_metrics_data(**kwargs) -> dict[str, Any]:
 
         # Cleanup sent payloads older than retention period
         # Keep unsent/failed/pending payloads longer (30 days) for retry/debugging
-        sent_payload_cutoff = now - timedelta(days=payload_retention_days)
-        unsent_payload_cutoff = now - timedelta(days=30)
-
         sent_stats = _delete_old_rows(
             AnonymizedMetricsPayload.objects.filter(status="sent", sent_at__lt=sent_payload_cutoff), dry_run
         )
@@ -134,7 +196,6 @@ def cleanup_metrics_data(**kwargs) -> dict[str, Any]:
 
         # Cleanup analytics payloads (BYO-BI raw collector output) older than retention period.
         # Keyed on `created` (row age), not `finished_at` (collection completion time).
-        analytics_cutoff = now - timedelta(days=analytics_retention_days)
         results["analytics_payloads"] = _delete_old_rows(
             AnalyticsPayload.objects.filter(created__lt=analytics_cutoff), dry_run
         )
@@ -142,7 +203,6 @@ def cleanup_metrics_data(**kwargs) -> dict[str, Any]:
         # Cleanup API usage counters (daily endpoint aggregates) under the same analytics
         # retention. Keyed on `usage_date`; the daily rollup reads only yesterday's counters,
         # which survive even the shortest valid retention because the cutoff is exclusive.
-        api_usage_cutoff_date = now.date() - timedelta(days=analytics_retention_days)
         results["api_usage_counters"] = _delete_old_rows(
             APIUsageCounter.objects.filter(usage_date__lt=api_usage_cutoff_date), dry_run
         )
