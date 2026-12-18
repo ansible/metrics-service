@@ -10,6 +10,7 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from django.conf import settings
 from django.utils import timezone
 
 from apps.dashboard_reports.models import DashboardTelemetry
@@ -20,6 +21,36 @@ from ..utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Summary statuses that mean a Segment payload exists or has already gone out.
+# A reroll must never walk these back — that is how a duplicate send would happen.
+TERMINAL_STATUSES = ("anonymized", "sent")
+
+
+def _parquet_rollups_enabled() -> bool:
+    """Committed Parquet generations are the Controller-backed input in POC mode."""
+    return bool(getattr(settings, "POC_PARQUET_ROLLUPS", False))
+
+
+def _terminal_summary(summary_date):
+    """Return the existing summary for summary_date iff it is in a terminal status."""
+    from ..models import DailyMetricsSummary
+
+    return DailyMetricsSummary.objects.filter(summary_date=summary_date, status__in=TERMINAL_STATUSES).first()
+
+
+def _preserved_result(summary_date, summary, reason):
+    log_task_execution("daily_metrics_rollup", "skipped", reason)
+    return create_task_result(
+        "success",
+        {
+            "task_type": "daily_metrics_rollup",
+            "action": "preserved",
+            "summary_id": summary.id,
+            "summary_date": str(summary_date),
+            "reason": reason,
+        },
+    )
 
 
 def _merge_collects(collections: list, rollup_processor) -> dict:
@@ -53,12 +84,15 @@ def _merge_collects(collections: list, rollup_processor) -> dict:
     return rollup_processor.base(merged).get("json", {})
 
 
-def _collect_and_group_hourly_collections(summary_date: date) -> dict[str, list]:
+def _collect_and_group_hourly_collections(
+    summary_date: date, statuses: tuple[str, ...] = ("collected",)
+) -> dict[str, list]:
     """
     Query and group hourly collections by collector type.
 
     Args:
         summary_date: Date to query collections for
+        statuses: Collection statuses to include.
 
     Returns:
         dict: Collections grouped by collector type
@@ -69,7 +103,7 @@ def _collect_and_group_hourly_collections(summary_date: date) -> dict[str, list]
     end_datetime = start_datetime + timedelta(days=1)
 
     hourly_collections = HourlyMetricsCollection.objects.filter(
-        collection_timestamp__gte=start_datetime, collection_timestamp__lt=end_datetime, status="collected"
+        collection_timestamp__gte=start_datetime, collection_timestamp__lt=end_datetime, status__in=statuses
     ).order_by("collector_type", "collection_timestamp")
 
     # Group by collector type
@@ -245,15 +279,179 @@ def _aggregate_dashboard_telemetry(summary_date: date) -> list[dict]:
         return []
 
 
+def _rollup_body(summary_date, execution_id, statuses=("collected",)):
+    """Legacy path: merge collections from the service database and persist."""
+    # Query and group hourly collections by type
+    collections_by_type = _collect_and_group_hourly_collections(summary_date, statuses)
+
+    # Extract config snapshot from daily collections
+    config_collections = collections_by_type.pop("config", [])
+    config = config_collections[0].raw_data if config_collections else {}
+    if not config:
+        logger.warning("No config collection found for summary date")
+
+    # Merge hourly rollups into daily rollups
+    daily_rollup, missing_hours = _merge_hourly_rollups(collections_by_type)
+
+    # Append dashboard telemetry
+    daily_rollup["dashboard_telemetry"] = _aggregate_dashboard_telemetry(summary_date)
+
+    # Save daily summary and update hourly collection status
+    daily_summary, created, hourly_collections_count = _save_daily_summary(
+        summary_date,
+        daily_rollup,
+        collections_by_type,
+        config,
+        missing_hours,
+        execution_id,
+    )
+
+    action = "created" if created else "updated"
+    log_task_execution(
+        "daily_metrics_rollup",
+        "completed",
+        f"{action.capitalize()} daily rollup ID: {daily_summary.id} with {hourly_collections_count} hourly collections",
+    )
+
+    return create_task_result(
+        "success",
+        {
+            "task_type": "daily_metrics_rollup",
+            "summary_id": daily_summary.id,
+            "summary_date": str(summary_date),
+            "hourly_collections_count": hourly_collections_count,
+            "missing_hours": missing_hours,
+            "aggregated_collectors": list(daily_rollup.keys()),
+            "created": created,  # True if new record, False if updated existing
+            "action": action,
+        },
+    )
+
+
+def _direct_rollup(summary_date, kwargs):
+    """POC: compute the Controller-backed rollup from committed Parquet generations.
+
+    The Controller-backed inputs are all-or-nothing: if any of the 24 hourly
+    generations or the 23:00 snapshot datasets is missing or corrupt, the task
+    fails retryable and nothing is written — no partial summary, no payload.
+    Service-local ``task_executions_service`` rows and dashboard telemetry are read
+    from the service database as before.
+    """
+    from django.db import transaction
+
+    from ..models import DailyMetricsSummary, HourlyMetricsCollection
+    from . import parquet_daily_rollup
+
+    try:
+        built = parquet_daily_rollup.build_controller_rollup(summary_date)
+    except parquet_daily_rollup.ParquetGenerationError as exc:
+        msg = f"Cannot roll up {summary_date}: {exc}"
+        log_task_execution("daily_metrics_rollup", "skipped", msg)
+        return create_task_result("error", error=msg)
+
+    start_dt = timezone.make_aware(datetime.combine(summary_date, datetime.min.time()))
+    end_dt = start_dt + timedelta(days=1)
+    tx_rows = list(
+        HourlyMetricsCollection.objects.filter(
+            collection_timestamp__gte=start_dt,
+            collection_timestamp__lt=end_dt,
+            status__in=("collected", "processed"),
+            collector_type="task_executions_service",
+        ).order_by("collection_timestamp")
+    )
+
+    try:
+        with transaction.atomic():
+            # Serialize the read-decide-write cycle on the summary row; the re-check
+            # catches a terminal flip between the unlocked pre-check and here.
+            existing, created = DailyMetricsSummary.objects.select_for_update().get_or_create(summary_date=summary_date)
+            if existing.status in TERMINAL_STATUSES or existing.anonymized_payloads.exists():
+                msg = (
+                    f"Daily summary for {summary_date} flipped to {existing.status} during reroll; "
+                    "preserving the existing payload and contributing collections"
+                )
+                return _preserved_result(summary_date, existing, msg)
+            if existing.status == "aggregated" and not (existing.aggregated_metrics or {}).get("parquet_provenance"):
+                # Legacy/intermediate summary: rows it referenced that are no longer
+                # present (e.g. retention age-out) must not be silently dropped.
+                stored_ids = {cid for ids in (existing.hourly_collection_ids or {}).values() for cid in ids}
+                available = {row.id for row in tx_rows}
+                missing_inputs = stored_ids - available
+                if missing_inputs:
+                    msg = (
+                        f"Preserving existing aggregate for {summary_date}: "
+                        f"{len(missing_inputs)} of {len(stored_ids)} contributing collections are no longer present"
+                    )
+                    mark_ids = [row.id for row in tx_rows]
+                    HourlyMetricsCollection.objects.filter(id__in=mark_ids).update(status="processed")
+                    return _preserved_result(summary_date, existing, msg)
+
+            from .collect_daily_metrics import _get_daily_collectors
+
+            tx_processor = _get_daily_collectors()["task_executions_service"]["rollup_processor"]()
+            merged_tx = None
+            for row in tx_rows:
+                if row.raw_data:
+                    merged_tx = tx_processor.merge(merged_tx, row.raw_data)
+
+            daily_rollup = dict(built["rollup"])
+            daily_rollup["task_executions_service"] = tx_processor.base(merged_tx).get("json", [])
+            daily_rollup["dashboard_telemetry"] = _aggregate_dashboard_telemetry(summary_date)
+            daily_rollup["parquet_provenance"] = built["provenance"]
+
+            missing_hours = list(built["missing_hours"])
+            if not tx_rows:
+                missing_hours.append("task_executions_service:daily")
+
+            daily_summary, _, local_count = _save_daily_summary(
+                summary_date,
+                daily_rollup,
+                {"task_executions_service": tx_rows} if tx_rows else {},
+                built["config"],
+                missing_hours,
+                kwargs.get("execution_id"),
+            )
+
+            action = "created" if created else "updated"
+            log_task_execution(
+                "daily_metrics_rollup",
+                "completed",
+                f"{action.capitalize()} daily rollup ID: {daily_summary.id} "
+                f"(Parquet direct, {len(built['provenance']['hours'])} hourly generations)",
+            )
+            return create_task_result(
+                "success",
+                {
+                    "task_type": "daily_metrics_rollup",
+                    "summary_id": daily_summary.id,
+                    "summary_date": str(summary_date),
+                    "hourly_collections_count": local_count,
+                    "missing_hours": missing_hours,
+                    "aggregated_collectors": list(daily_rollup.keys()),
+                    "created": created,
+                    "action": action,
+                    "parquet_provenance": built["provenance"],
+                },
+            )
+    except Exception as e:
+        logger.exception(f"Error in daily_metrics_rollup: {str(e)}")
+        return create_task_result("error", error=f"Rollup failed: {str(e)}")
+
+
 def daily_metrics_rollup(**kwargs) -> dict[str, Any]:
     """
     Create daily summary from hourly rollups
 
-    This task:
-    - pulls hourly, daily, and snapshot collections for the target data
-    - fails if no hourlies exist
-    - merges them into a daily rollup
-    - saves to DailyMetricsSummary
+    Legacy mode: merges the hourly/daily/snapshot collections from the service
+    database for the target date and saves to DailyMetricsSummary.
+
+    POC mode (POC_PARQUET_ROLLUPS=true): the Controller-backed portion of the
+    rollup is computed directly from the 24 committed hourly Parquet generations
+    plus the five 23:00 snapshot/config datasets (real production rollup processors,
+    all-or-nothing, no partial summary). Service-local task_executions_service
+    collections and dashboard telemetry are read from the service database as before.
+    A summary whose payload already exists (or was sent) is preserved; see
+    parquet_daily_rollup for the input contract.
 
     Args:
         **kwargs: Task data containing:
@@ -273,6 +471,23 @@ def daily_metrics_rollup(**kwargs) -> dict[str, Any]:
 
     log_task_execution("daily_metrics_rollup", "processing", f"Creating daily rollup for: {summary_date}")
 
+    poc = _parquet_rollups_enabled()
+
+    # POC replay safeguard: a summary whose payload already exists (or was already sent)
+    # is terminal. Returning success keeps retries idempotent and never recreates the
+    # conditions for a duplicate Segment send.
+    if poc:
+        terminal = _terminal_summary(summary_date)
+        if terminal:
+            msg = (
+                f"Daily summary for {summary_date} is already {terminal.status}; "
+                "preserving the existing payload and contributing collections"
+            )
+            return _preserved_result(summary_date, terminal, msg)
+        # Parquet generations are the upstream dependency; the service-local
+        # task_executions_service path is unchanged. All-or-nothing: no partial summary.
+        return _direct_rollup(summary_date, kwargs)
+
     # Check upstream dependency: at least some hourly collections must exist
     from ..models import HourlyMetricsCollection
 
@@ -288,50 +503,7 @@ def daily_metrics_rollup(**kwargs) -> dict[str, Any]:
         return create_task_result("error", error=msg)
 
     try:
-        # Query and group hourly collections by type
-        collections_by_type = _collect_and_group_hourly_collections(summary_date)
-
-        # Extract config snapshot from daily collections
-        config_collections = collections_by_type.pop("config", [])
-        config = config_collections[0].raw_data if config_collections else {}
-        if not config:
-            logger.warning("No config collection found for summary date")
-
-        # Merge hourly rollups into daily rollups
-        daily_rollup, missing_hours = _merge_hourly_rollups(collections_by_type)
-
-        # Append dashboard telemetry
-        daily_rollup["dashboard_telemetry"] = _aggregate_dashboard_telemetry(summary_date)
-
-        # Save daily summary and update hourly collection status
-        daily_summary, created, hourly_collections_count = _save_daily_summary(
-            summary_date,
-            daily_rollup,
-            collections_by_type,
-            config,
-            missing_hours,
-            kwargs.get("execution_id"),
-        )
-
-        action = "Created" if created else "Updated"
-        log_task_execution(
-            "daily_metrics_rollup",
-            "completed",
-            f"{action} daily rollup ID: {daily_summary.id} with {hourly_collections_count} hourly collections",
-        )
-
-        return create_task_result(
-            "success",
-            {
-                "task_type": "daily_metrics_rollup",
-                "summary_id": daily_summary.id,
-                "summary_date": str(summary_date),
-                "hourly_collections_count": hourly_collections_count,
-                "missing_hours": missing_hours,
-                "aggregated_collectors": list(daily_rollup.keys()),
-                "created": created,  # True if new record, False if updated existing
-            },
-        )
+        return _rollup_body(summary_date, kwargs.get("execution_id"))
 
     except Exception as e:
         logger.exception(f"Error in daily_metrics_rollup: {str(e)}")

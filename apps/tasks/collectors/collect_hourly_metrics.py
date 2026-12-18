@@ -9,9 +9,9 @@ import logging
 from datetime import timedelta
 from typing import Any
 
-from django.conf import settings
 from django.utils import timezone
 
+from apps.analytics.source_settings import dashboard_from_parquet
 from apps.dashboard_reports.job_definition import is_nan, prepare_dashboard_records, select_dashboard_jobs
 
 from ..utils import create_task_result, generic_collect_metrics, get_db_connection, parse_datetime_string
@@ -171,12 +171,14 @@ def collect_hourly_metrics(**kwargs) -> dict[str, Any]:
 
     collector_registry = _get_hourly_collectors()
     hook_factory = collector_registry.get(collector_type, {}).get("post_collect_hook_factory")
+    if dashboard_from_parquet():
+        hook_factory = None  # Even a manually requested live collection must not duplicate the publication hook.
     post_collect_hook = hook_factory(start_datetime) if hook_factory else None
 
     collector_kwargs: dict[str, Any] = {"since": start_datetime, "until": end_datetime}
     if collector_type == "main_jobevent_service":
-        collector_kwargs["row_limit"] = settings.JOBEVENT_ROW_LIMIT
-        collector_kwargs["job_limit"] = settings.JOBEVENT_JOB_LIMIT
+        # Also disables the historical defaults when running against an older Utility wheel.
+        collector_kwargs.update(row_limit=None, job_limit=None)
 
     # Use generic collector with hourly-specific time window
     return generic_collect_metrics(

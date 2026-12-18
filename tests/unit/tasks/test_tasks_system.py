@@ -61,6 +61,18 @@ class TestExecuteDbTask(TestCase):
         assert self.task.started_at is not None
         assert self.task.completed_at is not None
 
+    def test_pre_cutover_hourly_copy_completes_without_collecting(self):
+        self.task.function_name = "collect_hourly_metrics"
+        self.task.is_system_task = True
+        self.task.task_data = {"collector_type": "unified_jobs"}
+        self.task.save()
+        with self.settings(POC_PARQUET_ROLLUPS=True), patch.object(tasks_system, "execute_function") as execute:
+            result = execute_db_task(task_id=self.task.pk)
+        execute.assert_not_called()
+        assert result["status"] == "success"
+        assert result["skipped"] == "Replaced by daily Parquet rollup"
+        assert self.task.executions.get().status == "completed"
+
     @pytest.mark.django_db(transaction=True)
     def test_execute_db_task_already_claimed(self):
         """Test that a task already claimed by another worker is skipped."""

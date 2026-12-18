@@ -15,7 +15,7 @@ import logging
 
 # Note: Hourly and snapshot collectors handle all collector types via collector_type parameter
 # Import system tasks
-from ..analytics.tasks import collect_analytics_on_demand
+from ..analytics.tasks import collect_analytics_on_demand, collect_parquet_window
 from ..dashboard_reports.reconcile import daily_reconcile_dashboard_data
 
 # Dashboard reports tasks
@@ -70,6 +70,7 @@ TASK_FUNCTIONS = {
     # On-demand analytics collection (ANSTRAT-1587 BYO-BI) — runs one enabled collector for an
     # arbitrary window and stores raw output in AnalyticsPayload (does not touch the rollup path).
     "collect_analytics_on_demand": collect_analytics_on_demand,
+    "collect_parquet_window": collect_parquet_window,
     # Daily Rollup and Anonymization Tasks
     "daily_metrics_rollup": daily_metrics_rollup,
     "daily_anonymize_and_prepare": daily_anonymize_and_prepare,
@@ -366,6 +367,12 @@ TASK_METADATA = {
                 "data": {"collector_type": "workflow_job_template_node_table"},
             },
         ],
+    },
+    "collect_parquet_window": {
+        "queue": "metrics",
+        "category": "Metrics Collection",
+        "description": "Collect one Controller analytics window into a committed local Parquet generation",
+        "parameters": {"hour_timestamp": {"type": "string", "required": True, "description": "UTC hour start"}},
     },
     "collect_analytics_on_demand": {
         "queue": "metrics",
