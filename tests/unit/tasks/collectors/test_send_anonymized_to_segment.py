@@ -8,6 +8,7 @@ Tests cover:
   _handle_failed_send, and the main send_anonymized_to_segment task
 """
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -329,6 +330,25 @@ class TestSendToSegmentStructured:
         assert result["status"] == "success"
         assert result["chunks_sent"] == 2
         assert "data_size_bytes" in result
+
+    @patch("metrics_utility.library.storage.segment.StorageSegment")
+    @patch("metrics_utility.library.storage.segment.SEGMENT_AVAILABLE", True)
+    def test_normalized_payload_skips_to_jsonable_for_size(self, mock_storage_class, settings):
+        """An already-normalized payload is sized without calling to_jsonable."""
+        settings.SEGMENT_WRITE_KEY = "test-key"
+        mock_storage_instance = MagicMock()
+        mock_storage_class.return_value = mock_storage_instance
+        mock_storage_instance.put.return_value = [{"chunk": 1}]
+        payload = {"data": "test", "nested": [1, 2, {"k": "v"}], "flag": True, "nothing": None}
+
+        def fail_to_jsonable(_value):
+            raise AssertionError("to_jsonable must not be called for normalized segment data")
+
+        with patch("apps.core.json_utils.to_jsonable", fail_to_jsonable):
+            result = send_to_segment("user-123", "test_event", payload)
+
+        assert result["status"] == "success"
+        assert result["data_size_bytes"] == len(json.dumps(payload).encode("utf-8"))
 
     @patch("apps.tasks.models.AnonymizedMetricsPayload")
     def test_get_payloads_includes_unavailable_status(self, mock_model):
