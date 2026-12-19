@@ -685,6 +685,49 @@ class TestReportViewData:
         host_labels = {item["label"] for item in host_non_zero}
         assert job_labels == host_labels, f"Job and host chart labels should match: {job_labels} vs {host_labels}"
 
+    @pytest.mark.parametrize(
+        "start_date,end_date,expected_kind,expected_labels",
+        [
+            (
+                "2025-06-15",
+                "2025-06-20",
+                "day",
+                [datetime.datetime(2025, 6, day, tzinfo=datetime.UTC) for day in range(15, 21)],
+            ),
+            (
+                "2025-01-01",
+                "2025-06-30",
+                "month",
+                [datetime.datetime(2025, month, 1, tzinfo=datetime.UTC) for month in range(1, 7)],
+            ),
+            (
+                "2023-01-01",
+                "2025-06-30",
+                "year",
+                [datetime.datetime(year, 1, 1, tzinfo=datetime.UTC) for year in (2023, 2024, 2025)],
+            ),
+        ],
+    )
+    def test_report_view_details_chart_buckets_match_custom_range(
+        self, job_data, admin_client, start_date, end_date, expected_kind, expected_labels
+    ):
+        """Custom ranges emit exactly the in-range buckets, with no trailing extra bucket."""
+        # The class fixed_now fixture swaps filters.datetime for a MagicMock, which cannot
+        # proxy datetime.time.min/max used to build custom-period bounds. Restore the real
+        # module for this request; custom dates do not depend on the current time.
+        with patch("apps.dashboard_reports.filters.datetime", datetime):
+            response = admin_client.get(
+                reverse("v1:report-details"),
+                data={"period": "custom", "tz": "UTC", "start_date": start_date, "end_date": end_date},
+            )
+
+        assert response.status_code == 200
+        for chart_name in ("job_chart", "host_chart"):
+            chart = response.data[chart_name]
+            assert chart["kind"] == expected_kind
+            labels = [datetime.datetime.fromisoformat(item["label"].replace("Z", "+00:00")) for item in chart["items"]]
+            assert labels == expected_labels
+
 
 @pytest.mark.unit
 @pytest.mark.django_db

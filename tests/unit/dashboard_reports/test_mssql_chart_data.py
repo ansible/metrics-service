@@ -34,7 +34,7 @@ def _pin_global_read_scope(view: DashboardReportViewSet) -> DashboardReportViewS
 @pytest.mark.unit
 @pytest.mark.parametrize("method", ["get", "post"])
 def test_mssql_chart_matches_postgres_across_dst_and_filters(django_db_blocker, method):
-    """The extra boundary is zero-filled; filtered endpoint bounds remain inclusive."""
+    """Both backends emit the same in-range buckets; filtered endpoint bounds remain inclusive."""
     tz = ZoneInfo("America/New_York")
     view = DashboardReportViewSet()
     factory = APIRequestFactory()
@@ -79,13 +79,13 @@ def test_mssql_chart_matches_postgres_across_dst_and_filters(django_db_blocker, 
         with patch.object(connection, "vendor", "microsoft"), patch.object(AnyArray, "as_microsoft", AnyArray.as_sql):
             actual = view.get_chart_data()
 
-    labels = [datetime(2025, 3, 9, hour, tzinfo=UTC) for hour in (6, 7, 8, 9, 10)]
+    labels = [datetime(2025, 3, 9, hour, tzinfo=UTC) for hour in (6, 7, 8, 9)]
     assert expected["job_chart"] == {
         "kind": "hour",
-        "items": [{"label": label, "value": value} for label, value in zip(labels, [1, 1, 0, 1, 0], strict=True)],
+        "items": [{"label": label, "value": value} for label, value in zip(labels, [1, 1, 0, 1], strict=True)],
     }
     assert expected["host_chart"]["items"] == [
-        {"label": label, "value": value} for label, value in zip(labels, [2, 3, 0, 4, 0], strict=True)
+        {"label": label, "value": value} for label, value in zip(labels, [2, 3, 0, 4], strict=True)
     ]
     assert actual == expected
     assert len(statements) == 1
@@ -117,48 +117,48 @@ def test_mssql_chart_rejects_non_utc_active_timezone():
             datetime(2024, 3, 1, 12, tzinfo=UTC),
             "day",
             [datetime(2024, 2, 28, 12, tzinfo=UTC), datetime(2024, 3, 1, 12, tzinfo=UTC)],
-            [(2024, 2, 28), (2024, 2, 29), (2024, 3, 1), (2024, 3, 2)],
-            [1, 0, 1, 0],
+            [(2024, 2, 28), (2024, 2, 29), (2024, 3, 1)],
+            [1, 0, 1],
         ),
         (
             datetime(2023, 12, 15, tzinfo=UTC),
             datetime(2024, 3, 20, tzinfo=UTC),
             "month",
             [datetime(2023, 12, 15, tzinfo=UTC), datetime(2024, 3, 20, tzinfo=UTC)],
-            [(2023, 12, 1), (2024, 1, 1), (2024, 2, 1), (2024, 3, 1), (2024, 4, 1)],
-            [1, 0, 0, 1, 0],
+            [(2023, 12, 1), (2024, 1, 1), (2024, 2, 1), (2024, 3, 1)],
+            [1, 0, 0, 1],
         ),
         (
             datetime(2023, 12, 15, tzinfo=UTC),
             datetime(2025, 3, 20, tzinfo=UTC),
             "year",
             [datetime(2023, 12, 15, tzinfo=UTC), datetime(2025, 3, 20, tzinfo=UTC)],
-            [(2023, 1, 1), (2024, 1, 1), (2025, 1, 1), (2026, 1, 1)],
-            [1, 0, 1, 0],
+            [(2023, 1, 1), (2024, 1, 1), (2025, 1, 1)],
+            [1, 0, 1],
         ),
         (
             datetime(2024, 2, 28, 12, tzinfo=UTC),
             datetime(2024, 3, 1, 12, tzinfo=UTC),
             "day",
             [datetime(2024, 2, 28, 11, tzinfo=UTC)],
-            [(2024, 2, 28), (2024, 2, 29), (2024, 3, 1), (2024, 3, 2)],
-            [0, 0, 0, 0],
+            [(2024, 2, 28), (2024, 2, 29), (2024, 3, 1)],
+            [0, 0, 0],
         ),
         (
             datetime(2025, 11, 2, 4, 30, tzinfo=UTC),
             datetime(2025, 11, 2, 8, 30, tzinfo=UTC),
             "hour",
             [datetime(2025, 11, 2, 5, 30, tzinfo=UTC), datetime(2025, 11, 2, 6, 30, tzinfo=UTC)],
-            [(2025, 11, 2, hour) for hour in (4, 5, 6, 7, 8, 9)],
-            [0, 1, 1, 0, 0, 0],
+            [(2025, 11, 2, hour) for hour in (4, 5, 6, 7, 8)],
+            [0, 1, 1, 0, 0],
         ),
         (
             datetime(2024, 1, 1, 12, tzinfo=UTC),
             datetime(2024, 1, 1, 12, tzinfo=UTC),
             "hour",
             [datetime(2024, 1, 1, 12, tzinfo=UTC)],
-            [(2024, 1, 1, 12), (2024, 1, 1, 13)],
-            [1, 0],
+            [(2024, 1, 1, 12)],
+            [1],
         ),
         (
             datetime(2024, 2, 28, 12, tzinfo=UTC),
@@ -169,8 +169,16 @@ def test_mssql_chart_rejects_non_utc_active_timezone():
                 datetime(2024, 2, 28, 13, tzinfo=UTC),
                 datetime(2024, 3, 1, 12, tzinfo=UTC),
             ],
-            [(2024, 2, 28), (2024, 2, 29), (2024, 3, 1), (2024, 3, 2)],
-            [2, 0, 1, 0],
+            [(2024, 2, 28), (2024, 2, 29), (2024, 3, 1)],
+            [2, 0, 1],
+        ),
+        (
+            datetime(2025, 6, 15, 10, tzinfo=UTC),
+            datetime(2025, 6, 20, 23, tzinfo=UTC),
+            "day",
+            [datetime(2025, 6, 15, 10, tzinfo=UTC), datetime(2025, 6, 20, 23, tzinfo=UTC)],
+            [(2025, 6, day) for day in range(15, 21)],
+            [1, 0, 0, 0, 0, 1],
         ),
     ],
 )
@@ -261,6 +269,7 @@ def test_mssql_chart_preserves_host_totals(django_db_blocker, hosts, total):
             actual = view.get_chart_data()
 
     assert actual == expected
+    assert len(actual["job_chart"]["items"]) == 2
     assert actual["host_chart"]["items"][0]["value"] == total
     assert actual["job_chart"]["items"][0]["value"] == 2
 
@@ -286,7 +295,7 @@ def test_mssql_chart_compiles_filtered_grouped_query():
     with patch.object(connection, "vendor", "microsoft"), patch.object(QuerySet, "__iter__", capture):
         result = view.get_chart_data()
 
-    assert [item["value"] for item in result["job_chart"]["items"]] == [0, 0, 0]
+    assert [item["value"] for item in result["job_chart"]["items"]] == [0, 0]
     assert len(compiled) == 1
     sql, params = compiled[0]
     assert "GROUP BY" in sql

@@ -768,12 +768,9 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         """
         Determine the chart time granularity (hour/day/month/year) from the injected date range.
 
-        Normalizes start_date and end_date to UTC and snaps start_date to the appropriate boundary
-        (e.g. hour=0 for day-level, day=1 for month-level). end_date is advanced to the start of
-        the *next* period boundary so that generate_series always emits a bucket for the final
-        period — truncating end_date backward would omit data that falls after the truncated
-        boundary (e.g. a "year" end of Dec 2025 truncated to Jan 1 2025 could lose the 2025 bucket
-        when generate_series stops exactly there). Returns (start_date, end_date, kind).
+        Normalizes start_date and end_date to UTC and snaps both to period boundaries.
+        The series stop is inclusive (PostgreSQL generate_series), so end_date is the
+        truncated, inclusive stop for the final period of the range.
         """
         start_date = self.kwargs.get("start_date")
         end_date = self.kwargs.get("end_date")
@@ -792,10 +789,8 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         if total_months > 12:
             kind = "year"
             start_date = start_date.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-            # Advance to Jan 1 of the *next* year so the current year's bucket is included.
-            end_date = end_date.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0) + relativedelta(
-                years=1
-            )
+            # Truncate: the inclusive stop still emits this year's bucket.
+            end_date = end_date.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
         elif diff.days < 1:
             # Use hourly bucketing only for ranges UNDER 24 hours (< 1 day).
             # Exactly 24-hour ranges (diff.days == 1) fall through to daily bucketing below.
@@ -803,18 +798,18 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
             # 2 calendar days, so daily bucketing prevents data misattribution.
             kind = "hour"
             start_date = start_date.replace(minute=0, second=0, microsecond=0)
-            # Advance to the start of the *next* hour so the current hour's bucket is included.
-            end_date = end_date.replace(minute=0, second=0, microsecond=0) + relativedelta(hours=1)
+            # Truncate to the start of the current hour; the inclusive stop emits this hour's bucket.
+            end_date = end_date.replace(minute=0, second=0, microsecond=0)
         elif diff.days <= 45:
             kind = "day"
             start_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
-            # Advance to midnight of the *next* day so today's bucket is included.
-            end_date = end_date.replace(hour=0, minute=0, second=0, microsecond=0) + relativedelta(days=1)
+            # Truncate to midnight of the current day; the inclusive stop emits today's bucket.
+            end_date = end_date.replace(hour=0, minute=0, second=0, microsecond=0)
         else:
             kind = "month"
             start_date = start_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            # Advance to the 1st of the *next* month so the current month's bucket is included.
-            end_date = end_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + relativedelta(months=1)
+            # Truncate to the 1st of the current month; the inclusive stop emits this month's bucket.
+            end_date = end_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         return start_date, end_date, kind
 
     def _filter_raw_jobdata_queryset(self, queryset: QuerySet[JobData]) -> QuerySet[JobData]:
@@ -851,7 +846,10 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         return result
 
     def _get_mssql_chart_data(self, start_date: datetime, end_date: datetime, kind: str) -> dict[str, Any]:
-        """Aggregate once and fill the same inclusive UTC series as PostgreSQL."""
+        """Aggregate once and fill the same inclusive UTC series as PostgreSQL.
+
+        ``end_date`` is the inclusive series stop (see ``_get_date_range_and_kind``).
+        """
         database = connections[JobData.objects.db]
         # mssql-django truncates non-UTC values using a current fixed offset, not
         # the offset at each row's timestamp. Refuse to silently misbucket DST.
@@ -892,8 +890,11 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
 
         job_chart_qs, host_chart_qs = self._prepare_chart_querysets(kind)
 
-        # Generate a time series from start_date to end_date using PostgreSQL's generate_series function.
-        # - start/stop: Define the date range boundaries
+        # Generate the bucket series using PostgreSQL's generate_series function.
+        # - start: start_date snapped to the period boundary.
+        # - stop: end_date TRUNCATED to the start of its own period (not advanced).
+        #   generate_series is INCLUSIVE of stop, so this emits the bucket for the period
+        #   containing end_date and no extra bucket beyond the requested range.
         # - step: Interval between each point (e.g., "1 hours", "1 days", "1 months", "1 years")
         # - span: Used for range fields, not DateTimeField terms; stop is inclusive
         # - output_field: Ensures the series generates DateTimeField values
