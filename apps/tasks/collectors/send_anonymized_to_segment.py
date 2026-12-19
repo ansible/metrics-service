@@ -39,7 +39,8 @@ def _get_payloads_to_send(payload_id: int | None, max_payloads: int, stale_thres
 
     if payload_id:
         return AnonymizedMetricsPayload.objects.filter(
-            Q(id=payload_id) & (Q(status__in=["pending", "retry"]) | Q(status="sending", modified__lt=stale_threshold))
+            Q(id=payload_id)
+            & (Q(status__in=["pending", "retry", "unavailable"]) | Q(status="sending", modified__lt=stale_threshold))
         ).select_related("daily_summary")
     return (
         AnonymizedMetricsPayload.objects.filter(

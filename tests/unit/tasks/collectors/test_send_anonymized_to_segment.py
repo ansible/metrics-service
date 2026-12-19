@@ -247,6 +247,118 @@ class TestSendAnonymizedToSegmentTask:
 
 
 # ---------------------------------------------------------------------------
+# payload-id targeted sends
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestTargetedSendPayloadSelection:
+    """Tests for send_anonymized_to_segment(payload_id=...) selection."""
+
+    @pytest.fixture(autouse=True)
+    def enable_anonymized_data_collection(self, settings):
+        settings.FEATURE = {"ANONYMIZED_DATA_COLLECTION": True}
+
+    @staticmethod
+    def _create_payload(daily_summary_factory, anonymized_payload_factory, **overrides):
+        summary = daily_summary_factory(status="anonymized")
+        payload = anonymized_payload_factory(
+            summary_date=summary.summary_date,
+            daily_summary=summary,
+            **overrides,
+        )
+        return summary, payload
+
+    @patch("apps.tasks.collectors.send_anonymized_to_segment.send_to_segment")
+    def test_targeted_send_sends_unavailable_payload(
+        self, mock_send_to_segment, daily_summary_factory, anonymized_payload_factory
+    ):
+        """An operator-targeted send retries a payload left unavailable."""
+        mock_send_to_segment.return_value = {"status": "success", "data": {}}
+        summary, payload = self._create_payload(
+            daily_summary_factory,
+            anonymized_payload_factory,
+            status="unavailable",
+            retry_count=0,
+            error_message="Service unavailable: segment_not_available",
+        )
+
+        result = send_anonymized_to_segment(payload_id=payload.id)
+
+        assert result["status"] == "success"
+        assert result["results"] == {"sent": 1, "failed": 0, "skipped": 0, "recovered": 0}
+        assert result["total_processed"] == 1
+        payload.refresh_from_db()
+        assert payload.status == "sent"
+        assert payload.sent_at is not None
+        assert payload.error_message == ""
+        assert payload.retry_count == 0
+        summary.refresh_from_db()
+        assert summary.status == "sent"
+
+    @pytest.mark.parametrize(("payload_status", "retry_count"), [("pending", 0), ("retry", 1)])
+    @patch("apps.tasks.collectors.send_anonymized_to_segment.send_to_segment")
+    def test_targeted_send_still_sends_pending_and_retry_payloads(
+        self,
+        mock_send_to_segment,
+        payload_status,
+        retry_count,
+        daily_summary_factory,
+        anonymized_payload_factory,
+    ):
+        """Pending and retry payloads remain eligible for targeted sends."""
+        mock_send_to_segment.return_value = {"status": "success", "data": {}}
+        _, payload = self._create_payload(
+            daily_summary_factory,
+            anonymized_payload_factory,
+            status=payload_status,
+            retry_count=retry_count,
+            max_retries=3,
+        )
+
+        result = send_anonymized_to_segment(payload_id=payload.id)
+
+        assert result["status"] == "success"
+        assert result["results"]["sent"] == 1
+        payload.refresh_from_db()
+        assert payload.status == "sent"
+
+    @patch("apps.tasks.collectors.send_anonymized_to_segment.send_to_segment")
+    def test_targeted_send_unknown_payload_is_noop(self, mock_send_to_segment):
+        """An unknown payload ID preserves the existing successful no-op."""
+        result = send_anonymized_to_segment(payload_id=999999)
+
+        assert result["status"] == "success"
+        assert result["total_processed"] == 0
+        mock_send_to_segment.assert_not_called()
+
+    @patch("apps.tasks.collectors.send_anonymized_to_segment.send_to_segment")
+    def test_targeted_send_unavailable_payload_stays_unavailable_when_segment_is_down(
+        self, mock_send_to_segment, daily_summary_factory, anonymized_payload_factory
+    ):
+        """A targeted retry stays unavailable without consuming a retry."""
+        mock_send_to_segment.return_value = {"status": "unavailable", "error": "segment_not_available"}
+        _, payload = self._create_payload(
+            daily_summary_factory,
+            anonymized_payload_factory,
+            status="unavailable",
+            retry_count=0,
+            error_message="Service unavailable: segment_not_available",
+        )
+
+        result = send_anonymized_to_segment(payload_id=payload.id)
+
+        assert result["status"] == "success"
+        assert result["results"]["skipped"] == 1
+        assert result["results"]["failed"] == 0
+        assert result["results"]["sent"] == 0
+        payload.refresh_from_db()
+        assert payload.status == "unavailable"
+        assert payload.retry_count == 0
+
+
+# ---------------------------------------------------------------------------
 # send_to_segment structured results
 # ---------------------------------------------------------------------------
 
