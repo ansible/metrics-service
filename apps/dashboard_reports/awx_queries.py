@@ -13,8 +13,6 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from apps.tasks.retention import MSSQL_RETENTION_SETTINGS_QUERY, RETENTION_SETTINGS_QUERY
-
 logger = logging.getLogger(__name__)
 
 # The PostgreSQL and SQL Server job-types queries differ only in the WHERE tail:
@@ -51,7 +49,6 @@ class AWXQuery(enum.Enum):
         "JOIN main_organization o ON o.id = l.organization_id"
     )
 
-    RETENTION_SETTINGS = RETENTION_SETTINGS_QUERY
     # dab_resource_registry_resource.object_id is text, so compare against o.id::text.
     ORGANIZATIONS_FOR_UUIDS = (
         "SELECT o.id "
@@ -300,11 +297,7 @@ def fetch_data_from_db(awx_query: AWXQuery, join_alias: str = "", **kwargs: Any)
     org_column = _org_scope_column(awx_query, allowed_organization_ids)
 
     vendor = getattr(db_connection, "vendor", None)
-    base_query = (
-        MSSQL_RETENTION_SETTINGS_QUERY
-        if vendor == "microsoft" and awx_query == AWXQuery.RETENTION_SETTINGS
-        else awx_query.value
-    )
+    base_query = awx_query.value
     where_clause, params = _build_where_clause(
         join_alias,
         search_str,

@@ -442,7 +442,7 @@ class TestOrgScopedOptionQueries:
     def test_scoping_unsupported_query_fails_closed(self):
         with pytest.raises(ValueError, match="not supported"):
             awx_queries.fetch_data_from_db(
-                AWXQuery.RETENTION_SETTINGS, join_alias="s.", db_connection=MagicMock(), allowed_organization_ids=[1]
+                AWXQuery.ORGANIZATIONS_FOR_UUIDS, join_alias="s.", db_connection=MagicMock(), allowed_organization_ids=[1]
             )
 
     @patch("apps.dashboard_reports.awx_queries._execute_db_query")
