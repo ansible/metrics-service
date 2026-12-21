@@ -65,181 +65,68 @@ def ensure_django_setup():
         django.setup()
 
 
-def _fetch_task_by_id(task_id: int) -> Any:
-    """Fetch a Task instance by ID, returning None and logging on failure."""
-    try:
-        from .models import Task
+def _lock_one(queryset: Any) -> Any:
+    """Lock and return the row matching queryset, or None.
 
-        return Task.objects.get(id=task_id)
-    except Task.DoesNotExist:
-        logger.error(f"Task instance not found for task_id: {task_id}")
-        return None
-    except Exception:
-        logger.exception(f"Failed to get task instance for task_id: {task_id}")
-        return None
-
-
-def _fetch_execution_by_id(execution_id: int) -> Any:
-    """Fetch a TaskExecution instance by ID, returning None and logging on failure."""
-    try:
-        from .models import TaskExecution
-
-        return TaskExecution.objects.get(id=execution_id)
-    except TaskExecution.DoesNotExist:
-        logger.error(f"Execution instance not found for execution_id: {execution_id}")
-        return None
-    except Exception:
-        logger.exception(f"Failed to get execution instance for execution_id: {execution_id}")
-        return None
-
-
-def handle_task_error(
-    task_instance: Any = None,
-    execution_instance: Any = None,
-    error_message: str = "",
-    exception: Exception | None = None,
-    task_id: int | None = None,
-    execution_id: int | None = None,
-) -> dict[str, Any]:
+    Unsliced, unlike .first(): LIMIT together with FOR UPDATE is backend-dependent (SQL Server).
     """
-    Standardized error handling for task execution.
-
-    This function provides a common way to handle task execution errors,
-    reducing duplication across task execution functions.
-
-    Args:
-        task_instance: The task model instance (can be None if task_id provided)
-        execution_instance: Optional task execution instance
-        error_message (str): Custom error message
-        exception (Exception): Optional exception that caused the error
-        task_id (int): Optional task ID if task_instance is None
-        execution_id (int): Optional execution ID if execution_instance is None
-
-    Returns:
-        dict: Error result dictionary
-    """
-    if exception:
-        error_message = error_message or f"Task execution failed: {str(exception)}"
-
-    if not task_instance and task_id:
-        task_instance = _fetch_task_by_id(task_id)
-
-    if not execution_instance and execution_id:
-        execution_instance = _fetch_execution_by_id(execution_id)
-
-    try:
-        with transaction.atomic():
-            # Update task status if we have a task instance
-            if task_instance:
-                # Refresh from database to get latest state
-                task_instance.refresh_from_db()
-
-                # Store previous status to determine if we need to increment attempts
-                previous_status = task_instance.status
-
-                task_instance.status = "failed"
-                task_instance.error_message = error_message
-                task_instance.completed_at = timezone.now()
-
-                # Increment attempts if the task failed before reaching "running" status
-                # This handles errors that occur during task initialization/validation
-                # If the task reached "running" status, attempts was already incremented
-                if previous_status in ["pending"]:
-                    task_instance.attempts = getattr(task_instance, "attempts", 0) + 1
-
-                task_instance.save(update_fields=["status", "error_message", "completed_at", "attempts", "modified"])
-
-            # Update execution status if provided
-            if execution_instance:
-                execution_instance.status = "failed"
-                execution_instance.error_message = error_message
-                execution_instance.completed_at = timezone.now()
-                execution_instance.save(
-                    update_fields=["status", "error_message", "completed_at", "execution_time_seconds", "modified"]
-                )
-
-    except Exception as save_error:
-        logger.exception(f"Failed to update task status after error: {save_error}")
-
-    # Deferred past the transaction so status=="failed" and attempts are incremented before can_retry() is called.
-    # Defaults to ERROR when no task context is available.
-    if task_instance and task_instance.can_retry():
-        logger.warning(error_message)
-    else:
-        logger.error(error_message)
-
-    return create_task_result("error", error=error_message)
+    return next(iter(queryset.select_for_update()), None)
 
 
-def update_task_status(
+def _finalize_claim(
     task_instance: Any,
-    execution_instance: Any = None,
-    status: str = "",
-    result_data: dict[str, Any] | None = None,
+    execution_instance: Any,
+    status: str,
     error_message: str = "",
+    result_data: dict[str, Any] | None = None,
 ) -> None:
     """
-    Standardized task status updating.
+    Record the outcome of a claimed attempt on its Task and TaskExecution.
 
-    This function provides a common way to update task and execution status,
-    reducing duplication across task execution functions.
+    Each row is written only if it still belongs to this attempt:
 
-    Args:
-        task_instance: The task model instance
-        execution_instance: Optional task execution instance
-        status (str): New status for the task
-        result_data (dict): Optional result data
-        error_message (str): Optional error message
+    - the Task only while it carries the ``attempts`` value this claim set. Every claim increments
+      ``attempts`` and nothing resets it, so a mismatch means the Task was retried and claimed again.
+      With a matching claim, a result applies to a ``running`` Task, and a success also to a
+      ``cancelled`` one: cancelling never stops the worker, so work that did complete is recorded,
+      while a failure leaves the Task cancelled and therefore not retried. A Task timed out to
+      ``failed`` is left alone.
+    - the TaskExecution only while it is ``running``, so the attempt keeps the first recorded outcome,
+      either the worker's own or timeout recovery's.
 
-    Returns:
-        None
-
-    Note:
-        This does not handle the transition to "running". Claiming a task
-        (setting started_at and incrementing attempts) is owned exclusively by
-        _claim_task, which does it atomically. Passing status="running" here
-        would set the status without those side effects, so it is rejected.
+    Both conditions are on the locked row's own columns, so they still hold after waiting for a
+    concurrent writer's lock.
     """
-    if status == "running":
-        raise ValueError("update_task_status cannot set status='running'; use _claim_task to claim a task")
+    from .models import Task, TaskExecution
 
+    now = timezone.now()
     with transaction.atomic():
-        # Refresh from database to get latest state
-        task_instance.refresh_from_db()
-
-        # Update task fields
-        task_instance.status = status
-        if result_data is not None:
-            task_instance.result_data = result_data
-        if error_message:
-            task_instance.error_message = error_message
-        elif status == "completed":
-            task_instance.error_message = ""
-
-        if status in ["completed", "failed"]:
-            task_instance.completed_at = timezone.now()
-
-        task_instance.save(
-            update_fields=[
-                "status",
-                "result_data",
-                "error_message",
-                "completed_at",
-                "modified",
-            ]
+        replaceable = ("running", "cancelled") if status == "completed" else ("running",)
+        task = _lock_one(
+            Task.objects.filter(pk=task_instance.pk, attempts=task_instance.attempts, status__in=replaceable)
         )
-
-        # Update execution instance if provided
-        if execution_instance:
-            execution_instance.refresh_from_db()
-            execution_instance.status = status
+        if task is None:
+            logger.info(f"Task {task_instance.pk} no longer accepts this attempt's '{status}' result, dropping it")
+        else:
+            task.status = status
+            task.completed_at = now
             if result_data is not None:
-                execution_instance.result_data = result_data
+                task.result_data = result_data
+            if error_message or status == "completed":
+                task.error_message = error_message
+            task.save(update_fields=["status", "result_data", "error_message", "completed_at", "modified"])
+            task_instance.status, task_instance.completed_at = task.status, task.completed_at
+            task_instance.result_data, task_instance.error_message = task.result_data, task.error_message
+
+        execution = _lock_one(TaskExecution.objects.filter(pk=execution_instance.pk, status="running"))
+        if execution is not None:
+            execution.status = status
+            execution.completed_at = now
+            if result_data is not None:
+                execution.result_data = result_data
             if error_message:
-                execution_instance.error_message = error_message
-            if status in ["completed", "failed"]:
-                execution_instance.completed_at = timezone.now()
-            execution_instance.save(
+                execution.error_message = error_message
+            execution.save(
                 update_fields=[
                     "status",
                     "result_data",
@@ -249,6 +136,79 @@ def update_task_status(
                     "modified",
                 ]
             )
+            execution_instance.status, execution_instance.completed_at = execution.status, execution.completed_at
+
+
+def handle_task_error(
+    task_instance: Any = None,
+    execution_instance: Any = None,
+    error_message: str = "",
+    exception: Exception | None = None,
+    task_id: int | None = None,
+) -> dict[str, Any]:
+    """
+    Record a task error and return an error result.
+
+    With a claimed attempt (``task_instance`` and ``execution_instance``) the attempt is failed via
+    ``_finalize_claim``. Without a claim nothing is written: ``_claim_task`` either rolled back or never
+    ran, so the Task is still ``pending`` and the periodic sync submits it again.
+
+    Args:
+        task_instance: The claimed task, if the claim succeeded
+        execution_instance: The claimed execution, if the claim succeeded
+        error_message (str): Custom error message
+        exception (Exception): Optional exception that caused the error
+        task_id (int): Task ID, for logging when there is no claim
+
+    Returns:
+        dict: Error result dictionary
+    """
+    if exception:
+        error_message = error_message or f"Task execution failed: {str(exception)}"
+
+    if task_instance is None or execution_instance is None:
+        logger.warning(f"Task {task_id} failed before it was claimed, leaving it for the next sync: {error_message}")
+        return create_task_result("error", error=error_message)
+
+    try:
+        _finalize_claim(task_instance, execution_instance, "failed", error_message=error_message)
+    except Exception as save_error:
+        logger.exception(f"Failed to update task status after error: {save_error}")
+
+    if task_instance.can_retry():
+        logger.warning(error_message)
+    else:
+        logger.error(error_message)
+
+    return create_task_result("error", error=error_message)
+
+
+def update_task_status(
+    task_instance: Any,
+    execution_instance: Any,
+    status: str = "",
+    result_data: dict[str, Any] | None = None,
+    error_message: str = "",
+) -> None:
+    """
+    Record the result of a claimed attempt.
+
+    Args:
+        task_instance: The claimed task
+        execution_instance: The execution created by the claim
+        status (str): "completed" or "failed"
+        result_data (dict): Optional result data
+        error_message (str): Optional error message
+
+    Note:
+        Only ``_claim_task`` moves a task to "running" (it also sets started_at and increments
+        attempts), so only terminal results are accepted here. Results of an attempt that no
+        longer owns the task are dropped, see ``_finalize_claim``.
+    """
+    if status not in ("completed", "failed"):
+        raise ValueError(f"update_task_status only records 'completed' or 'failed', not {status!r}")
+
+    _finalize_claim(task_instance, execution_instance, status, error_message=error_message, result_data=result_data)
 
 
 def create_task_result(status: str, data: dict[str, Any] | None = None, error: str = "") -> dict[str, Any]:
