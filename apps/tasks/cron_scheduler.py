@@ -15,6 +15,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from django.conf import settings as django_settings
 from django.db import close_old_connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -332,27 +333,31 @@ class UnifiedTaskScheduler:
             logger.exception(f"Error in periodic database sync: {e}")
 
     def _fail_stuck_tasks(self):
-        """Mark tasks stuck in running status as failed after their timeout."""
+        """
+        Mark tasks and executions stuck in running status as failed after their timeout.
+
+        Executions time out on their own ``started_at``, whatever their task's status: a cancelled
+        task's attempt would otherwise stay running forever if its worker died. Its task stays
+        cancelled and is not retried.
+        """
         from .models import Task, TaskExecution
 
         now = timezone.now()
-        # Select only IDs so large task_data/result_data JSONB columns are never
-        # fetched from the database just to reconcile stuck tasks.
-        ids = list(
-            Task.objects.filter(
-                status="running", started_at__lt=now - timedelta(seconds=STUCK_TASK_TIMEOUT_SECONDS)
-            ).values_list("id", flat=True)
-        )
-        if ids:
-            error_msg = "Task timed out — worker died before completion"
-            with transaction.atomic():
-                TaskExecution.objects.filter(task__id__in=ids, status="running").update(
-                    status="failed", error_message=error_msg, completed_at=now
-                )
-                Task.objects.filter(id__in=ids, status="running").update(
-                    status="failed", error_message=error_msg, completed_at=now
-                )
-            logger.warning(f"Failed {len(ids)} stuck task(s): {ids}")
+        cutoff = now - timedelta(seconds=STUCK_TASK_TIMEOUT_SECONDS)
+        error_msg = "Task timed out — worker died before completion"
+        with transaction.atomic():
+            # Select only IDs so large task_data/result_data JSONB columns are never
+            # fetched from the database just to reconcile stuck tasks.
+            ids = list(Task.objects.filter(status="running", started_at__lt=cutoff).values_list("id", flat=True))
+            # Task before TaskExecution, the same order as a worker recording its result.
+            Task.objects.filter(id__in=ids, status="running").update(
+                status="failed", error_message=error_msg, completed_at=now
+            )
+            executions = TaskExecution.objects.filter(
+                Q(task__id__in=ids) | Q(started_at__lt=cutoff), status="running"
+            ).update(status="failed", error_message=error_msg, completed_at=now)
+        if ids or executions:
+            logger.warning(f"Failed {len(ids)} stuck task(s) {ids} and {executions} stuck execution(s)")
 
     def _retry_failed_tasks(self):
         """Schedule retries for failed tasks that still have attempts remaining."""

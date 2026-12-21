@@ -878,6 +878,29 @@ class TestStuckTaskDetection:
         assert task.completed_at is not None
         assert task.error_message != ""
 
+    def test_times_out_execution_of_cancelled_task(self, user):
+        """A cancelled task's attempt whose worker died is closed; the task stays cancelled, not retried."""
+        from apps.tasks.models import Task, TaskExecution
+
+        task = Task.objects.create(
+            name="Cancelled Task", function_name="hello_world", task_data={}, created_by=user, max_attempts=3
+        )
+        execution = TaskExecution.objects.create(task=task, status="running")
+        overdue = timezone.now() - timedelta(hours=2)
+        Task.objects.filter(id=task.id).update(status="cancelled", started_at=overdue, attempts=1)
+        TaskExecution.objects.filter(id=execution.id).update(started_at=overdue)
+        fresh = TaskExecution.objects.create(task=task, status="running")
+
+        self._run_sync(UnifiedTaskScheduler())
+
+        task.refresh_from_db()
+        execution.refresh_from_db()
+        fresh.refresh_from_db()
+        assert task.status == "cancelled"
+        assert execution.status == "failed"
+        assert execution.completed_at is not None
+        assert fresh.status == "running"
+
     def test_ignores_task_within_timeout(self, user):
         """Task running less than TASK_TIMEOUT is left alone."""
         from apps.tasks.models import Task

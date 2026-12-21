@@ -154,7 +154,9 @@ The periodic sync has three distinct, non-overlapping recovery handlers:
   applies to **past-due scheduled** tasks until a worker claims them (see
   [apscheduler.md](apscheduler.md)).
 - **Stuck `running`** (worker died) → `_fail_stuck_tasks()` moves it to `failed`,
-  then `_retry_failed_tasks()` retries it on the next pass.
+  then `_retry_failed_tasks()` retries it on the next pass. Executions time out
+  on their own `started_at`, so the attempt of a cancelled task whose worker died
+  is closed too; the cancelled task itself is left alone and not retried.
 - **`failed` with attempts remaining** → `_retry_failed_tasks()` → `retry()`.
 
 Only the last two involve the retry path; `_retry_failed_tasks()` acts solely on
@@ -254,7 +256,8 @@ TaskExecution (one per attempt)
 
 `_claim_task()` creates a new `TaskExecution` per attempt.
 `retry()` only touches the `Task` — old `TaskExecution` records are preserved.
-`_fail_stuck_tasks()` only updates executions with `status="running"`.
+`_fail_stuck_tasks()` only updates executions with `status="running"`: those of
+the tasks it fails, and any other running past `TASK_TIMEOUT` (e.g. of a cancelled task).
 
 A recurring task adds a second layer: each cron fire creates a new child `Task`
 (not just a `TaskExecution`), and that child owns its own `TaskExecution` rows.
