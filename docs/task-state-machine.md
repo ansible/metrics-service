@@ -84,9 +84,14 @@ its backoff delay is effectively a **scheduled** task until the delay elapses
 | 7 | `failed` | `pending` | API `POST /retry` | `v1/views.py` → `task.retry()` | no |
 | 8 | `failed` | `pending` | CLI `tasks retry <id>` | `metrics_service.py` → `task.retry()` | no |
 | 9 | `failed` | `pending` | CLI `tasks retry <id> --force` | `metrics_service.py` → `task.retry(force=True)` | no |
-| 10 | `pending` | `cancelled` | API `POST /cancel` or CLI | `v1/views.py` / `metrics_service.py` | no |
-| 11 | `running` | `cancelled` | API `POST /cancel` or CLI | `v1/views.py` / `metrics_service.py` | no |
+| 10 | `pending` | `cancelled` | API `POST /cancel` or CLI | `models.py:Task.cancel()` | no |
+| 11 | `running` | `cancelled` | API `POST /cancel` or CLI | `models.py:Task.cancel()` | no |
 | 12 | `cancelled` | `completed` | Task function of a cancelled running task returns success | `utils.py:update_task_status()` | no |
+
+Cancelling checks the status on the locked row, so it never overwrites a result
+committed in the meantime. It does not stop a running worker. Cancelling a
+running task means it is not retried: a failure or timeout leaves it cancelled,
+while a success still completes it.
 
 ### Retry paths
 
