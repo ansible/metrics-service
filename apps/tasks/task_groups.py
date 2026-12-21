@@ -19,6 +19,7 @@ from typing import Any
 
 from django.conf import settings
 
+from apps.analytics.source_settings import replaced_by_daily_parquet
 from apps.tasks.utils import default_database_is_sql_server
 
 SEGMENT_MAX_ATTEMPTS = 7  # Extended window for Segment transmission (~10.5h with exponential backoff)
@@ -448,6 +449,21 @@ INDIRECT_NODE_COLLECTION_GROUP = TaskGroup(
 
 # Registry of all task groups
 TASK_GROUPS = [
+    TaskGroup(
+        name="parquet_collector_poc",
+        description="Controller Parquet pilot (local collection only)",
+        feature_flag="PARQUET_COLLECTOR_POC",
+        tasks=[
+            {
+                "task_id": "hourly_parquet_generation",
+                "function": "collect_parquet_window",
+                "cron": "0 * * * *",  # Publish the closed hour before its rollup consumers start at :05.
+                "args": {},
+                "enabled": True,
+                "description": "Publish a complete Controller analytics generation for the previous hour",
+            }
+        ],
+    ),
     SYSTEM_TASKS_GROUP,
     METRICS_COLLECTION_GROUP,
     ANONYMIZATION_GROUP,
@@ -473,6 +489,8 @@ def get_all_enabled_tasks() -> dict[str, dict[str, Any]]:
     for group in TASK_GROUPS:
         enabled_tasks = group.get_enabled_tasks()
         for task in enabled_tasks:
+            if replaced_by_daily_parquet(task["function"], task.get("args", {})):
+                continue
             task_id = task["task_id"]
             task_config = task.copy()
             task_config["group"] = group.name
@@ -489,7 +507,8 @@ def get_all_tasks_for_init() -> dict[str, dict[str, Any]]:
     """
     Get all tasks from all groups for use by init-system-tasks.
 
-    This function does NOT evaluate group-level feature flags.
+    This function does NOT evaluate group-level feature flags. The Parquet source
+    switch removes the superseded system collectors from the deployment's schedule.
     Every task that has enabled=True (or no enabled field) is included, except
     ``postgres_only`` tasks while the default database is Microsoft SQL Server.
     The group's feature_flag is embedded in each task config.
@@ -506,6 +525,8 @@ def get_all_tasks_for_init() -> dict[str, dict[str, Any]]:
             task for task in group.tasks if task.get("enabled", True) and _supported_on_configured_database(task)
         ]
         for task in individually_enabled:
+            if replaced_by_daily_parquet(task["function"], task.get("args", {})):
+                continue
             task_id = task["task_id"]
             task_config = task.copy()
             task_config["group"] = group.name

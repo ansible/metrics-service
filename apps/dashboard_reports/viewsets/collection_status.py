@@ -10,6 +10,7 @@ from ansible_base.resource_registry.models import Resource
 from django.contrib.contenttypes.models import ContentType
 from django.db import InterfaceError as DjangoInterfaceError
 from django.db import OperationalError as DjangoOperationalError
+from django.db.models import Q
 from drf_spectacular.utils import extend_schema, extend_schema_view, inline_serializer
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -18,6 +19,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
+from apps.analytics.source_settings import dashboard_from_parquet
 from apps.core.models import Organization
 from apps.dashboard_reports.awx_queries import fetch_organization_details_for_uuids
 from apps.dashboard_reports.models import JobData
@@ -136,16 +138,17 @@ class DashboardCollectionStatusViewSet(ViewSet):
 
     @staticmethod
     def _get_latest_completed_hourly_sync() -> TaskExecution | None:
-        """Return the most recent completed sync_dashboard_job_records execution, or None."""
+        """Return the last execution that actually projected dashboard jobs."""
         # Tracks sync_dashboard_job_records (JobData), not sync_dashboard_host_summaries:
         # the latter can silently skip records with no retry (see docs/dashboard-sync.md
         # "Ordering constraint"), so a completed run there doesn't guarantee fresh data.
         latest = None
         try:
-            latest = TaskExecution.objects.filter(
-                status="completed",
-                task__function_name="sync_dashboard_job_records",
-            ).latest("completed_at")
+            writers = Q(task__function_name="sync_dashboard_job_records")
+            if dashboard_from_parquet():
+                # A successful Parquet export can have dashboard collection disabled.
+                writers |= Q(task__function_name="collect_parquet_window", result_data__has_key="dashboard")
+            latest = TaskExecution.objects.filter(writers, status="completed").latest("completed_at")
         except TaskExecution.DoesNotExist:
             logger.debug("No sync found")
         return latest
@@ -198,10 +201,9 @@ class DashboardCollectionStatusViewSet(ViewSet):
             if latest_hourly_sync is not None:
                 last_sync = latest_hourly_sync.completed_at
 
-            # Incremental dashboard sync is driven by the hourly_unified_jobs hook,
-            # so next_run reflects when that collector will next fire.
+            # Report the schedule of the producer which owns the dashboard hook.
             hourly_task = Task.objects.filter(
-                name="hourly_unified_jobs",
+                name="hourly_parquet_generation" if dashboard_from_parquet() else "hourly_unified_jobs",
                 is_system_task=True,
             ).first()
             if hourly_task:

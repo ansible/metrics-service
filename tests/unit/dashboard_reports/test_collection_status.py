@@ -14,6 +14,7 @@ from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import OperationalError as DjangoOperationalError
+from django.db.models import Q
 from django.urls import reverse
 from rest_framework.test import APIRequestFactory
 
@@ -21,7 +22,7 @@ from apps.core.models import Organization
 from apps.dashboard_reports.read_scope import ReadScope, ReadScopeKind
 from apps.dashboard_reports.urls import router
 from apps.dashboard_reports.viewsets.collection_status import DashboardCollectionStatusViewSet
-from apps.tasks.models import TaskExecution
+from apps.tasks.models import Task, TaskExecution
 
 User = get_user_model()
 
@@ -193,14 +194,16 @@ class TestDashboardCollectionStatusViewSet:
     @patch(PATCH_MIN_TS, return_value=None)
     @patch(PATCH_FLAG, return_value=True)
     @patch(PATCH_TASK)
-    def test_queries_correct_tasks(self, mock_task_class, mock_flag, mock_min_ts):
-        """next_run comes from hourly_unified_jobs (the hook driver), not the removed data task."""
+    @pytest.mark.parametrize("parquet,producer", [(False, "hourly_unified_jobs"), (True, "hourly_parquet_generation")])
+    def test_queries_correct_tasks(self, mock_task_class, mock_flag, mock_min_ts, settings, parquet, producer):  # noqa: PLR0913
+        """next_run follows the producer responsible for the dashboard hook."""
+        settings.POC_PARQUET_ROLLUPS = parquet
         mock_task_class.objects.filter.return_value.first.return_value = None
         self._get()
         calls = mock_task_class.objects.filter.call_args_list
         assert len(calls) == 2
         assert calls[0].kwargs == {
-            "name": "hourly_unified_jobs",
+            "name": producer,
             "is_system_task": True,
         }
         assert calls[1].kwargs == {
@@ -229,6 +232,21 @@ class TestLastSync:
         request = factory.get("/api/v1/dashboard_reports/collection_status/")
         request.user = MagicMock()
         return view(request)
+
+    @pytest.mark.django_db
+    def test_latest_parquet_sync_requires_completed_projection(self, settings):
+        settings.POC_PARQUET_ROLLUPS = True
+        producer = Task.objects.create(name="generation", function_name="collect_parquet_window")
+        projected = TaskExecution.objects.create(
+            task=producer,
+            completed_at=INITIAL_COMPLETED_AT,
+            status="completed",
+            result_data={"dashboard": {"jobs_projected": 0}},
+        )
+        TaskExecution.objects.create(
+            task=producer, completed_at=HOURLY_COMPLETED_AT, status="completed", result_data={"datasets": 36}
+        )
+        assert DashboardCollectionStatusViewSet._get_latest_completed_hourly_sync() == projected
 
     @patch(PATCH_MIN_TS, return_value=None)
     @patch(PATCH_FLAG, return_value=False)
@@ -307,8 +325,8 @@ class TestLastSync:
         mock_qs = mock_task_execution_class.objects.filter.return_value
         DashboardCollectionStatusViewSet._get_latest_completed_hourly_sync()
         mock_task_execution_class.objects.filter.assert_called_once_with(
+            Q(task__function_name="sync_dashboard_job_records"),
             status="completed",
-            task__function_name="sync_dashboard_job_records",
         )
         mock_qs.latest.assert_called_once_with("completed_at")
 

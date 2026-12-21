@@ -9,15 +9,57 @@ database tasks.
 from __future__ import annotations
 
 import logging
+from time import monotonic
 from typing import Any
 
 from django.conf import settings
 
 from apps.analytics.persist import persist_analytics_payload
 from apps.analytics.registry import get_entry
+from apps.analytics.source_settings import dashboard_from_parquet
 from apps.tasks.utils import create_task_result, get_db_connection, parse_datetime_string
 
 logger = logging.getLogger(__name__)
+
+
+def collect_parquet_window(hour_timestamp, **kwargs):
+    """Opt-in scheduler entry; dispatch pins the previous hour for retry stability."""
+    from datetime import datetime, timedelta
+    from uuid import UUID
+
+    from django.db import connections
+
+    from apps.analytics.parquet_generation import collect_hours
+
+    source = UUID(str(settings.POC_ANALYTICS_SOURCE_UUID))
+    since = datetime.fromisoformat(hour_timestamp)
+    (manifest,) = collect_hours(connections["awx"], source, since, since + timedelta(hours=1))
+    return create_task_result("success", parquet_collection_result(manifest))
+
+
+def parquet_collection_result(manifest):
+    """Optionally feed the Dashboard only after collection has committed."""
+    result = {"generation": manifest["generation"], "datasets": len(manifest["datasets"])}
+    if dashboard_from_parquet():
+        from apps.dashboard_reports.parquet import project_dashboard
+        from apps.dashboard_reports.tasks import _save_telemetry_details
+        from apps.tasks.task_groups import get_feature_enabled_from_db
+
+        if get_feature_enabled_from_db("DASHBOARD_COLLECTION", raise_errors=True):
+            started = monotonic()
+            try:
+                result["dashboard"] = project_dashboard(manifest["generation"])
+            finally:
+                projection = result.get("dashboard")
+                _save_telemetry_details(
+                    task_name="project_dashboard",
+                    success=projection is not None,
+                    collection_duration_ms=(monotonic() - started) * 1000,
+                    number_of_records_processed=projection["jobs_projected"] if projection else 0,
+                    database_query_time_ms=None,
+                    cache_hit_rate=None,
+                )
+    return result
 
 
 def _collector_func(collector_type: str, mode: str):
@@ -87,8 +129,8 @@ def collect_analytics_on_demand(**kwargs) -> dict[str, Any]:
         (
             {},
             {
-                "row_limit": settings.JOBEVENT_ROW_LIMIT,
-                "job_limit": settings.JOBEVENT_JOB_LIMIT,
+                "row_limit": None,
+                "job_limit": None,
             },
         )[entry.collector_type == "main_jobevent_service"]
     )

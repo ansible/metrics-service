@@ -26,6 +26,7 @@ from django.db.models import Case, CharField, F, QuerySet, Value, When
 from metrics_utility.library.collectors.controller import unified_jobs_dashboard
 from metrics_utility.library.collectors.dashboard.queries import get_job_host_summaries_for_ids_query
 
+from apps.analytics.source_settings import dashboard_from_parquet
 from apps.dashboard_reports.awx_queries import fetch_job_types_for_ids, fetch_organizations, fetch_retention_settings
 from apps.dashboard_reports.job_definition import prepare_dashboard_records, select_dashboard_jobs
 from apps.dashboard_reports.models import DashboardTelemetry, JobData, JobHostSummary, TemplateMetadata
@@ -89,7 +90,17 @@ def get_retention_days() -> int:
 
     Note: ``cleanup_activitystream`` schedules are intentionally excluded — they govern
     a different resource (activity stream entries) and must not drive ``JobData`` retention.
+
+    In Parquet POC mode (``POC_PARQUET_DASHBOARD`` or ``POC_PARQUET_ROLLUPS``) the Controller is never queried;
+    ``DEFAULT_RETENTION_DAYS`` is returned instead. Pass ``retention_days`` to the
+    cleanup/backfill tasks to override it in that mode.
     """
+    if dashboard_from_parquet():
+        logger.info(
+            "POC Parquet dashboard mode: skipping the Controller retention lookup; using %s days",
+            DEFAULT_RETENTION_DAYS,
+        )
+        return DEFAULT_RETENTION_DAYS
     try:
         db_connection = get_db_connection("awx")
         retention_data, _ = fetch_retention_settings(db_connection=db_connection)
@@ -301,6 +312,60 @@ def configured_batch_size_or_default() -> int:
         return DEFAULT_BACKFILL_BATCH_SIZE
 
 
+def _raw_job_id(row: Any) -> int | None:
+    """Return the integer Controller job id of a raw row, or None when unusable."""
+    if not isinstance(row, dict):
+        return None
+    job_id = row.get("id")
+    return job_id if isinstance(job_id, int) and not isinstance(job_id, bool) else None
+
+
+def _drop_stale_incoming_jobs(raw_jobs: list) -> tuple[list, int]:
+    """POC guard: drop incoming rows the stored JobData cannot safely replace.
+
+    A stored row with a newer ``awx_modified`` than the incoming row survives, and an incoming
+    row without a usable ``modified`` never overwrites a dated stored row.
+    """
+    ids = [rid for row in raw_jobs if (rid := _raw_job_id(row)) is not None]
+    prior = JobData.objects.in_bulk(ids, field_name="job_id") if ids else {}
+
+    def incoming_modified(row) -> datetime | None:
+        if not isinstance(row, dict):
+            return None
+        try:
+            return _parse_dt(row.get("modified"))
+        except (TypeError, ValueError):
+            return None
+
+    kept, dropped = [], 0
+    for row in raw_jobs:
+        old = prior.get(_raw_job_id(row))
+        modified = incoming_modified(row)
+        if old and old.awx_modified and (modified is None or old.awx_modified > modified):
+            dropped += 1
+            continue
+        kept.append(row)
+    return kept, dropped
+
+
+def _preserve_stored_usernames(raw_jobs: list) -> None:
+    """POC guard: keep a stored launcher username only for the same launcher identity.
+
+    Rows without a username (public Parquet excludes it) inherit the stored value only when the
+    launcher id matches; a different or missing launcher id writes the incoming value through,
+    so a stale name is never retained for the wrong user.
+    """
+    ids = [rid for rid in (_raw_job_id(row) for row in raw_jobs) if rid is not None]
+    prior = JobData.objects.in_bulk(ids, field_name="job_id") if ids else {}
+    for row in raw_jobs:
+        if not isinstance(row, dict) or row.get("launched_by_username") is not None:
+            continue
+        old = prior.get(row.get("id"))
+        launched_by_id = row.get("launched_by_id")
+        if old and launched_by_id is not None and old.launched_by_id == launched_by_id:
+            row["launched_by_username"] = old.launched_by_username
+
+
 def _resolve_collection_params(
     task_name: str, kwargs: dict, use_watermark: bool = True
 ) -> tuple[datetime, datetime, int]:
@@ -420,6 +485,88 @@ def _collect_data(task_name: str, use_watermark: bool = True, **kwargs) -> dict[
     return result
 
 
+def _poc_default_until() -> datetime:
+    """Return the end of the latest completed UTC hour (the current, unfinished hour is excluded)."""
+    return datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
+
+
+def _resolve_poc_window(task_name: str, kwargs: dict, use_watermark: bool = True) -> tuple[datetime, datetime]:
+    """Resolve the since/until window for a Parquet POC projection, mirroring ``_resolve_collection_params``
+    but without validating the Controller-paging ``BACKFILL_BATCH_SIZE`` setting.
+
+    The default ``until`` is the end of the latest completed UTC hour, not ``now``, so the
+    default window cannot demand the uncommitted current hour (the hourly executor pins its
+    own dispatch timestamp the same way)."""
+    ignore_database_override(task_name, kwargs)
+    until = _parse_dt(kwargs.get("until")) or _poc_default_until()
+    # MAX(finished) is the watermark for finished-based queries, matching the projected data.
+    since = _parse_dt(kwargs.get("since")) or (JobData.last_finished_timestamp() if use_watermark else None)
+    if since is None:
+        since = _retention_window_start(until)
+    return since, until
+
+
+def _collect_data_poc(task_name: str, use_watermark: bool = True, **kwargs) -> dict[str, Any]:
+    """Parquet POC replacement for ``_collect_data``: project committed generations, never Controller.
+
+    Generations overlapping the window are projected oldest first, each transactionally. There is
+    no fallback to Controller: a missing or corrupt generation fails the task (earlier generations
+    stay committed) instead of reconnecting to Controller.
+    """
+    result = {
+        "error": False,
+        "message": "",
+        "data": {"task_type": task_name, "date_range": {"start": None, "end": None}, "job_count": 0},
+    }
+    try:
+        since, until = _resolve_poc_window(task_name, kwargs, use_watermark)
+    except (TypeError, ValueError) as e:
+        result["error"] = True
+        result["message"] = str(e)
+        return result
+
+    if since >= until:
+        msg = f"Invalid date range: since ({since.isoformat()}) must be before until ({until.isoformat()})"
+        logger.error(msg)
+        result["error"] = True
+        result["message"] = msg
+        return result
+
+    start_str = since.isoformat()
+    end_str = until.isoformat()
+    log_task_execution(
+        task_name=task_name,
+        operation="processing",
+        details=f"Projecting committed Parquet generations for: {start_str} to {end_str}",
+    )
+
+    from apps.dashboard_reports.parquet import project_generations
+
+    outcome = project_generations(since, until)
+    data = {
+        "task_type": task_name,
+        "date_range": {"start": start_str, "end": end_str},
+        "job_count": outcome["jobs_projected"],
+        "host_summary_job_count": outcome["jobs_with_host_summaries"],
+        "host_summaries": outcome["host_summaries"],
+        "generations_projected": outcome["generations_projected"],
+        "newer_jobs_skipped": outcome["newer_jobs_skipped"],
+    }
+    if outcome["error"]:
+        result["error"] = True
+        result["message"] = outcome["error"]
+        result["data"] = data
+        return result
+
+    log_task_execution(
+        task_name=task_name,
+        operation="completed",
+        details=f"Projected {outcome['jobs_projected']} jobs from {outcome['generations_projected']} generation(s) ({start_str} to {end_str})",
+    )
+    result["data"] = data
+    return result
+
+
 def _save_telemetry_details(
     task_name: str,
     success: bool,
@@ -456,10 +603,19 @@ def collect_dashboard_reports_initial_data(**kwargs) -> dict[str, Any]:
 
     Records telemetry for each run via ``DashboardTelemetry``.
     Returns a task result dict with status, date range, job count, and any error details.
+
+    In Parquet POC mode (``POC_PARQUET_DASHBOARD`` or ``POC_PARQUET_ROLLUPS``) this projects the committed generations
+    covering ``[since, until)`` into service Postgres instead of reading Controller, with no
+    Controller fallback. The retention window uses the configured default (90 days) rather than
+    the Controller's cleanup schedules. An internal hole or a partial bound means the task fails
+    without writing; jobs outside the window are never written.
     """
     task_name = "collect_dashboard_reports_initial_data"
     start_time = time.monotonic()
-    result = _collect_data(task_name=task_name, use_watermark=False, **kwargs)
+    if dashboard_from_parquet():
+        result = _collect_data_poc(task_name=task_name, use_watermark=False, **kwargs)
+    else:
+        result = _collect_data(task_name=task_name, use_watermark=False, **kwargs)
 
     error = result.get("error", False)
 
@@ -572,6 +728,41 @@ def fill_missing_organization_names(task_name: str, batch_size: int = ORG_NAME_B
     return {"updated_records": updated, "unresolved_records": unresolved_records, "unresolved_ids": unresolved_ids}
 
 
+def fill_missing_organization_names_poc(
+    task_name: str, batch_size: int = ORG_NAME_BACKFILL_BATCH_SIZE
+) -> dict[str, Any]:
+    """POC variant of ``fill_missing_organization_names``: names come from committed Parquet
+    generations, never from Controller. Names for the same organization across generations
+    resolve to the newest one; organizations not present in any committed generation are left
+    NULL and counted as unresolved.
+    """
+    missing_qs = JobData.objects.filter(organization_id__isnull=False, organization_name__isnull=True)
+    org_ids = set(missing_qs.order_by().values_list("organization_id", flat=True).distinct())
+    if not org_ids:
+        log_task_execution(
+            task_name=task_name, operation="completed", details="No JobData rows missing organization_name"
+        )
+        return {"updated_records": 0, "unresolved_records": 0, "unresolved_ids": []}
+
+    from apps.dashboard_reports.parquet import organization_names_from_generations
+
+    names_by_id = organization_names_from_generations(org_ids)
+    updated = _update_organization_names(missing_qs, names_by_id, batch_size, task_name)
+
+    unresolved_ids = sorted(org_ids - names_by_id.keys())
+    unresolved_records = missing_qs.filter(organization_id__in=unresolved_ids).count() if unresolved_ids else 0
+    log_task_execution(
+        task_name=task_name,
+        operation="completed",
+        details=(
+            f"Set organization_name on {updated} JobData records from committed Parquet generations; "
+            f"{unresolved_records} records left unchanged (organization not in any committed generation, "
+            f"ids: {unresolved_ids})"
+        ),
+    )
+    return {"updated_records": updated, "unresolved_records": unresolved_records, "unresolved_ids": unresolved_ids}
+
+
 def backfill_dashboard_organization_names(**kwargs: Any) -> dict[str, Any]:
     """
     One-time fix of JobData rows stored without organization_name by earlier collector versions.
@@ -586,7 +777,10 @@ def backfill_dashboard_organization_names(**kwargs: Any) -> dict[str, Any]:
     try:
         ignore_database_override(task_name, kwargs)
         batch_size = _backfill_batch_size(ORG_NAME_BACKFILL_BATCH_SIZE, kwargs)
-        stats = fill_missing_organization_names(task_name, batch_size=batch_size)
+        if dashboard_from_parquet():
+            stats = fill_missing_organization_names_poc(task_name, batch_size=batch_size)
+        else:
+            stats = fill_missing_organization_names(task_name, batch_size=batch_size)
     except Exception as e:
         logger.exception(f"{task_name}: failed")
         msg = f"Filling organization names failed: {str(e)}"
@@ -621,6 +815,62 @@ def backfill_dashboard_job_types(**kwargs: Any) -> dict[str, Any]:
                     "task_type": task_name,
                     "updated_records": 0,
                     "unresolved_records": 0,
+                },
+            )
+
+        if dashboard_from_parquet():
+            # Parquet POC: model names come from committed generations, never from Controller.
+            from apps.dashboard_reports.parquet import job_types_from_generations
+
+            missing_ids = list(
+                JobData.objects.filter(job_type__isnull=True).order_by("job_id").values_list("job_id", flat=True)
+            )
+            mapping = job_types_from_generations(missing_ids)
+            unresolved_records = len(missing_ids) - len(mapping)
+            for start in range(0, len(missing_ids), batch_size):
+                chunk = missing_ids[start : start + batch_size]
+                job_types = {job_id: mapping[job_id] for job_id in chunk if job_id in mapping}
+                if job_types:
+                    updated_records += JobData.objects.filter(
+                        job_id__in=job_types,
+                        job_type__isnull=True,
+                    ).update(
+                        job_type=Case(
+                            *[When(job_id=job_id, then=Value(job_type)) for job_id, job_type in job_types.items()],
+                            output_field=CharField(),
+                        )
+                    )
+                log_task_execution(
+                    task_name=task_name,
+                    operation="processing",
+                    details=(
+                        f"Processed {min(start + batch_size, len(missing_ids))} stored job IDs "
+                        f"(updated: {updated_records}, unresolved: {unresolved_records})"
+                    ),
+                )
+            log_task_execution(
+                task_name=task_name,
+                operation="completed",
+                details=(
+                    f"Classified {updated_records} JobData rows from committed Parquet generations; "
+                    f"{unresolved_records} IDs were not found in any committed generation "
+                    "and remain NULL for the default legacy job filter"
+                ),
+            )
+            _save_telemetry_details(
+                task_name=task_name,
+                success=True,
+                collection_duration_ms=(time.monotonic() - started_at) * 1000,
+                number_of_records_processed=updated_records,
+                database_query_time_ms=None,
+                cache_hit_rate=None,
+            )
+            return create_task_result(
+                "success",
+                data={
+                    "task_type": task_name,
+                    "updated_records": updated_records,
+                    "unresolved_records": unresolved_records,
                 },
             )
 
@@ -797,34 +1047,54 @@ def update_dashboard_job_definition(**kwargs: Any) -> dict[str, Any]:
     error: str | None = None
     try:
         ignore_database_override(task_name, kwargs)
-        batch_size = (
-            _backfill_batch_size(DEFAULT_BACKFILL_BATCH_SIZE, kwargs)
-            if "batch_size" in kwargs
-            else _configured_batch_size()
-        )
-        until = _parse_dt(kwargs.get("until")) or datetime.now(tz=UTC)
-        since = _parse_dt(kwargs.get("since")) or _retention_window_start(until)
-        log_task_execution(
-            task_name=task_name,
-            operation="processing",
-            details=f"Updating dashboard job definition for: {since.isoformat()} to {until.isoformat()}",
-        )
-
-        db_connection = get_db_connection("awx")
-        for page in _iter_job_pages(db_connection, since, until, batch_size):
-            stats = _store_dashboard_page(db_connection, page, task_name)
-            totals["processed"] += stats.processed
-            totals["updated"] += stats.updated
-            totals["added"] += stats.added
-            totals["failed"] += len(stats.failed)
+        if dashboard_from_parquet():
+            until = _parse_dt(kwargs.get("until")) or _poc_default_until()
+            since = _parse_dt(kwargs.get("since")) or _retention_window_start(until)
             log_task_execution(
                 task_name=task_name,
                 operation="processing",
-                details=(
-                    f"Processed {totals['processed']} jobs (updated: {totals['updated']}, "
-                    f"added: {totals['added']}, failed: {totals['failed']})"
-                ),
+                details=f"Projecting committed Parquet generations for dashboard job definition: {since.isoformat()} to {until.isoformat()}",
             )
+            from apps.dashboard_reports.parquet import project_generations
+
+            outcome = project_generations(since, until)
+            totals["processed"] = outcome["jobs_projected"]
+            totals["updated"] = outcome["jobs_updated"]
+            totals["added"] = outcome["jobs_added"]
+            totals["failed"] = 1 if outcome["error"] else 0
+            totals["newer_jobs_skipped"] = outcome["newer_jobs_skipped"]
+            totals["generations_projected"] = outcome["generations_projected"]
+            if outcome["error"]:
+                error = outcome["error"]
+        else:
+            batch_size = (
+                _backfill_batch_size(DEFAULT_BACKFILL_BATCH_SIZE, kwargs)
+                if "batch_size" in kwargs
+                else _configured_batch_size()
+            )
+            until = _parse_dt(kwargs.get("until")) or datetime.now(tz=UTC)
+            since = _parse_dt(kwargs.get("since")) or _retention_window_start(until)
+            log_task_execution(
+                task_name=task_name,
+                operation="processing",
+                details=f"Updating dashboard job definition for: {since.isoformat()} to {until.isoformat()}",
+            )
+
+            db_connection = get_db_connection("awx")
+            for page in _iter_job_pages(db_connection, since, until, batch_size):
+                stats = _store_dashboard_page(db_connection, page, task_name)
+                totals["processed"] += stats.processed
+                totals["updated"] += stats.updated
+                totals["added"] += stats.added
+                totals["failed"] += len(stats.failed)
+                log_task_execution(
+                    task_name=task_name,
+                    operation="processing",
+                    details=(
+                        f"Processed {totals['processed']} jobs (updated: {totals['updated']}, "
+                        f"added: {totals['added']}, failed: {totals['failed']})"
+                    ),
+                )
     except Exception as e:
         logger.exception(_LOG_FORMAT_FAILED, task_name)
         error = f"Updating dashboard job definition failed: {e}"
@@ -873,7 +1143,10 @@ def collect_dashboard_reports_data(**kwargs) -> dict[str, Any]:
     Returns a task result dict with status, date range, job count, and any error details.
     """
     task_name = "collect_dashboard_reports_data"
-    result = _collect_data(task_name=task_name, **kwargs)
+    if dashboard_from_parquet():
+        result = _collect_data_poc(task_name=task_name, use_watermark=True, **kwargs)
+    else:
+        result = _collect_data(task_name=task_name, **kwargs)
     error = result.get("error", False)
 
     if error:
@@ -973,6 +1246,10 @@ def sync_dashboard_job_records(**kwargs) -> dict[str, Any]:
     New hourly tasks carry Controller model names in task_data. Missing model names are resolved
     from Controller in one batch when possible; unresolved rows are stored unclassified so the
     default report filter can retain them and a later backfill can retry classification.
+
+    In Parquet POC mode (``POC_PARQUET_DASHBOARD`` or ``POC_PARQUET_ROLLUPS``) Controller is never consulted for model names:
+    stored rows newer than (or indistinguishable from) the incoming data survive, and a stored
+    launcher username is kept only when the launcher identity matches.
     """
     task_name = "sync_dashboard_job_records"
     hour_timestamp = kwargs.get("hour_timestamp", "unknown")
@@ -980,15 +1257,33 @@ def sync_dashboard_job_records(**kwargs) -> dict[str, Any]:
     save_telemetry = kwargs.get("save_telemetry", True)
     start_time = time.monotonic()
 
+    poc = dashboard_from_parquet()
+    if poc:
+        # POC mode never reads Controller: drop rows the stored data cannot safely replace and keep
+        # a stored launcher username only for the same launcher identity.
+        raw_jobs, dropped = _drop_stale_incoming_jobs(raw_jobs)
+        if dropped:
+            logger.info(
+                "POC mode: skipped %s incoming job record(s) with newer-or-equal stored data for %s",
+                dropped,
+                hour_timestamp,
+            )
+        _preserve_stored_usernames(raw_jobs)
+
     log_task_execution(
         task_name=task_name,
         operation="processing",
         details=f"Syncing {len(raw_jobs)} dashboard job records for {hour_timestamp}",
     )
 
-    error = _resolve_dashboard_job_models(raw_jobs, task_name)
-    if error:
-        return create_task_result("error", error=error)
+    if poc:
+        # Committed Parquet feeds this task; model names are written from the row or left NULL
+        # for the default report filter, never resolved from Controller.
+        error = None
+    else:
+        error = _resolve_dashboard_job_models(raw_jobs, task_name)
+        if error:
+            return create_task_result("error", error=error)
 
     unclassified_count = sum(not isinstance(row, dict) or not _has_dashboard_job_model(row) for row in raw_jobs)
     if unclassified_count:
@@ -1187,6 +1482,73 @@ def _sync_on_demand_window(db_connection, start: datetime, end: datetime) -> tup
     return job_count, summary_job_count, None
 
 
+def _sync_on_demand_poc(task_name: str, start_time: float, **kwargs) -> dict[str, Any]:
+    """Parquet POC on-demand sync: project committed generations overlapping the window.
+
+    Never reads Controller. Generations are projected oldest first; ``synced_until`` reports the
+    end of the last fully projected generation (``until`` when everything projected).
+    """
+    from apps.dashboard_reports.parquet import project_generations
+
+    try:
+        since, until = _resolve_poc_window(task_name, kwargs, use_watermark=True)
+    except (TypeError, ValueError) as e:
+        logger.warning("On-demand dashboard sync rejected: %s", e)
+        _save_on_demand_telemetry(task_name=task_name, start_time=start_time, success=False)
+        return create_task_result(
+            "error",
+            error="Invalid on-demand sync parameters: since/until must be ISO 8601 timestamps. See server logs for details.",
+        )
+    if since >= until:
+        _save_on_demand_telemetry(task_name=task_name, start_time=start_time, success=False)
+        return create_task_result("error", error=f"Invalid date range: '{since}' to '{until}'")
+    if until - since > _ON_DEMAND_MAX_RANGE:
+        _save_on_demand_telemetry(task_name=task_name, start_time=start_time, success=False)
+        return create_task_result(
+            "error",
+            error=(
+                f"Range {since.isoformat()} to {until.isoformat()} exceeds {_ON_DEMAND_MAX_RANGE.days} days; "
+                "pass a narrower since/until, or use collect_dashboard_reports_initial_data for first-time backfills"
+            ),
+        )
+
+    date_range = {"start": since.isoformat(), "end": until.isoformat()}
+    log_task_execution(
+        task_name=task_name,
+        operation="processing",
+        details=f"On-demand dashboard sync from committed Parquet generations for {date_range['start']} to {date_range['end']}",
+    )
+
+    outcome = project_generations(since, until)
+    total_jobs = outcome["jobs_projected"]
+    total_summary_jobs = outcome["jobs_with_host_summaries"]
+    data = {
+        "task_type": task_name,
+        "date_range": date_range,
+        "job_count": total_jobs,
+        "host_summary_job_count": total_summary_jobs,
+        "host_summaries": outcome["host_summaries"],
+        "generations_projected": outcome["generations_projected"],
+        "newer_jobs_skipped": outcome["newer_jobs_skipped"],
+        "synced_until": outcome["synced_until"],
+    }
+    error = outcome["error"]
+    _save_on_demand_telemetry(
+        task_name=task_name,
+        start_time=start_time,
+        success=error is None,
+        records=total_jobs + total_summary_jobs,
+    )
+    if error:
+        return create_task_result("error", data=data, error=error)
+    log_task_execution(
+        task_name=task_name,
+        operation="completed",
+        details=f"Projected {total_jobs} jobs (host summaries for {total_summary_jobs} jobs) from {outcome['generations_projected']} generation(s)",
+    )
+    return create_task_result("success", data=data)
+
+
 def sync_dashboard_on_demand(**kwargs) -> dict[str, Any]:
     """Manually sync dashboard JobData and JobHostSummary records for a time window.
 
@@ -1218,6 +1580,13 @@ def sync_dashboard_on_demand(**kwargs) -> dict[str, Any]:
     if not get_feature_enabled_from_db("DASHBOARD_COLLECTION"):
         _save_on_demand_telemetry(task_name=task_name, start_time=start_time, success=False)
         return create_task_result("error", error="DASHBOARD_COLLECTION is disabled; on-demand sync skipped")
+    if dashboard_from_parquet():
+        return _sync_on_demand_poc(task_name, start_time, **kwargs)
+    return _sync_on_demand_legacy(task_name, start_time, **kwargs)
+
+
+def _sync_on_demand_legacy(task_name: str, start_time: float, **kwargs) -> dict[str, Any]:
+    """Legacy on-demand sync: read Controller directly. Unchanged from the pre-POC behavior."""
     try:
         since, until, _ = _resolve_collection_params(task_name, kwargs)
     except (TypeError, ValueError) as e:

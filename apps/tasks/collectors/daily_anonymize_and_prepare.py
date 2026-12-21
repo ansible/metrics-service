@@ -39,6 +39,110 @@ def _collect_leaderboard_telemetry() -> dict[str, Any]:
     return {"enabled": enabled, "observed_at": observed_at}
 
 
+def _anonymize_summary(daily_summary, summary_date, kwargs) -> dict[str, Any]:
+    """Build and persist the anonymized payload for an aggregated summary.
+
+    Callers hold any required serialization (POC mode fetches the summary row with
+    select_for_update). Imports are deferred to preserve the lazy-import behavior.
+    """
+    from django.db import transaction
+    from metrics_utility.anonymized_rollups import anonymize_rollups
+
+    from apps.analytics.models import APIUsageCounter
+    from apps.tasks.models import AnonymizedMetricsPayload, Task
+
+    metrics = daily_summary.aggregated_metrics
+
+    anonymized_data = anonymize_rollups(
+        events_modules_rollup=metrics.get("main_jobevent_service", {}),
+        execution_environments_rollup=metrics.get("execution_environments", {}),
+        jobs_rollup=metrics.get("unified_jobs", {}),
+        job_host_summary_rollup=metrics.get("job_host_summary_service", {}),
+        credentials_rollup=metrics.get("credentials_service", {}),
+        table_metadata_rollup=metrics.get("table_metadata", {}),
+        controller_version_rollup=metrics.get("controller_version_service", {}),
+        feature_flags_rollup=metrics.get("feature_flags_service", {}),
+        task_executions_rollup=metrics.get("task_executions_service", []),
+        indirect_managed_nodes_rollup=metrics.get("indirect_managed_nodes", {}),
+    )
+
+    # Add metadata
+    aggregation_timestamp = (
+        daily_summary.aggregation_completed_at.isoformat() if daily_summary.aggregation_completed_at else None
+    )
+
+    anonymized_data["summary_metadata"] = {
+        "summary_date": str(summary_date),
+        "hourly_collections_count": daily_summary.hourly_collections_count,
+        "missing_hours": daily_summary.missing_hours,
+        "aggregation_timestamp": aggregation_timestamp,
+        "install_type": settings.INSTALL_TYPE,
+    }
+
+    # Get dashboard telemetry
+    anonymized_data["dashboard_telemetry"] = metrics.get("dashboard_telemetry", [])
+    anonymized_data["leaderboard_telemetry"] = _collect_leaderboard_telemetry()
+    try:
+        anonymized_data["api_usage_telemetry"] = APIUsageCounter.daily_summary(summary_date)
+    except Exception:
+        logger.exception("Failed to collect API usage telemetry")
+        anonymized_data["api_usage_telemetry"] = APIUsageCounter.empty_daily_summary(available=False)
+
+    offset_minutes = random_offset()
+    send_scheduled_time = timezone.now() + timedelta(minutes=offset_minutes)
+
+    # Use atomic transaction to prevent duplicate payloads and ensure the
+    # send task is only created when the payload is successfully persisted.
+    with transaction.atomic():
+        # Create AnonymizedMetricsPayload
+        event_name = "Controller Metrics Daily Rollup"
+        payload = AnonymizedMetricsPayload.objects.create(
+            summary_date=summary_date,
+            anonymized_data=anonymized_data,
+            status="pending",
+            daily_summary=daily_summary,
+            anonymization_task_execution_id=kwargs.get("execution_id"),
+            segment_event_name=kwargs.get("event_name", event_name),
+            segment_user_id=kwargs.get("user_id", generate_salt()),
+        )
+
+        # Update daily summary status
+        daily_summary.status = "anonymized"
+        daily_summary.save(update_fields=["status", "modified"])
+
+        Task.objects.create(
+            name=f"send_to_segment_{summary_date}",
+            description=f"Send anonymized metrics payload {payload.id} to Segment (scheduled with jitter)",
+            function_name="send_anonymized_to_segment",
+            task_data={
+                "payload_id": payload.id,
+                "_feature_flag": "ANONYMIZED_DATA_COLLECTION",
+            },
+            scheduled_time=send_scheduled_time,
+            is_system_task=False,
+            max_attempts=SEGMENT_MAX_ATTEMPTS,
+        )
+
+    logger.info(
+        "Anonymization complete. Scheduling Segment upload for %s (Offset: %d minutes)",
+        send_scheduled_time.isoformat(),
+        offset_minutes,
+    )
+    log_task_execution("daily_anonymize_and_prepare", "completed", f"Created anonymized payload ID: {payload.id}")
+
+    return create_task_result(
+        "success",
+        {
+            "task_type": "daily_anonymize_and_prepare",
+            "payload_id": payload.id,
+            "summary_date": str(summary_date),
+            "payload_size_bytes": payload.payload_size_bytes,
+            "segment_send_scheduled_time": send_scheduled_time.isoformat(),
+            "segment_send_offset_minutes": offset_minutes,
+        },
+    )
+
+
 def daily_anonymize_and_prepare(**kwargs) -> dict[str, Any]:
     """
     Anonymize daily metrics summary and prepare payload for Segment
@@ -60,12 +164,9 @@ def daily_anonymize_and_prepare(**kwargs) -> dict[str, Any]:
     Returns:
         dict: Task result with payload ID and scheduled send time
     """
-    # Import from metrics-utility (will fail if not available)
     from django.db import transaction
-    from metrics_utility.anonymized_rollups import anonymize_rollups
 
-    from apps.analytics.models import APIUsageCounter
-    from apps.tasks.models import AnonymizedMetricsPayload, DailyMetricsSummary, Task
+    from apps.tasks.models import DailyMetricsSummary
 
     # Determine summary date
     summary_date_str = kwargs.get("summary_date")
@@ -76,99 +177,22 @@ def daily_anonymize_and_prepare(**kwargs) -> dict[str, Any]:
 
     log_task_execution("daily_anonymize_and_prepare", "processing", f"Anonymizing daily rollup for: {summary_date}")
 
+    poc = bool(getattr(settings, "POC_PARQUET_ROLLUPS", False))
+
     try:
-        # Get daily summary (merged rollup but not anonymized)
+        if poc:
+            # Serialize the read-decide-write cycle on the summary row. The lock is held
+            # until the payload commit, so a concurrent reroll or anonymize either waits
+            # and then sees status=anonymized, or ran fully before this transaction.
+            with transaction.atomic():
+                daily_summary = DailyMetricsSummary.objects.select_for_update().get(
+                    summary_date=summary_date, status="aggregated"
+                )
+                if daily_summary.anonymized_payloads.exists():
+                    return create_task_result("success", {"skipped": "A payload already exists for this summary"})
+                return _anonymize_summary(daily_summary, summary_date, kwargs)
         daily_summary = DailyMetricsSummary.objects.get(summary_date=summary_date, status="aggregated")
-        metrics = daily_summary.aggregated_metrics
-
-        anonymized_data = anonymize_rollups(
-            events_modules_rollup=metrics.get("main_jobevent_service", {}),
-            execution_environments_rollup=metrics.get("execution_environments", {}),
-            jobs_rollup=metrics.get("unified_jobs", {}),
-            job_host_summary_rollup=metrics.get("job_host_summary_service", {}),
-            credentials_rollup=metrics.get("credentials_service", {}),
-            table_metadata_rollup=metrics.get("table_metadata", {}),
-            controller_version_rollup=metrics.get("controller_version_service", {}),
-            feature_flags_rollup=metrics.get("feature_flags_service", {}),
-            task_executions_rollup=metrics.get("task_executions_service", []),
-            indirect_managed_nodes_rollup=metrics.get("indirect_managed_nodes", {}),
-        )
-
-        # Add metadata
-        aggregation_timestamp = (
-            daily_summary.aggregation_completed_at.isoformat() if daily_summary.aggregation_completed_at else None
-        )
-
-        anonymized_data["summary_metadata"] = {
-            "summary_date": str(summary_date),
-            "hourly_collections_count": daily_summary.hourly_collections_count,
-            "missing_hours": daily_summary.missing_hours,
-            "aggregation_timestamp": aggregation_timestamp,
-            "install_type": settings.INSTALL_TYPE,
-        }
-
-        # Get dashboard telemetry
-        anonymized_data["dashboard_telemetry"] = metrics.get("dashboard_telemetry", [])
-        anonymized_data["leaderboard_telemetry"] = _collect_leaderboard_telemetry()
-        try:
-            anonymized_data["api_usage_telemetry"] = APIUsageCounter.daily_summary(summary_date)
-        except Exception:
-            logger.exception("Failed to collect API usage telemetry")
-            anonymized_data["api_usage_telemetry"] = APIUsageCounter.empty_daily_summary(available=False)
-
-        offset_minutes = random_offset()
-        send_scheduled_time = timezone.now() + timedelta(minutes=offset_minutes)
-
-        # Use atomic transaction to prevent duplicate payloads and ensure the
-        # send task is only created when the payload is successfully persisted.
-        with transaction.atomic():
-            # Create AnonymizedMetricsPayload
-            event_name = "Controller Metrics Daily Rollup"
-            payload = AnonymizedMetricsPayload.objects.create(
-                summary_date=summary_date,
-                anonymized_data=anonymized_data,
-                status="pending",
-                daily_summary=daily_summary,
-                anonymization_task_execution_id=kwargs.get("execution_id"),
-                segment_event_name=kwargs.get("event_name", event_name),
-                segment_user_id=kwargs.get("user_id", generate_salt()),
-            )
-
-            # Update daily summary status
-            daily_summary.status = "anonymized"
-            daily_summary.save(update_fields=["status", "modified"])
-
-            Task.objects.create(
-                name=f"send_to_segment_{summary_date}",
-                description=f"Send anonymized metrics payload {payload.id} to Segment (scheduled with jitter)",
-                function_name="send_anonymized_to_segment",
-                task_data={
-                    "payload_id": payload.id,
-                    "_feature_flag": "ANONYMIZED_DATA_COLLECTION",
-                },
-                scheduled_time=send_scheduled_time,
-                is_system_task=False,
-                max_attempts=SEGMENT_MAX_ATTEMPTS,
-            )
-
-        logger.info(
-            "Anonymization complete. Scheduling Segment upload for %s (Offset: %d minutes)",
-            send_scheduled_time.isoformat(),
-            offset_minutes,
-        )
-        log_task_execution("daily_anonymize_and_prepare", "completed", f"Created anonymized payload ID: {payload.id}")
-
-        return create_task_result(
-            "success",
-            {
-                "task_type": "daily_anonymize_and_prepare",
-                "payload_id": payload.id,
-                "summary_date": str(summary_date),
-                "payload_size_bytes": payload.payload_size_bytes,
-                "segment_send_scheduled_time": send_scheduled_time.isoformat(),
-                "segment_send_offset_minutes": offset_minutes,
-            },
-        )
+        return _anonymize_summary(daily_summary, summary_date, kwargs)
 
     except DailyMetricsSummary.DoesNotExist:
         error_msg = f"No daily summary found for {summary_date} with status=aggregated"
