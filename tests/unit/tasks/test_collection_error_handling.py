@@ -7,7 +7,6 @@ from time import monotonic
 from unittest.mock import patch
 
 import pytest
-from ansible_base.activitystream import signals
 from django.db import IntegrityError, close_old_connections, connection, connections, transaction
 from django.db.models import QuerySet
 from django.utils import timezone
@@ -80,31 +79,44 @@ def test_failed_collection_is_created_or_updated(existing_status: str | None) ->
     assert collection.error_message == "new failure"
 
 
-def test_activity_stream_unique_violation_is_not_a_successful_duplicate() -> None:
+def test_cross_table_unique_violation_is_not_a_successful_duplicate() -> None:
     """A real 23505 from a different table cannot be mistaken for a collection race."""
+    from ansible_base.activitystream.models import Entry
+    from django.contrib.contenttypes.models import ContentType
+    from django.db.models.signals import post_save
+
     timestamp = timezone.now()
     collection = HourlyMetricsCollection.objects.create(
         collector_type="test_collector", collection_timestamp=timestamp, status="collected", raw_data={"good": True}
     )
-    entry_id = collection.activity_stream_entries.first().pk
-    original = signals._store_activitystream_entry
+    entry = Entry.objects.create(
+        content_type=ContentType.objects.get_for_model(HourlyMetricsCollection),
+        object_id=str(collection.pk),
+        operation="create",
+        changes={},
+    )
     violations = []
 
-    def fail_entry_creation(old: object, new: object, operation: str, **kwargs: object) -> object:
-        if operation == "update" and isinstance(new, HourlyMetricsCollection):
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        'INSERT INTO "dab_activitystream_entry" SELECT * FROM "dab_activitystream_entry" WHERE id = %s',
-                        [entry_id],
-                    )
-            except IntegrityError as exc:
-                violations.append((exc.__cause__.sqlstate, exc.__cause__.diag.constraint_name))
-                raise
-        return original(old, new, operation, **kwargs)
+    def duplicate_activitystream_entry(
+        sender: type[HourlyMetricsCollection], instance: HourlyMetricsCollection, created: bool, **kwargs: object
+    ) -> None:
+        if created or instance.raw_data != {"new": True}:
+            return
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    'INSERT INTO "dab_activitystream_entry" SELECT * FROM "dab_activitystream_entry" WHERE id = %s',
+                    [entry.pk],
+                )
+        except IntegrityError as exc:
+            violations.append((exc.__cause__.sqlstate, exc.__cause__.diag.constraint_name))
+            raise
 
-    with patch.object(signals, "_store_activitystream_entry", side_effect=fail_entry_creation):
+    post_save.connect(duplicate_activitystream_entry, sender=HourlyMetricsCollection)
+    try:
         result = _collect("test_collector", timestamp, data={"new": True})
+    finally:
+        post_save.disconnect(duplicate_activitystream_entry, sender=HourlyMetricsCollection)
 
     assert violations == [("23505", "dab_activitystream_entry_pkey")]
     assert result["status"] == "error"

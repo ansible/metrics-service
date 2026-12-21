@@ -1,6 +1,5 @@
 """Analytics storage models (ANSTRAT-1587 / AAP-87799)."""
 
-from ansible_base.activitystream.models import AuditableModel
 from ansible_base.lib.abstract_models import CommonModel
 from django.db import models
 from django.db.models import F, Sum
@@ -10,7 +9,7 @@ LOCAL_SOURCE = "local"
 HTTP_STATUS_CLASSES = (1, 2, 3, 4, 5)
 
 
-class AnalyticsPayload(CommonModel, AuditableModel):
+class AnalyticsPayload(CommonModel):
     """Raw pre-``prepare()`` collector payload for the analytics API.
 
     Every successful collection is retained, including repeated or unbounded windows. The
