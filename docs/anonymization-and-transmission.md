@@ -195,7 +195,8 @@ stateDiagram-v2
 - Payload-level: `retry_count` / `max_retries` (default 3 on payload)
 - Task-level: `send_anonymized_to_segment` one-shot tasks use `SEGMENT_MAX_ATTEMPTS` (7)
 - Stale recovery: payloads stuck in `sending` beyond threshold are retried
-- Automatic batch sends skip `unavailable` payloads (no retry, `retry_count` unchanged); operators may re-send a specific `unavailable` payload after recovery via `send_anonymized_to_segment(payload_id=...)`
+- Automatic batch sends (`payload_id` omitted) skip `unavailable` payloads (no retry, `retry_count` unchanged); operators may re-send a specific `unavailable` payload after recovery via `send_anonymized_to_segment(payload_id=...)`
+- Scheduled `payload_id` sends created by `daily_anonymize_and_prepare` predate this guarantee: if a manual send marks a payload `unavailable` before its scheduled run, that scheduled execution may re-attempt once. Subsequent automatic batches will not retry. Explicit operator `payload_id` re-sends remain the supported recovery path.
 
 Broker-level dispatcherd retries are separate from application retries — see
 [task-state-machine.md](task-state-machine.md).

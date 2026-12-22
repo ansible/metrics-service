@@ -38,6 +38,13 @@ def _get_payloads_to_send(payload_id: int | None, max_payloads: int, stale_thres
     from apps.tasks.models import AnonymizedMetricsPayload
 
     if payload_id:
+        # Targeted re-send (payload_id) includes `unavailable` so an operator can
+        # recover telemetry after Segment recovers. Scheduled one-shot tasks from
+        # daily_anonymize_and_prepare also use payload_id; if a manual send
+        # flips the same payload to `unavailable` before the scheduled run, that
+        # scheduled execution may re-attempt once before automatic batches stop
+        # retrying. This predates the unavailable-skip behavior; explicit
+        # operator re-sends remain the supported recovery path.
         return AnonymizedMetricsPayload.objects.filter(
             Q(id=payload_id)
             & (Q(status__in=["pending", "retry", "unavailable"]) | Q(status="sending", modified__lt=stale_threshold))
