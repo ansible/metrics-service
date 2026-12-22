@@ -217,33 +217,47 @@ def test_ensure_django_setup_skips_when_configured():
 # ---------------------------------------------------------------------------
 # handle_task_error
 # ---------------------------------------------------------------------------
+def _claimed(user, **kwargs):
+    """Create a pending task and claim it the way a worker does, returning (task, execution)."""
+    from apps.tasks.models import Task
+    from apps.tasks.tasks_system import _claim_task
+
+    fields = {"name": "t", "function_name": "hello_world", "task_data": {}, "created_by": user, **kwargs}
+    task = Task.objects.create(**fields)
+    return _claim_task(task.id)
+
+
 @pytest.mark.unit
 @pytest.mark.django_db
 def test_handle_task_error_updates_task_status(user):
-    from apps.tasks.models import Task
     from apps.tasks.utils import handle_task_error
 
-    task = Task.objects.create(name="fail_task", function_name="hello_world", task_data={}, created_by=user)
-    result = handle_task_error(task_instance=task, error_message="test failure")
+    task, execution = _claimed(user)
+    result = handle_task_error(task, execution, error_message="test failure")
 
     task.refresh_from_db()
-    assert task.status == "failed"
-    assert task.error_message == "test failure"
+    execution.refresh_from_db()
+    assert task.status == execution.status == "failed"
+    assert task.error_message == execution.error_message == "test failure"
+    assert task.attempts == 1
     assert result["status"] == "error"
 
 
 @pytest.mark.unit
 @pytest.mark.django_db
-def test_handle_task_error_increments_attempts_when_pending(user):
+def test_handle_task_error_without_claim_leaves_task_pending(user):
+    """No claim means nothing to finalize: the task stays pending for the next sync, attempts untouched."""
     from apps.tasks.models import Task
     from apps.tasks.utils import handle_task_error
 
-    task = Task.objects.create(
-        name="fail_task", function_name="hello_world", task_data={}, created_by=user, status="pending", attempts=0
-    )
-    handle_task_error(task_instance=task, error_message="boom")
+    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user)
+    result = handle_task_error(task_id=task.id, error_message="boom")
+
     task.refresh_from_db()
-    assert task.attempts == 1
+    assert result["status"] == "error"
+    assert result["error"] == "boom"
+    assert task.status == "pending"
+    assert task.attempts == 0
 
 
 @pytest.mark.unit
@@ -259,52 +273,26 @@ def test_handle_task_error_no_task_instance():
 @pytest.mark.unit
 @pytest.mark.django_db
 def test_handle_task_error_with_exception(user):
-    from apps.tasks.models import Task
     from apps.tasks.utils import handle_task_error
 
-    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user)
-    exc = ValueError("something went wrong")
-    result = handle_task_error(task_instance=task, exception=exc)
+    task, execution = _claimed(user)
+    result = handle_task_error(task, execution, exception=ValueError("something went wrong"))
     assert result["status"] == "error"
     assert "something went wrong" in result["error"]
 
 
 @pytest.mark.unit
 @pytest.mark.django_db
-def test_handle_task_error_by_task_id(user):
-    from apps.tasks.models import Task
-    from apps.tasks.utils import handle_task_error
-
-    task = Task.objects.create(name="t2", function_name="hello_world", task_data={}, created_by=user)
-    result = handle_task_error(task_id=task.id, error_message="by id")
-    assert result["status"] == "error"
-    task.refresh_from_db()
-    assert task.status == "failed"
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
 def test_handle_task_error_logs_warning_when_retriable(user):
     """handle_task_error logs WARNING (not ERROR) when the task still has retry attempts remaining."""
-    from apps.tasks.models import Task
     from apps.tasks.utils import handle_task_error
 
-    # attempts=0, max_attempts=3 → still retriable
-    task = Task.objects.create(
-        name="retriable_task",
-        function_name="hello_world",
-        task_data={},
-        created_by=user,
-        status="pending",
-        attempts=0,
-        max_attempts=3,
-    )
+    task, execution = _claimed(user, max_attempts=3)  # claim makes attempts=1, still retriable
     with patch("apps.tasks.utils.logger") as mock_logger:
-        result = handle_task_error(task_instance=task, error_message="transient failure")
+        result = handle_task_error(task, execution, error_message="transient failure")
 
     assert result["status"] == "error"
     mock_logger.warning.assert_called_once_with("transient failure")
-    # The main error message must NOT be logged at ERROR level
     error_calls = [str(call) for call in mock_logger.error.call_args_list]
     assert not any("transient failure" in c for c in error_calls)
 
@@ -313,55 +301,43 @@ def test_handle_task_error_logs_warning_when_retriable(user):
 @pytest.mark.django_db
 def test_handle_task_error_logs_error_when_exhausted(user):
     """handle_task_error logs ERROR when the task has exhausted all retry attempts."""
-    from apps.tasks.models import Task
     from apps.tasks.utils import handle_task_error
 
-    # attempts=2, max_attempts=3 → after increment will equal max_attempts (exhausted)
-    task = Task.objects.create(
-        name="exhausted_task",
-        function_name="hello_world",
-        task_data={},
-        created_by=user,
-        status="pending",
-        attempts=2,
-        max_attempts=3,
-    )
+    task, execution = _claimed(user, attempts=2, max_attempts=3)  # claim makes attempts=3, exhausted
     with patch("apps.tasks.utils.logger") as mock_logger:
-        result = handle_task_error(task_instance=task, error_message="final failure")
+        result = handle_task_error(task, execution, error_message="final failure")
 
     assert result["status"] == "error"
     mock_logger.error.assert_any_call("final failure")
-    # warning must NOT be called with the main error message
     warning_calls = [str(call) for call in mock_logger.warning.call_args_list]
     assert not any("final failure" in c for c in warning_calls)
 
 
 @pytest.mark.unit
-def test_handle_task_error_logs_error_when_no_task_instance():
-    """handle_task_error defaults to ERROR when there is no task context (safety fallback)."""
+def test_handle_task_error_logs_warning_when_not_claimed():
+    """Without a claim the task is left for the next sync, which is a transient condition."""
     from apps.tasks.utils import handle_task_error
 
     with patch("apps.tasks.utils.logger") as mock_logger:
-        result = handle_task_error(error_message="no context error")
+        result = handle_task_error(task_id=7, error_message="no context error")
 
     assert result["status"] == "error"
-    mock_logger.error.assert_any_call("no context error")
+    mock_logger.error.assert_not_called()
+    assert "no context error" in mock_logger.warning.call_args.args[0]
 
 
 # ---------------------------------------------------------------------------
 # update_task_status
 # ---------------------------------------------------------------------------
 @pytest.mark.unit
-@pytest.mark.unit
 @pytest.mark.django_db
 def test_update_task_status_completed_clears_error(user):
     from apps.tasks.models import Task
     from apps.tasks.utils import update_task_status
 
-    task = Task.objects.create(
-        name="t", function_name="hello_world", task_data={}, created_by=user, status="running", error_message="old"
-    )
-    update_task_status(task, status="completed")
+    task, execution = _claimed(user)
+    Task.objects.filter(pk=task.pk).update(error_message="old")
+    update_task_status(task, execution, status="completed")
     task.refresh_from_db()
     assert task.status == "completed"
     assert task.error_message == ""
@@ -371,27 +347,28 @@ def test_update_task_status_completed_clears_error(user):
 @pytest.mark.unit
 @pytest.mark.django_db
 def test_update_task_status_failed_sets_completed_at(user):
-    from apps.tasks.models import Task
     from apps.tasks.utils import update_task_status
 
-    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user, status="running")
-    update_task_status(task, status="failed", error_message="fail reason")
+    task, execution = _claimed(user)
+    update_task_status(task, execution, status="failed", error_message="fail reason")
     task.refresh_from_db()
-    assert task.status == "failed"
+    execution.refresh_from_db()
+    assert task.status == execution.status == "failed"
     assert task.error_message == "fail reason"
     assert task.completed_at is not None
+    assert execution.execution_time_seconds is not None
 
 
 @pytest.mark.unit
 @pytest.mark.django_db
 def test_update_task_status_with_result_data(user):
-    from apps.tasks.models import Task
     from apps.tasks.utils import update_task_status
 
-    task = Task.objects.create(name="t", function_name="hello_world", task_data={}, created_by=user, status="running")
-    update_task_status(task, status="completed", result_data={"count": 5})
+    task, execution = _claimed(user)
+    update_task_status(task, execution, status="completed", result_data={"count": 5})
     task.refresh_from_db()
-    assert task.result_data == {"count": 5}
+    execution.refresh_from_db()
+    assert task.result_data == execution.result_data == {"count": 5}
 
 
 # ---------------------------------------------------------------------------
