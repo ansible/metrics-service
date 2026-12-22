@@ -199,26 +199,16 @@ def test_handle_task_error_nonexistent_task_id():
 
 @pytest.mark.unit
 @pytest.mark.django_db
-def test_handle_task_error_nonexistent_execution_id(user):
-    """handle_task_error with execution_id for nonexistent execution logs gracefully."""
-    from apps.tasks.models import Task
-    from apps.tasks.utils import handle_task_error
-
-    task = Task.objects.create(name="t_err", function_name="hello_world", task_data={}, created_by=user)
-    result = handle_task_error(task_instance=task, execution_id=999999, error_message="test")
-    assert result["status"] == "error"
-
-
-@pytest.mark.unit
-@pytest.mark.django_db
 def test_handle_task_error_save_exception(user):
     """When saving task status fails, error result is still returned."""
     from apps.tasks.models import Task
+    from apps.tasks.tasks_system import _claim_task
     from apps.tasks.utils import handle_task_error
 
     task = Task.objects.create(name="t_save_err", function_name="hello_world", task_data={}, created_by=user)
-    with patch.object(task, "save", side_effect=Exception("db error")):
-        result = handle_task_error(task_instance=task, error_message="fail")
+    task, execution = _claim_task(task.id)
+    with patch("apps.tasks.utils._finalize_claim", side_effect=Exception("db error")):
+        result = handle_task_error(task_instance=task, execution_instance=execution, error_message="fail")
     assert result["status"] == "error"
 
 
