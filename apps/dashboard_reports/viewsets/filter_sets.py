@@ -203,22 +203,35 @@ class FilterSetsViewSet(ListModelMixin, CreateModelMixin, UpdateModelMixin, Dest
             if other.is_default and other.pk != exclude_pk:
                 _check_filters_allowed(gate, other.filters, "affected default filter set")
 
+    def _save_with_default_handling(
+        self,
+        serializer: FilterSetSerializer,
+        gate: _ChangeEditGate,
+        locked: list[FilterSet],
+        exclude_pk: int | None = None,
+    ) -> None:
+        """Clear conflicting defaults (when the new one is marked default) and save.
+
+        Callers must hold the owner-level lock and wrap this in a transaction; IntegrityError
+        propagates so the caller can roll back and convert it to a ValidationError.
+        """
+        if serializer.validated_data.get("is_default", False):
+            self._check_affected_defaults(gate, locked, exclude_pk=exclude_pk)
+            self._clear_other_defaults(locked, exclude_pk=exclude_pk)
+        serializer.save(user=self.request.user)
+
     def perform_create(self, serializer: FilterSetSerializer) -> None:
         """Create a filter set, clearing any existing default if the new one is marked default."""
         user = self.request.user
         gate = _change_edit_gate(self.request)
         new_filters = serializer.validated_data.get("filters")
-        wants_default = serializer.validated_data.get("is_default", False)
         try:
             with transaction.atomic():
                 # Owner-level lock: serializes the check → clear-default → save sequence per user.
                 locked = self._locked_owner_rows(user)
                 # Checks before writes.
                 _check_filters_allowed(gate, new_filters, "new filters")
-                if wants_default:
-                    self._check_affected_defaults(gate, locked, exclude_pk=None)
-                    self._clear_other_defaults(locked)
-                serializer.save(user=user)
+                self._save_with_default_handling(serializer, gate, locked, exclude_pk=None)
         except IntegrityError as exc:
             raise ValidationError({"is_default": "Unable to set this filter set as default."}) from exc
 
@@ -226,7 +239,6 @@ class FilterSetsViewSet(ListModelMixin, CreateModelMixin, UpdateModelMixin, Dest
         """Update a filter set, clearing any existing default if the new one is marked default."""
         user = self.request.user
         gate = _change_edit_gate(self.request)
-        wants_default = serializer.validated_data.get("is_default", False)
         try:
             with transaction.atomic():
                 # Lock read: a stale pre-transaction read of the filters cannot pass the gate.
@@ -248,10 +260,7 @@ class FilterSetsViewSet(ListModelMixin, CreateModelMixin, UpdateModelMixin, Dest
                 _check_filters_allowed(gate, old_filters, "stored filters")
                 if new_filters is not old_filters:
                     _check_filters_allowed(gate, new_filters, "new filters")
-                if wants_default:
-                    self._check_affected_defaults(gate, locked, exclude_pk=locked_instance.pk)
-                    self._clear_other_defaults(locked, exclude_pk=locked_instance.pk)
-                serializer.save(user=user)
+                self._save_with_default_handling(serializer, gate, locked, exclude_pk=locked_instance.pk)
         except IntegrityError as exc:
             raise ValidationError({"is_default": "Unable to set this filter set as default."}) from exc
 
