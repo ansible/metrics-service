@@ -879,6 +879,58 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
             term += step
         return result
 
+    def _get_postgres_chart_data(self, start_date: datetime, end_date: datetime, kind: str) -> dict[str, Any]:
+        """Aggregate once per bucket and zero-fill the inclusive UTC series in Python.
+
+        This replaces the previous generate_series query, which ran two correlated
+        aggregate subqueries for every bucket.  The bucket boundaries and labels
+        are identical: ``_get_date_range_and_kind`` already advanced ``end_date``
+        to the first boundary after the final bucket, so the loop includes both
+        endpoints exactly as the inclusive generate_series stop did.
+        """
+        if start_date > end_date:
+            raise ValueError("Start value must be smaller or equal to stop value")
+
+        if getattr(self, "request", None) is None:
+            # Direct/legacy callers may not have a request to filter with.
+            return self._get_generate_series_chart_data(start_date, end_date, kind)
+
+        rows = list(
+            self._filter_raw_jobdata_queryset(JobData.objects.all())
+            .order_by()
+            .values(
+                date=Trunc("finished", kind=kind, output_field=models.DateTimeField(), tzinfo=UTC),
+            )
+            .annotate(
+                runs=Count("id"),
+                hosts=Coalesce(Sum("num_hosts"), Value(0)),
+            )
+        )
+        by_date = {row["date"]: row for row in rows}
+        result = {"host_chart": {"kind": kind, "items": []}, "job_chart": {"kind": kind, "items": []}}
+        step = relativedelta(**{f"{kind}s": 1})
+        term = start_date
+        while term <= end_date:
+            row = by_date.get(term, {})
+            result["job_chart"]["items"].append({"label": term, "value": row.get("runs", 0)})
+            result["host_chart"]["items"].append({"label": term, "value": row.get("hosts") or 0})
+            term += step
+        return result
+
+    def _get_generate_series_chart_data(self, start_date: datetime, end_date: datetime, kind: str) -> dict[str, Any]:
+        """Legacy generate_series implementation for direct callers without a request."""
+        job_chart_qs, host_chart_qs = self._prepare_chart_querysets(kind)
+        date_sequence_queryset = generate_series(
+            start=start_date, stop=end_date, step=f"1 {kind}s", span=5, output_field=models.DateTimeField
+        ).annotate(
+            runs=Coalesce(Subquery(job_chart_qs), Value(0)),
+            hosts=Coalesce(Subquery(host_chart_qs), Value(0)),
+        )
+        result = self._format_chart_result(date_sequence_queryset)
+        result["host_chart"]["kind"] = kind
+        result["job_chart"]["kind"] = kind
+        return result
+
     def get_chart_data(self) -> dict[str, Any]:
         """
         Returns chart data for jobs and hosts over a time range, grouped by kind (hour, day, month, year).
@@ -890,27 +942,7 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         if is_mssql(connections[JobData.objects.db]):
             return self._get_mssql_chart_data(start_date, end_date, kind)
 
-        job_chart_qs, host_chart_qs = self._prepare_chart_querysets(kind)
-
-        # Generate a time series from start_date to end_date using PostgreSQL's generate_series function.
-        # - start/stop: Define the date range boundaries
-        # - step: Interval between each point (e.g., "1 hours", "1 days", "1 months", "1 years")
-        # - span: Used for range fields, not DateTimeField terms; stop is inclusive
-        # - output_field: Ensures the series generates DateTimeField values
-        # The resulting queryset contains a 'term' column with each timestamp in the series.
-        date_sequence_queryset = generate_series(
-            start=start_date, stop=end_date, step=f"1 {kind}s", span=5, output_field=models.DateTimeField
-        ).annotate(
-            # For each time point in the series, fetch the count of job runs (or 0 if none)
-            runs=Coalesce(Subquery(job_chart_qs), Value(0)),
-            # For each time point in the series, fetch the sum of hosts (or 0 if none)
-            hosts=Coalesce(Subquery(host_chart_qs), Value(0)),
-        )
-
-        result = self._format_chart_result(date_sequence_queryset)
-        result["host_chart"]["kind"] = kind
-        result["job_chart"]["kind"] = kind
-        return result
+        return self._get_postgres_chart_data(start_date, end_date, kind)
 
     @staticmethod
     def _csv_safe(value: Any) -> Any:
