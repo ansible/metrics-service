@@ -97,7 +97,24 @@ Query parameters include date ranges, organization/project/template filters,
 and custom period validation via `validate_custom_period_dates`.
 
 Data sources: `JobData`, `JobHostSummary`, `JobLabel`, `SubscriptionCost`,
-`TemplateMetadata`.
+`TemplateMetadata` (+ the caller's `TemplateMetadataOverride`).
+
+Personal template time-estimate overrides are honored by the report cost/time
+math for the caller only. The aggregation is built with a single bounded SQL
+`LEFT OUTER JOIN` (`FilteredRelation`, no N+1) from each job's
+`template_metadata` to the caller's override keyed on the job's
+`organization_ansible_id`. Overrides fall back to the shared `TemplateMetadata`
+**field by field** (a null override estimate uses the shared value). Jobs with
+a NULL `organization_ansible_id` match no override (fail closed: shared
+estimates are reported), and an override never applies across users,
+organizations, or templates. Grouping stays **by template only**: manual time
+and manual costs sum the per-job effective manual estimates across all included
+jobs; the reported per-run manual estimate is the uniform effective value, or
+`null` when the included jobs disagree (no single estimate); the reported
+per-run creation estimate is the **MAX** effective creation estimate across the
+included jobs, charged once per template row (ignored when
+`include_template_creation_time_in_costs` is off). Callers without overrides
+(including global admins) see identical rows and totals as before.
 
 ### Filter option endpoints
 
@@ -125,6 +142,10 @@ does not affect the figures.
 ### Template metadata (`/template_metadata/`)
 
 Per job-template estimated run time used in cost calculations. Retrieve + update.
+With `?organization=<Controller org id>` the detail endpoints instead read/write
+a **per-user, per-organization override** (`TemplateMetadataOverride`); the
+shared row is never modified by scoped requests. Reports honor those overrides
+(see below).
 
 ## Operator Endpoints
 
@@ -156,6 +177,7 @@ counts, durations). No sensitive job payload data.
 | `FilterSet` | Saved filter UI state |
 | `SubscriptionCost` | ROI / cost configuration |
 | `TemplateMetadata` | Template duration estimates |
+| `TemplateMetadataOverride` | Per-user, per-org private duration estimates (scoped `?organization=` overrides) |
 | `DashboardTelemetry` | Collection run metrics |
 
 Full ER relationships: [data-models.md](data-models.md).

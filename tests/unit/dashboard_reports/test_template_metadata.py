@@ -3,21 +3,34 @@ Unit tests for TemplateMetadata viewset, serializer, and URL routing.
 DB interaction is mostly mocked; TestTemplateMetadataBulkUpdate uses the test DB.
 """
 
+import uuid
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from ansible_base.rbac import permission_registry
+from ansible_base.rbac.models import DABPermission, RoleDefinition
+from ansible_base.resource_registry.models import Resource
+from django.apps import apps as django_apps
+from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
 from django.urls import resolve
 from rest_framework import status
 from rest_framework.test import APIRequestFactory
 
+from apps.core.models import Organization
 from apps.dashboard_reports.models import (
     DEFAULT_TIME_TAKEN_TO_CREATE_AUTOMATION_MINUTES,
     DEFAULT_TIME_TAKEN_TO_MANUALLY_EXECUTE_MINUTES,
+    JobData,
     TemplateMetadata,
+    TemplateMetadataOverride,
 )
 from apps.dashboard_reports.serializers import TemplateMetadataDefaultsSerializer, TemplateMetadataSerializer
 from apps.dashboard_reports.viewsets.template_metadata import TemplateMetadataViewSet
+
+User = get_user_model()
 
 # =============================================================================
 # Helpers
@@ -437,3 +450,281 @@ class TestTemplateMetadataDefaults:
 
     def test_post_not_allowed(self, admin_client):
         assert admin_client.post(self.url, {}, format="json").status_code == 405
+
+
+# =============================================================================
+# Scoped (?organization=<Controller org id>) detail API
+# =============================================================================
+
+_CONTROLLER_ORG_ID = 777
+_OTHER_CONTROLLER_ORG_ID = 888
+PATCH_GET_DB_CONNECTION = "apps.dashboard_reports.viewsets.template_metadata.get_db_connection"
+PATCH_DETAILS = "apps.dashboard_reports.viewsets.template_metadata.fetch_organization_details_for_uuids"
+
+
+def _make_custom_role(codenames: list[str]) -> RoleDefinition:
+    content_type = permission_registry.content_type_model.objects.get_for_model(Organization)
+    role = RoleDefinition.objects.create(
+        name=f"TemplateMetadata Scoped {uuid.uuid4().hex[:12]}", managed=False, content_type=content_type
+    )
+    role.permissions.add(*DABPermission.objects.filter(content_type=content_type, codename__in=codenames))
+    return role
+
+
+def _org_ansible_id(org: Organization):
+    return Resource.objects.get(
+        content_type=ContentType.objects.get_for_model(Organization), object_id=str(org.pk)
+    ).ansible_id
+
+
+def _link_job(
+    shared: TemplateMetadata,
+    org_ansible_id,
+    controller_org_id: int = _CONTROLLER_ORG_ID,
+    job_id: int = 900001,
+    link_fk: bool = True,
+) -> JobData:
+    return JobData.objects.create(
+        job_id=job_id,
+        template_name=shared.template_name,
+        template_id=shared.template_id,
+        template_metadata=shared if link_fk else None,
+        elapsed=Decimal("1.0"),
+        organization_id=controller_org_id,
+        organization_ansible_id=org_ansible_id,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestTemplateMetadataScoped:
+    """Scoped detail endpoints: DAB org authorization + job linkage, per-user overrides, shared row untouched."""
+
+    @pytest.fixture(autouse=True)
+    def managed_roles(self, db):
+        permission_registry.create_managed_roles(django_apps)
+
+    @pytest.fixture
+    def org(self, db):
+        return Organization.objects.create(name="Scoped Org")
+
+    @pytest.fixture
+    def shared(self, db):
+        return TemplateMetadata.objects.create(
+            template_id=4242,
+            template_name="Scoped Template",
+            time_taken_manually_execute_minutes=30,
+            time_taken_create_automation_minutes=60,
+        )
+
+    def _user_with_role(self, org, codenames, username):
+        user = User.objects.create_user(username=username, email=f"{username}@example.com", password="pw")
+        role = _make_custom_role(codenames)
+        role.give_permission(user, org)
+        return user
+
+    def _detail_url(self, shared, org_id: int = _CONTROLLER_ORG_ID):
+        return f"/api/v1/dashboard_reports/template_metadata/{shared.pk}/?organization={org_id}"
+
+    def _scoped_patches(self, details):
+        return (
+            patch(PATCH_GET_DB_CONNECTION),
+            patch(PATCH_DETAILS, return_value=details),
+        )
+
+    def _details(self, org, controller_org_id: int = _CONTROLLER_ORG_ID):
+        return [(controller_org_id, org.name, _org_ansible_id(org))]
+
+    # ---- GET ----
+
+    def test_scoped_get_returns_shared_values_without_override(self, api_client, org, shared):
+        user = self._user_with_role(org, ["view_automation_dashboard"], "scoped-viewer-1")
+        _link_job(shared, _org_ansible_id(org))
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared))
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json() == {
+            "template_id": 4242,
+            "time_taken_manually_execute_minutes": 30,
+            "time_taken_create_automation_minutes": 60,
+        }
+
+    def test_scoped_get_applies_override_and_falls_back_for_nulls(self, api_client, org, shared):
+        user = self._user_with_role(org, ["view_automation_dashboard"], "scoped-viewer-2")
+        _link_job(shared, _org_ansible_id(org))
+        TemplateMetadataOverride.objects.create(
+            user=user,
+            organization_ansible_id=_org_ansible_id(org),
+            template_metadata=shared,
+            time_taken_manually_execute_minutes=15,
+            time_taken_create_automation_minutes=None,
+        )
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared))
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["time_taken_manually_execute_minutes"] == 15
+        # Null override field falls back to the shared value.
+        assert response.json()["time_taken_create_automation_minutes"] == 60
+
+    def test_scoped_get_forbidden_without_grant(self, api_client, org, shared):
+        user = User.objects.create_user(username="scoped-nobody", email="scoped-nobody@example.com", password="pw")
+        _link_job(shared, _org_ansible_id(org))
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches([])
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared))
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+
+    def test_scoped_get_forbidden_for_other_org(self, api_client, org, shared):
+        user = self._user_with_role(org, ["view_automation_dashboard"], "scoped-viewer-3")
+        _link_job(shared, _org_ansible_id(org))
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared, _OTHER_CONTROLLER_ORG_ID))
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+
+    def test_scoped_get_not_found_when_template_not_linked_to_org(self, api_client, org, shared):
+        user = self._user_with_role(org, ["view_automation_dashboard"], "scoped-viewer-4")
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared))
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_scoped_job_with_numeric_template_id_but_no_fk_does_not_witness(self, api_client, org, shared):
+        user = self._user_with_role(org, ["view_automation_dashboard"], "scoped-viewer-fk")
+        # Job carries the matching numeric template_id but no template_metadata FK: must not witness linkage.
+        _link_job(shared, _org_ansible_id(org), link_fk=False)
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared))
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_scoped_witness_must_match_the_resolved_uuid_not_merely_a_granted_one(self, api_client, org, shared):
+        other_org = Organization.objects.create(name="Scoped Org Other")
+        user = self._user_with_role(org, ["view_automation_dashboard"], "scoped-viewer-pair")
+        other_role = _make_custom_role(["view_automation_dashboard"])
+        other_role.give_permission(user, other_org)  # user is granted on both orgs
+        org_uuid = _org_ansible_id(org)
+        other_uuid = _org_ansible_id(other_org)
+        # Jobs at the requested Controller org id, but stamped with the *other* granted org's ansible_id:
+        # not a witness for this org, and not for the resolved pair either.
+        _link_job(shared, other_uuid, controller_org_id=_CONTROLLER_ORG_ID, job_id=900002)
+        api_client.force_authenticate(user)
+        details = [(_CONTROLLER_ORG_ID, org.name, org_uuid), (_OTHER_CONTROLLER_ORG_ID, other_org.name, other_uuid)]
+        p_conn, p_ids = self._scoped_patches(details)
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared))
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        # A witness job carrying the resolved pair authorizes the request.
+        _link_job(shared, org_uuid, controller_org_id=_CONTROLLER_ORG_ID, job_id=900003)
+        p_conn, p_ids = self._scoped_patches(details)
+        with p_conn, p_ids:
+            response = api_client.get(self._detail_url(shared))
+        assert response.status_code == status.HTTP_200_OK
+
+    # ---- Write ----
+
+    def test_scoped_put_writes_override_not_shared(self, api_client, org, shared):
+        user = self._user_with_role(org, ["change_automation_dashboard"], "scoped-editor-1")
+        _link_job(shared, _org_ansible_id(org))
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.put(
+                self._detail_url(shared),
+                {"time_taken_manually_execute_minutes": 100, "time_taken_create_automation_minutes": 200},
+                format="json",
+            )
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["time_taken_manually_execute_minutes"] == 100
+        shared.refresh_from_db()
+        assert shared.time_taken_manually_execute_minutes == 30
+        assert shared.time_taken_create_automation_minutes == 60
+        override = TemplateMetadataOverride.objects.get(user=user, organization_ansible_id=_org_ansible_id(org))
+        assert override.template_metadata == shared
+        assert override.time_taken_manually_execute_minutes == 100
+
+    def test_scoped_patch_null_clears_override_to_shared_fallback(self, api_client, org, shared):
+        user = self._user_with_role(org, ["change_automation_dashboard"], "scoped-editor-2")
+        _link_job(shared, _org_ansible_id(org))
+        TemplateMetadataOverride.objects.create(
+            user=user,
+            organization_ansible_id=_org_ansible_id(org),
+            template_metadata=shared,
+            time_taken_manually_execute_minutes=15,
+            time_taken_create_automation_minutes=45,
+        )
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.patch(
+                self._detail_url(shared), {"time_taken_manually_execute_minutes": None}, format="json"
+            )
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["time_taken_manually_execute_minutes"] == 30  # shared fallback
+        assert response.json()["time_taken_create_automation_minutes"] == 45  # untouched override
+        shared.refresh_from_db()
+        assert shared.time_taken_manually_execute_minutes == 30
+
+    def test_scoped_patch_requires_change_grant(self, api_client, org, shared):
+        user = self._user_with_role(org, ["view_automation_dashboard"], "scoped-viewer-5")
+        _link_job(shared, _org_ansible_id(org))
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.patch(
+                self._detail_url(shared), {"time_taken_manually_execute_minutes": 100}, format="json"
+            )
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert not TemplateMetadataOverride.objects.filter(user=user).exists()
+
+    def test_scoped_patch_not_found_when_template_not_linked(self, api_client, org, shared):
+        user = self._user_with_role(org, ["change_automation_dashboard"], "scoped-editor-3")
+        api_client.force_authenticate(user)
+        p_conn, p_ids = self._scoped_patches(self._details(org))
+        with p_conn, p_ids:
+            response = api_client.patch(
+                self._detail_url(shared), {"time_taken_manually_execute_minutes": 100}, format="json"
+            )
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert not TemplateMetadataOverride.objects.filter(user=user).exists()
+
+    # ---- Parameter validation / scope rejection ----
+
+    def test_scoped_malformed_organization_param_rejected(self, api_client, admin_user, shared):
+        api_client.force_authenticate(admin_user)
+        response = api_client.get(f"/api/v1/dashboard_reports/template_metadata/{shared.pk}/?organization=abc")
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_scoped_bulk_update_rejected(self, api_client, admin_user):
+        api_client.force_authenticate(admin_user)
+        response = api_client.patch(
+            f"/api/v1/dashboard_reports/template_metadata/?organization={_CONTROLLER_ORG_ID}",
+            {"time_taken_manually_execute_minutes": 30},
+            format="json",
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_scoped_bulk_update_rejected_for_org_user(self, api_client, org, shared):
+        user = self._user_with_role(org, ["change_automation_dashboard"], "scoped-editor-4")
+        api_client.force_authenticate(user)
+        response = api_client.patch(
+            f"/api/v1/dashboard_reports/template_metadata/?organization={_CONTROLLER_ORG_ID}",
+            {"time_taken_manually_execute_minutes": 30},
+            format="json",
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_scoped_defaults_rejected(self, api_client, admin_user):
+        api_client.force_authenticate(admin_user)
+        response = api_client.get(
+            f"/api/v1/dashboard_reports/template_metadata/defaults/?organization={_CONTROLLER_ORG_ID}"
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
