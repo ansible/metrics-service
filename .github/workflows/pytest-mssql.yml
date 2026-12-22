@@ -1,0 +1,110 @@
+name: "Pytest tests (Microsoft SQL Server)"
+
+on:
+  push:
+    branches: ["devel"]
+  pull_request:
+    branches: ["devel"]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest-mssql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      METRICS_SERVICE_MODE: test
+      METRICS_SERVICE_FEATURE__DASHBOARD_COLLECTION: "true"
+      METRICS_SERVICE_DATABASES__DEFAULT__ENGINE: ansible_base.backends.mssql
+      METRICS_SERVICE_DATABASES__DEFAULT__HOST: 127.0.0.1
+      METRICS_SERVICE_DATABASES__DEFAULT__NAME: metrics_service_ci
+      METRICS_SERVICE_DATABASES__DEFAULT__USER: metrics_ci_writer
+      METRICS_SERVICE_DATABASES__DEFAULT__OPTIONS__extra_params: TrustServerCertificate=yes
+      METRICS_SERVICE_DATABASES__AWX__ENGINE: ansible_base.backends.mssql
+      METRICS_SERVICE_DATABASES__AWX__HOST: 127.0.0.1
+      METRICS_SERVICE_DATABASES__AWX__NAME: metrics_controller_ci
+      METRICS_SERVICE_DATABASES__AWX__USER: metrics_ci_reader
+      METRICS_SERVICE_DATABASES__AWX__OPTIONS__extra_params: TrustServerCertificate=yes
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: pyproject.toml
+
+      - name: Install Microsoft ODBC Driver 18
+        run: |
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo tee /etc/apt/keyrings/microsoft.asc >/dev/null
+          . /etc/os-release
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/ubuntu/${VERSION_ID}/prod ${VERSION_CODENAME} main" \
+            | sudo tee /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18
+
+      - name: Start SQL Server and provision two test databases
+        timeout-minutes: 5
+        run: |
+          export MSSQL_SA_PASSWORD="Aa1!$(openssl rand -hex 16)"
+          export METRICS_CI_WRITER_PASSWORD="Aa1!$(openssl rand -hex 16)"
+          export METRICS_CI_READER_PASSWORD="Aa1!$(openssl rand -hex 16)"
+          echo "::add-mask::$MSSQL_SA_PASSWORD"
+          echo "::add-mask::$METRICS_CI_WRITER_PASSWORD"
+          echo "::add-mask::$METRICS_CI_READER_PASSWORD"
+
+          # Developer Edition on a disposable test runner, with a self-signed certificate.
+          docker run --detach --name metrics-service-mssql-ci --publish 127.0.0.1::1433 \
+            --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD mcr.microsoft.com/mssql/server:2025-latest
+          ready=false
+          for _ in {1..30}; do
+            if docker exec metrics-service-mssql-ci sh -c '
+              SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b -l 3 -Q "SELECT 1"
+            ' >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' metrics-service-mssql-ci)" != true ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then
+            echo "::error::SQL Server did not become ready"
+            docker logs metrics-service-mssql-ci
+            exit 1
+          fi
+          docker exec -i --env METRICS_CI_WRITER_PASSWORD --env METRICS_CI_READER_PASSWORD \
+            metrics-service-mssql-ci sh -c '
+              SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b -i /dev/stdin
+            ' < tests/integration/mssql_service_fixture.sql
+
+          port=$(docker port metrics-service-mssql-ci 1433/tcp | cut -d: -f2)
+          {
+            echo "METRICS_SERVICE_DATABASES__DEFAULT__PORT=$port"
+            echo "METRICS_SERVICE_DATABASES__AWX__PORT=$port"
+            echo "METRICS_SERVICE_DATABASES__DEFAULT__PASSWORD=$METRICS_CI_WRITER_PASSWORD"
+            echo "METRICS_SERVICE_DATABASES__AWX__PASSWORD=$METRICS_CI_READER_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Migrate Metrics and initialize Service Broker
+        run: |
+          uv run --frozen --extra mssql python manage.py migrate --noinput
+          uv run --frozen --extra mssql python manage.py setup_service_broker
+
+      - name: Run live Metrics service tests
+        run: uv run --frozen --extra mssql pytest -v tests/integration/mssql_service_smoke.py
+
+      - name: Remove SQL Server container
+        if: always()
+        run: docker rm --force metrics-service-mssql-ci 2>/dev/null || true
