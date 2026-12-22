@@ -218,7 +218,7 @@ def send_to_segment(user_id: str, event_name: str, segment_data: dict, segment_m
             return create_task_result("unavailable", error="SEGMENT_WRITE_KEY not configured in settings")
 
         # Calculate data size for logging
-        data_size = json_size_bytes(segment_data)
+        data_size = json_size_bytes(segment_data, normalized=True)
 
         log_task_execution(
             "segment_send",
