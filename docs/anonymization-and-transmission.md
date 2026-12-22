@@ -173,7 +173,8 @@ stateDiagram-v2
     sending --> unavailable: Segment unavailable
     retry --> sending: retry attempt
     retry --> failed: max_retries exceeded
-    unavailable --> [*]: no retry
+    unavailable --> [*]: no automatic retry
+    unavailable --> sending: targeted re-send (payload_id)
     sent --> [*]
     failed --> [*]
 ```
@@ -185,7 +186,7 @@ stateDiagram-v2
 | `sent` | Successfully transmitted |
 | `retry` | Failed but `retry_count < max_retries` |
 | `failed` | Max retries exhausted |
-| `unavailable` | Segment library unavailable — not retried |
+| `unavailable` | Segment unavailable — not retried automatically; re-send via targeted `payload_id` |
 
 `DailyMetricsSummary` mirrors terminal success as `sent`.
 
@@ -194,6 +195,7 @@ stateDiagram-v2
 - Payload-level: `retry_count` / `max_retries` (default 3 on payload)
 - Task-level: `send_anonymized_to_segment` one-shot tasks use `SEGMENT_MAX_ATTEMPTS` (7)
 - Stale recovery: payloads stuck in `sending` beyond threshold are retried
+- Automatic batch sends skip `unavailable` payloads (no retry, `retry_count` unchanged); operators may re-send a specific `unavailable` payload after recovery via `send_anonymized_to_segment(payload_id=...)`
 
 Broker-level dispatcherd retries are separate from application retries — see
 [task-state-machine.md](task-state-machine.md).

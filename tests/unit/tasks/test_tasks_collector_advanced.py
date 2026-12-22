@@ -291,6 +291,30 @@ class TestSegmentSendingTask(TestCase):
         assert payload.status == "unavailable"
         assert "segment_not_available" in payload.error_message
 
+    @patch("apps.tasks.collectors.send_anonymized_to_segment.send_to_segment")
+    def test_unavailable_payload_is_not_retried_automatically(self, mock_send_to_segment):
+        """Unavailable is terminal: a later task run must not re-select or re-send it."""
+        from apps.tasks.models import AnonymizedMetricsPayload, DailyMetricsSummary
+
+        summary = DailyMetricsSummary.objects.create(
+            summary_date=date(2024, 1, 27), aggregated_metrics={}, config_data={}, status="anonymized"
+        )
+        payload = AnonymizedMetricsPayload.objects.create(
+            summary_date=date(2024, 1, 27),
+            anonymized_data={},
+            status="unavailable",
+            daily_summary=summary,
+            error_message="Service unavailable: segment_not_available",
+        )
+
+        result = send_anonymized_to_segment()
+
+        assert result["total_processed"] == 0
+        mock_send_to_segment.assert_not_called()
+        payload.refresh_from_db()
+        assert payload.status == "unavailable"
+        assert payload.retry_count == 0
+
 
 @pytest.mark.unit
 @pytest.mark.django_db

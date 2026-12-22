@@ -44,7 +44,7 @@ def _get_payloads_to_send(payload_id: int | None, max_payloads: int, stale_thres
         ).select_related("daily_summary")
     return (
         AnonymizedMetricsPayload.objects.filter(
-            Q(status__in=["pending", "retry", "unavailable"]) | Q(status="sending", modified__lt=stale_threshold)
+            Q(status__in=["pending", "retry"]) | Q(status="sending", modified__lt=stale_threshold)
         )
         .select_related("daily_summary")
         .order_by("created")[:max_payloads]
