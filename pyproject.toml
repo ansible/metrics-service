@@ -29,7 +29,7 @@ dependencies = [
     "djangorestframework>=3.18.2",
     # >=2025.12.12 accepts both PyPI releases and the git override (2025.12.16.0.dev4 in uv.lock).
     # Use `uv sync` so [tool.uv.sources] applies; plain `pip install .` will use latest from PyPI.
-    "django-ansible-base[rest_filters,jwt_consumer,resource_registry,rbac,feature_flags,api_documentation]>=2026.11.3",
+    "django-ansible-base[rest_filters,jwt_consumer,resource_registry,rbac,feature_flags,api_documentation,observability]>=2026.11.3",
     "django-extensions>=3.2",
     "django-generate-series>=2026.2.1", # Required for generating time series data for dashboard report charts
     "django-prometheus>=2.5.0",
@@ -323,4 +323,4 @@ with open('.copier-answers.yml') as f:
 
 [tool.uv.sources]
 # Use resolved commit (not branch "devel") so uv pip compile sees a single ref and does not conflict with requirements-pinned.txt. After uv lock, update this to match the commit in uv.lock for django-ansible-base.
-django-ansible-base = { git = "https://github.com/ansible/django-ansible-base", rev = "df413ee07d41b209a75a2404261f4fe679a4e2e7" } # includes SQL Server support
+django-ansible-base = { git = "https://github.com/ansible/django-ansible-base", rev = "541a189245991ee4d90e179208da183d8ab2be7c" } # includes SQL Server support and OpenTelemetry logging fix
