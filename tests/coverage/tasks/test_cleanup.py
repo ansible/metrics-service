@@ -426,3 +426,211 @@ def test_cleanup_activitystream_dry_run_zero_entries():
 
     assert result["status"] == "success"
     assert result["found"] == 0
+
+
+# ---------------------------------------------------------------------------
+# cleanup_metrics_data retention validation (regression: no partial deletes)
+# ---------------------------------------------------------------------------
+RETENTION_SETTINGS = (
+    "hourly_retention_days",
+    "daily_retention_days",
+    "payload_retention_days",
+    "analytics_retention_days",
+)
+_RETENTION_POLICY_KEYS = {
+    "hourly_retention_days": "hourly_days",
+    "daily_retention_days": "daily_days",
+    "payload_retention_days": "payload_days",
+    "analytics_retention_days": "analytics_days",
+}
+
+
+def _create_old_rows():
+    """Create one old (deletable) row per table cleanup touches; return [(model, pk)]."""
+    from apps.analytics.models import AnalyticsPayload, APIUsageCounter
+    from apps.tasks.models import AnonymizedMetricsPayload, DailyMetricsSummary, HourlyMetricsCollection
+
+    now = timezone.now()
+    rows = [
+        HourlyMetricsCollection.objects.create(
+            collector_type="unified_jobs",
+            collection_timestamp=now.replace(minute=0, second=0, microsecond=0) - timedelta(days=30),
+            raw_data={},
+            status="collected",
+        ),
+        DailyMetricsSummary.objects.create(summary_date=now.date() - timedelta(days=35)),
+        AnonymizedMetricsPayload.objects.create(
+            summary_date=now.date() - timedelta(days=10),
+            anonymized_data={"data": "old"},
+            status="sent",
+            sent_at=now - timedelta(days=10),
+        ),
+    ]
+    old_unsent = AnonymizedMetricsPayload.objects.create(
+        summary_date=now.date() - timedelta(days=40),
+        anonymized_data={"data": "old-unsent"},
+        status="failed",
+    )
+    AnonymizedMetricsPayload.objects.filter(pk=old_unsent.pk).update(created=now - timedelta(days=40))
+    rows.append(old_unsent)
+    old_analytics = AnalyticsPayload.objects.create(
+        collector="controller.config", started_at=now, finished_at=now, payload={}
+    )
+    AnalyticsPayload.objects.filter(pk=old_analytics.pk).update(created=now - timedelta(days=400))
+    rows.append(old_analytics)
+    rows.append(
+        APIUsageCounter.objects.create(
+            usage_date=now.date() - timedelta(days=400),
+            endpoint_name="analytics:v1:root",
+            status_class=2,
+            request_count=5,
+        )
+    )
+    return [(type(row), row.pk) for row in rows]
+
+
+def _assert_all_present(rows):
+    for model, pk in rows:
+        assert model.objects.filter(pk=pk).exists(), f"{model.__name__} pk={pk} was deleted"
+
+
+def _valid_kwargs(overrides):
+    kwargs = {"analytics_retention_days": 90}
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _run_without_deletes(kwargs):
+    """Run cleanup_metrics_data with _delete_old_rows wrapped in a spy."""
+    import importlib
+
+    # The package re-exports the cleanup_metrics_data function, so import the module explicitly.
+    cleanup_module = importlib.import_module("apps.tasks.cleanup.cleanup_metrics_data")
+
+    with patch.object(cleanup_module, "_delete_old_rows", wraps=cleanup_module._delete_old_rows) as mock_delete:
+        result = cleanup_module.cleanup_metrics_data(**kwargs)
+    return result, mock_delete
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retention_kwarg", RETENTION_SETTINGS)
+@pytest.mark.parametrize("bad_value", [True, False, 1.5, float("nan"), float("inf"), "seven", "7.5", 0, -1])
+def test_cleanup_metrics_data_rejects_bad_retention_values(retention_kwarg, bad_value):
+    """Bools, non-integer floats, non-numeric strings and non-positive ints are rejected, never truncated."""
+    from apps.tasks.cleanup.cleanup_metrics_data import cleanup_metrics_data
+
+    result = cleanup_metrics_data(**_valid_kwargs({retention_kwarg: bad_value}))
+
+    assert result["status"] == "error"
+    assert retention_kwarg in result["error"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retention_kwarg", ["hourly_retention_days", "daily_retention_days", "payload_retention_days"])
+def test_cleanup_metrics_data_explicit_none_rejected(retention_kwarg):
+    """None is malformed for every setting except analytics_retention_days (documented Controller override)."""
+    from apps.tasks.cleanup.cleanup_metrics_data import cleanup_metrics_data
+
+    result = cleanup_metrics_data(**_valid_kwargs({retention_kwarg: None}))
+
+    assert result["status"] == "error"
+    assert retention_kwarg in result["error"]
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+@pytest.mark.parametrize("retention_kwarg", RETENTION_SETTINGS)
+def test_cleanup_metrics_data_invalid_retention_deletes_nothing(retention_kwarg):
+    old_rows = _create_old_rows()
+
+    result, mock_delete = _run_without_deletes(_valid_kwargs({retention_kwarg: "seven"}))
+
+    assert result["status"] == "error"
+    assert retention_kwarg in result["error"]
+    mock_delete.assert_not_called()
+    _assert_all_present(old_rows)
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "retention_kwarg,giant_value",
+    [
+        *((setting, 10**18) for setting in RETENTION_SETTINGS),
+        ("daily_retention_days", 800_000),
+        # Digit strings past sys.get_int_max_str_digits(): int() raises ValueError.
+        *((setting, "9" * 5000) for setting in RETENTION_SETTINGS),
+        # Under the digit limit but too large for any date/timedelta.
+        ("daily_retention_days", "8" * 4000),
+    ],
+)
+def test_cleanup_metrics_data_giant_retention_deletes_nothing(retention_kwarg, giant_value):
+    """Values too large for int() or date arithmetic must error before any table is touched.
+
+    10**18 overflows the timedelta constructor; 800_000 fits in a timedelta but underflows the date
+    ordinal; long digit strings exceed the int() digit limit (or the datetime range).
+    """
+    old_rows = _create_old_rows()
+
+    result, mock_delete = _run_without_deletes(_valid_kwargs({retention_kwarg: giant_value}))
+
+    assert result["status"] == "error"
+    assert retention_kwarg in result["error"]
+    mock_delete.assert_not_called()
+    _assert_all_present(old_rows)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retention_kwarg", RETENTION_SETTINGS)
+def test_cleanup_metrics_data_huge_digit_string_error_does_not_echo_input(retention_kwarg):
+    """The named error for an enormous digit string must not echo the input back."""
+    from apps.tasks.cleanup.cleanup_metrics_data import cleanup_metrics_data
+
+    huge = "9" * 5000
+    result = cleanup_metrics_data(**_valid_kwargs({retention_kwarg: huge}))
+
+    assert result["status"] == "error"
+    assert retention_kwarg in result["error"]
+    assert huge not in result["error"]
+    assert len(result["error"]) < 200
+
+
+@pytest.mark.unit
+def test_cleanup_metrics_data_under_limit_digit_string_error_does_not_echo_input():
+    """Convertible-but-astronomical digit strings error without echoing the input either."""
+    from apps.tasks.cleanup.cleanup_metrics_data import cleanup_metrics_data
+
+    huge = "8" * 4000
+    result = cleanup_metrics_data(**_valid_kwargs({"daily_retention_days": huge}))
+
+    assert result["status"] == "error"
+    assert "daily_retention_days" in result["error"]
+    assert huge not in result["error"]
+    assert len(result["error"]) < 200
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+@pytest.mark.parametrize("retention_kwarg", RETENTION_SETTINGS)
+@pytest.mark.parametrize("good_value", ["7", 7.0, 7])
+def test_cleanup_metrics_data_accepts_positive_integer_values(retention_kwarg, good_value):
+    """Positive integer strings and integral floats are retained, not truncated or rejected."""
+    from apps.tasks.cleanup.cleanup_metrics_data import cleanup_metrics_data
+
+    result = cleanup_metrics_data(dry_run=True, **_valid_kwargs({retention_kwarg: good_value}))
+
+    assert result["status"] == "success"
+    assert result["retention_policies"][_RETENTION_POLICY_KEYS[retention_kwarg]] == 7
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+def test_cleanup_metrics_data_analytics_none_uses_controller_retention():
+    """Documented override: analytics_retention_days=None defers to the Controller schedule."""
+    from apps.tasks.cleanup.cleanup_metrics_data import cleanup_metrics_data
+
+    with patch("apps.tasks.cleanup.cleanup_metrics_data.get_controller_retention_days", return_value=30):
+        result = cleanup_metrics_data(analytics_retention_days=None, dry_run=True)
+
+    assert result["status"] == "success"
+    assert result["retention_policies"]["analytics_days"] == 30
