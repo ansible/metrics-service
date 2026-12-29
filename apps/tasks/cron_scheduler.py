@@ -11,6 +11,7 @@ from collections.abc import Callable
 from datetime import timedelta
 
 from ansible_base.lib.mssql.vendor import is_mssql
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -74,7 +75,8 @@ class UnifiedTaskScheduler:
 
     def __init__(self, check_interval: int = 30):
         """Initialize the task scheduler."""
-        self.scheduler = BackgroundScheduler()
+        self._executor = ThreadPoolExecutor()
+        self.scheduler = BackgroundScheduler(executors={"default": self._executor})
         self.running = False
         self.is_leader: Callable[[], bool] = lambda: True
         self._lock = threading.Lock()
@@ -172,7 +174,10 @@ class UnifiedTaskScheduler:
                 return
 
             try:
-                self.scheduler.shutdown()
+                # APScheduler holds its job-store lock during shutdown. Callbacks
+                # may need that lock to remove jobs, so join them only afterwards.
+                self.scheduler.shutdown(wait=False)
+                self._executor.shutdown(wait=True)
                 self.running = False
                 self._db_task_jobs.clear()
                 logger.info("Task scheduler stopped")
@@ -514,6 +519,9 @@ class UnifiedTaskScheduler:
 
             # The session can disappear between heartbeats while a job is queued.
             if not self.is_leader():
+                # DateTrigger has already fired. Let the next sync rediscover it.
+                if not task.cron_expression:
+                    self._db_task_jobs.pop(task_id, None)
                 return
 
             # Handle recurring tasks by creating a new execution record

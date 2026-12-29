@@ -77,6 +77,17 @@ def _run_as_leader(cursor: CursorWrapper) -> None:
         stop_scheduler()
 
 
+def _release_lock(cursor: CursorWrapper) -> None:
+    # A dead session must not replace a pending KeyboardInterrupt with a retry.
+    try:
+        if is_mssql(cursor.db):
+            cursor.execute("EXEC sys.sp_releaseapplock @Resource=%s, @LockOwner='Session'", [_RESOURCE])
+        else:
+            cursor.execute("SELECT pg_advisory_unlock(%s, %s)", _LOCK)
+    except Error:
+        logger.warning("Could not release scheduler lock; closing session", exc_info=True)
+
+
 def run_election() -> None:
     """Wait for leadership, run APScheduler until ownership is lost, then rejoin."""
     while True:
@@ -91,10 +102,7 @@ def run_election() -> None:
                         _run_as_leader(cursor)
                     finally:
                         # Explicit release before returning a session to a pool.
-                        if is_mssql(session):
-                            cursor.execute("EXEC sys.sp_releaseapplock @Resource=%s, @LockOwner='Session'", [_RESOURCE])
-                        else:
-                            cursor.execute("SELECT pg_advisory_unlock(%s, %s)", _LOCK)
+                        _release_lock(cursor)
         except Error:
             logger.exception("Scheduler election connection failed; retrying")
         sleep(RETRY_SECONDS)

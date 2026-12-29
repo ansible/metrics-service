@@ -1,5 +1,6 @@
 """Scheduler election and callback ownership checks."""
 
+from threading import Event
 from unittest.mock import MagicMock, Mock, patch
 
 import psycopg
@@ -11,17 +12,21 @@ from apps.tasks import cron_scheduler, scheduler_leader
 
 
 @pytest.mark.unit
-def test_no_dispatch_or_reconciliation_after_lock_loss():
+@pytest.mark.parametrize("cron", ["* * * * *", None])
+def test_no_dispatch_or_reconciliation_after_lock_loss(cron):
     scheduler = cron_scheduler.UnifiedTaskScheduler()
     scheduler.is_leader = Mock(return_value=False)
+    scheduler._db_task_jobs[1] = "job"
     with (
+        patch.object(cron_scheduler, "close_old_connections"),
         patch.object(scheduler, "_fail_stuck_tasks") as reconcile,
         patch.object(scheduler, "_retry_failed_tasks") as retry,
         patch.object(scheduler, "_check_db_readiness_and_log", return_value=False),
         patch("apps.tasks.models.Task.objects") as tasks,
         patch("apps.tasks.tasks_system.submit_task_to_dispatcher") as submit,
     ):
-        tasks.get.return_value.cron_expression = "* * * * *"
+        tasks.get.return_value.cron_expression = cron
+        tasks.get.return_value.status = "pending"
         tasks.get.return_value.task_data = {}
         scheduler._periodic_database_sync()
         scheduler._execute_database_task(1)
@@ -29,6 +34,57 @@ def test_no_dispatch_or_reconciliation_after_lock_loss():
     retry.assert_not_called()
     tasks.create.assert_not_called()
     submit.assert_not_called()
+    assert (1 in scheduler._db_task_jobs) == bool(cron)
+
+
+@pytest.mark.unit
+def test_stop_drains_callback_after_scheduler_releases_job_store():
+    scheduler = cron_scheduler.UnifiedTaskScheduler()
+    started = Event()
+    finished = Event()
+    shutdown = Event()
+    stop_scheduling = scheduler.scheduler.shutdown
+
+    def stop_jobs(wait=True):
+        stop_scheduling(wait=wait)
+        shutdown.set()
+
+    def callback():
+        started.set()
+        if shutdown.wait(timeout=5):
+            scheduler._remove_database_task(1)
+            finished.set()
+
+    with patch.object(scheduler, "_sync_database_tasks"):
+        scheduler.start()
+    scheduler._db_task_jobs[1] = "one-time"
+    scheduler.scheduler.add_job(callback, id="one-time")
+    try:
+        assert started.wait(timeout=5)
+        # Wait for APScheduler to finish removing the fired DateTrigger before
+        # shutdown changes how it looks up jobs. The callback is still blocked.
+        assert scheduler.scheduler.get_job("one-time") is None
+    finally:
+        with patch.object(scheduler.scheduler, "shutdown", side_effect=stop_jobs):
+            scheduler.stop()
+    assert finished.is_set()
+
+
+@pytest.mark.unit
+def test_unlock_failure_preserves_interrupt():
+    session = MagicMock(vendor="postgresql")
+    cursor = session.cursor.return_value.__enter__.return_value
+    cursor.db = session
+    cursor.execute.side_effect = [None, OperationalError("session lost")]
+    cursor.fetchone.return_value = (True,)
+    with (
+        patch.object(connection, "copy", return_value=session),
+        patch.object(scheduler_leader, "_run_as_leader", side_effect=KeyboardInterrupt),
+        patch.object(scheduler_leader, "sleep", side_effect=AssertionError("unexpected retry")),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        scheduler_leader.run_election()
+    session.close.assert_called_once()
 
 
 @pytest.mark.unit
