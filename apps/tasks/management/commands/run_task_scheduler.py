@@ -8,7 +8,9 @@ import logging
 import sys
 import time
 
+from ansible_base.lib.mssql.vendor import is_mssql
 from django.core.management.base import BaseCommand
+from django.db import connection
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,15 @@ class Command(BaseCommand):
             # Configure logging
             log_level = getattr(logging, options["log_level"])
             logging.basicConfig(level=log_level)
+
+            if connection.vendor == "postgresql" or is_mssql(connection):
+                from apps.tasks.scheduler_leader import run_election
+
+                try:
+                    run_election()
+                except KeyboardInterrupt:
+                    self.stdout.write(self.style.SUCCESS("Task scheduler stopped"))
+                return
 
             self.stdout.write(
                 self.style.SUCCESS(f"Starting task scheduler (check interval: {options['check_interval']}s)")

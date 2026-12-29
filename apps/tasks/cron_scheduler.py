@@ -7,6 +7,7 @@ and database tasks without database polling, using APScheduler for optimal perfo
 
 import logging
 import threading
+from collections.abc import Callable
 from datetime import timedelta
 
 from ansible_base.lib.mssql.vendor import is_mssql
@@ -75,6 +76,7 @@ class UnifiedTaskScheduler:
         """Initialize the task scheduler."""
         self.scheduler = BackgroundScheduler()
         self.running = False
+        self.is_leader: Callable[[], bool] = lambda: True
         self._lock = threading.Lock()
         self.check_interval = check_interval
 
@@ -270,6 +272,8 @@ class UnifiedTaskScheduler:
     def _periodic_database_sync(self):
         """Periodically check for new database tasks and add them to the scheduler."""
         close_old_connections()
+        if not self.is_leader():
+            return
 
         # Always check for stuck tasks, regardless of AWX DB readiness.
         # Stuck task timeout reconciliation should not be paused during controller startup.
@@ -506,6 +510,10 @@ class UnifiedTaskScheduler:
                 logger.debug(f"Skipping task '{task.name}': feature flag '{feature_flag}' is disabled")
                 if not task.cron_expression:
                     self._remove_database_task(task_id)
+                return
+
+            # The session can disappear between heartbeats while a job is queued.
+            if not self.is_leader():
                 return
 
             # Handle recurring tasks by creating a new execution record
