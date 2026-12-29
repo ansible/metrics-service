@@ -8854,6 +8854,46 @@
                     },
                     {
                         "in": "query",
+                        "name": "next_run_at",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (exact match)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gte)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lte)"
+                    },
+                    {
+                        "in": "query",
                         "name": "order",
                         "schema": {
                             "type": "string"
@@ -10569,6 +10609,46 @@
                     },
                     {
                         "in": "query",
+                        "name": "next_run_at",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (exact match)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gte)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lte)"
+                    },
+                    {
+                        "in": "query",
                         "name": "order",
                         "schema": {
                             "type": "string"
@@ -11108,6 +11188,46 @@
                     },
                     {
                         "in": "query",
+                        "name": "next_run_at",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (exact match)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gte)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lte)"
+                    },
+                    {
+                        "in": "query",
                         "name": "order",
                         "schema": {
                             "type": "string"
@@ -11644,6 +11764,46 @@
                             "type": "string"
                         },
                         "description": "Filter by name (case-insensitive partial match)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (exact match)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__gte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (gte)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lt",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lt)"
+                    },
+                    {
+                        "in": "query",
+                        "name": "next_run_at__lte",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "Filter by next_run_at (lte)"
                     },
                     {
                         "in": "query",
