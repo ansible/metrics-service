@@ -18,7 +18,7 @@ A modern Django-based service built for the Ansible Automation Platform (AAP) ec
 
 Architecture documentation lives in [`docs/README.md`](docs/README.md), with
 per-domain guides for [core/RBAC](docs/core-rbac.md), the
-[task system](docs/task-system.md), [APScheduler](docs/apscheduler.md),
+[task system](docs/task-system.md), [dispatcherd scheduling](docs/dispatcherd-scheduling.md),
 [collectors](docs/collectors.md), [dynamic settings](docs/dynamic-settings.md),
 [anonymization](docs/anonymization-and-transmission.md), [dashboard sync](docs/dashboard-sync.md),
 [dashboard API](docs/dashboard-reports-api.md), and [data models](docs/data-models.md).
@@ -70,7 +70,7 @@ python manage.py metrics_service init-service-id
 python manage.py metrics_service init-system-tasks
 python manage.py createsuperuser
 
-# Start complete service (Django + dispatcher + scheduler)
+# Start complete service (Django + dispatcherd)
 python manage.py metrics_service run
 ```
 
@@ -141,7 +141,7 @@ The service includes an automated background task system with intelligent routin
 ### Unified Service Management
 
 ```bash
-# Start complete service (init*, then Django + dispatcher + scheduler)
+# Start complete service (Django + dispatcherd, after init)
 python manage.py metrics_service run
 
 # Start with custom configuration
@@ -149,17 +149,16 @@ python manage.py metrics_service run --workers 4
 
 # Individual components
 python manage.py runserver 0.0.0.0:8000  # web
-python manage.py run_dispatcherd --workers 2  # worker
-python manage.py run_task_scheduler  # scheduler
+python manage.py run_dispatcherd --workers 2  # scheduling and execution
 ```
 
 ### Automatic Task Routing
 
 Tasks are automatically routed based on their properties:
 
-- **Immediate tasks** → Direct to dispatcherd
-- **Scheduled tasks** → APScheduler with DateTrigger
-- **Recurring tasks** → APScheduler with CronTrigger
+- **Immediate tasks** → next dispatcherd scan
+- **Scheduled tasks** → first scan at or after `scheduled_time`
+- **Recurring tasks** → atomic advancement of the template and creation of a pending execution
 
 No manual intervention required - create a task and it's automatically processed!
 
@@ -417,8 +416,8 @@ Use the exact lowercase option suffixes shown above; uppercase names such as
 `OPTIONS__SSLCERT` are rejected because psycopg/libpq parameter names are
 case-sensitive. In `settings.local.py`, omit the `METRICS_SERVICE_` prefix.
 
-Mount certificates and keys at those paths in every init, web, dispatcher, and
-scheduler container. The runtime user must be able to read them; private keys
+Mount certificates and keys at those paths in every init, web and dispatcher
+container. The runtime user must be able to read them; private keys
 must meet [libpq's file permission requirements](https://www.postgresql.org/docs/current/libpq-ssl.html).
 The server must also be configured to accept the corresponding client
 certificates and database users. Startup validation checks configuration values;

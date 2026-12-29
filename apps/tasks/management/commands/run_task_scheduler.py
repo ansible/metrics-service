@@ -1,12 +1,6 @@
-"""
-Django management command to run the task scheduler.
-
-This command starts the task scheduler to handle cron-based recurring tasks.
-"""
+"""Compatibility command for a single manual dispatcherd scheduling tick."""
 
 import logging
-import sys
-import time
 
 from django.core.management.base import BaseCommand
 
@@ -14,62 +8,18 @@ logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
-    """Management command to run the task scheduler."""
+    """Run the same scheduling scan as the dispatcherd producer, once."""
 
-    help = "Run the task scheduler for cron-based recurring tasks"
+    help = "Run one scheduling scan and exit. For continuous scheduling use run_dispatcherd."
 
-    def add_arguments(self, parser):
-        """Add command line arguments."""
-        parser.add_argument(
-            "--log-level",
-            choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-            default="INFO",
-            help="Log level (default: INFO)",
-        )
-        parser.add_argument(
-            "--check-interval",
-            type=int,
-            default=60,
-            help="Check interval in seconds (default: 60)",
-        )
+    def add_arguments(self, parser) -> None:
+        """Accept legacy scheduler arguments for old launch scripts."""
+        parser.add_argument("--log-level", default="INFO")
+        parser.add_argument("--check-interval", type=int, help="Deprecated and ignored")
 
-    def handle(self, *args, **options):
-        """Handle the command execution."""
-        try:
-            # Configure logging
-            log_level = getattr(logging, options["log_level"])
-            logging.basicConfig(level=log_level)
+    def handle(self, *args, **options) -> None:
+        """Run one scan without starting a scheduler process."""
+        from apps.tasks.tasks_system import process_due_tasks
 
-            self.stdout.write(
-                self.style.SUCCESS(f"Starting task scheduler (check interval: {options['check_interval']}s)")
-            )
-
-            # Import scheduler after Django setup
-            from apps.tasks.cron_scheduler import get_scheduler, start_scheduler
-
-            # Start the scheduler
-            start_scheduler()
-            scheduler = get_scheduler()
-
-            self.stdout.write(self.style.SUCCESS("Task scheduler started successfully"))
-
-            # Keep the scheduler running
-            try:
-                while True:
-                    time.sleep(options["check_interval"])
-                    if not scheduler.running:
-                        self.stdout.write(self.style.ERROR("Scheduler stopped unexpectedly"))
-                        break
-            except KeyboardInterrupt:
-                self.stdout.write(self.style.WARNING("Received interrupt signal, stopping scheduler..."))
-                from apps.tasks.cron_scheduler import stop_scheduler
-
-                stop_scheduler()
-                self.stdout.write(self.style.SUCCESS("Task scheduler stopped"))
-
-        except ImportError as e:
-            self.stdout.write(self.style.ERROR(f"Failed to import scheduler: {e}"))
-            sys.exit(1)
-        except Exception as e:
-            self.stdout.write(self.style.ERROR(f"Failed to start task scheduler: {e}"))
-            sys.exit(1)
+        logger.warning("run_task_scheduler is now one-shot; run_dispatcherd schedules tasks automatically")
+        process_due_tasks()

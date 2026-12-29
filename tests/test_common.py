@@ -29,24 +29,10 @@ class BaseTaskFunctionsTest(unittest.TestCase):
 class BaseTaskSchedulerTest(unittest.TestCase):
     """Base test case for TaskScheduler with common test methods."""
 
-    def test_task_scheduler_init(self):
-        """Test UnifiedTaskScheduler initialization."""
-        from apps.tasks.cron_scheduler import UnifiedTaskScheduler
+    def test_scheduler_interval(self):
+        from apps.tasks.cron_scheduler import get_scheduler
 
-        scheduler = UnifiedTaskScheduler(check_interval=30)
-        self.assertEqual(scheduler.check_interval, 30)
-        self.assertFalse(scheduler.running)
-
-    def test_task_scheduler_stop(self):
-        """Test UnifiedTaskScheduler stop method."""
-
-        from apps.tasks.cron_scheduler import UnifiedTaskScheduler
-
-        scheduler = UnifiedTaskScheduler()
-        scheduler.running = True
-        with patch.object(scheduler.scheduler, "shutdown"):
-            scheduler.stop()
-        self.assertFalse(scheduler.running)
+        self.assertEqual(get_scheduler().check_interval, 15)
 
 
 class BaseUtilitiesTest(unittest.TestCase):

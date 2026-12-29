@@ -49,16 +49,6 @@ def mock_lock_not_acquired():
 
 
 @pytest.fixture
-def mock_apscheduler():
-    """Mock BackgroundScheduler so no real threads are spawned."""
-    with patch("apps.tasks.cron_scheduler.BackgroundScheduler") as mock_cls:
-        mock_instance = MagicMock()
-        mock_instance.running = True
-        mock_cls.return_value = mock_instance
-        yield mock_instance
-
-
-@pytest.fixture
 @pytest.mark.django_db
 def task_with_cron(db, user):
     """Create a recurring (cron-driven) Task."""

@@ -93,6 +93,7 @@ def _claim_task(task_id):
             .filter(id=task_id)
             .update(
                 status="running",
+                next_run_at=None,
                 started_at=timezone.now(),
                 attempts=models.F("attempts") + 1,
             )
@@ -242,7 +243,16 @@ def execute_claimed(task, execution):
     return result
 
 
-# This is the sole dispatcherd entry point — all DB tasks are routed through it.
+@task(decorate=False)
+def process_due_tasks() -> None:
+    """Run one scheduler tick in a dispatcherd worker, including recovery."""
+    ensure_django_setup()
+    from .cron_scheduler import get_scheduler
+
+    get_scheduler().tick()
+
+
+# All DB task executions are routed through this entry point.
 @task(decorate=False)
 def execute_db_task(**kwargs) -> dict[str, Any]:
     """
@@ -382,7 +392,7 @@ def create_system_tasks() -> dict[str, Any]:
     # Get all task group definitions. Use get_all_tasks_for_init() (not get_all_enabled_tasks())
     # so that feature-flagged tasks (e.g. daily_anonymize, metrics collectors) are always
     # written to the DB with _feature_flag stored in task_data. The runtime check in
-    # cron_scheduler._execute_database_task() then gates execution without requiring re-init
+    # cron_scheduler._dispatch_due_tasks() then gates execution without requiring re-init
     # when the flag is toggled.
     task_groups = get_all_tasks_for_init()
 

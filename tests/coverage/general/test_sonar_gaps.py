@@ -553,7 +553,7 @@ def test_start_services_calls_popen():
     ):
         cmd._start_services(config)
 
-    assert mock_popen.call_count == 3
+    assert mock_popen.call_count == 2
 
 
 @pytest.mark.unit

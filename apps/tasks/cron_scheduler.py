@@ -1,21 +1,20 @@
-"""
-Task scheduler using APScheduler.
-
-This module provides a task scheduler that handles both task group definitions
-and database tasks without database polling, using APScheduler for optimal performance.
-"""
+"""Database scheduling and recovery driven by dispatcherd ticks."""
 
 import logging
-import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from ansible_base.lib.mssql.vendor import is_mssql
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.date import DateTrigger
+from croniter import croniter
 from django.conf import settings as django_settings
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
+from django.db.models import Q
 from django.utils import timezone
+
+from .dispatcherd_config import SCHEDULER_INTERVAL
+
+if TYPE_CHECKING:
+    from .models import Task
 
 logger = logging.getLogger(__name__)
 
@@ -64,23 +63,11 @@ def _inject_dispatch_timestamps(function_name: str, task_data: dict) -> dict:
 
 
 class UnifiedTaskScheduler:
-    """
-    Task scheduler using APScheduler.
+    """Worker-local caches only; scheduling state is stored in the database."""
 
-    This scheduler handles both task group definitions and database tasks
-    without database polling, providing optimal performance for all task types.
-    """
+    check_interval = SCHEDULER_INTERVAL
 
-    def __init__(self, check_interval: int = 30):
-        """Initialize the task scheduler."""
-        self.scheduler = BackgroundScheduler()
-        self.running = False
-        self._lock = threading.Lock()
-        self.check_interval = check_interval
-
-        # Database task tracking
-        self._db_task_jobs: dict[int, str] = {}  # task_id -> job_id mapping
-
+    def __init__(self) -> None:
         # DB readiness tracking for error escalation
         self._db_not_ready_since = None  # Timestamp when DB first became unready
         self._db_ready_grace_period = timedelta(minutes=10)  # Grace period before escalating to ERROR
@@ -112,12 +99,12 @@ class UnifiedTaskScheduler:
                     f"AWX database still not ready after {elapsed.total_seconds():.0f}s "
                     f"(grace period: {self._db_ready_grace_period.total_seconds():.0f}s). "
                     "This likely indicates controller migrations failed. "
-                    "Skipping task scheduling (will retry in 30s)"
+                    "Skipping task scheduling (will retry on the next tick)"
                 )
             else:
                 logger.warning(
                     f"AWX database not ready yet ({elapsed.total_seconds():.0f}s elapsed), "
-                    f"skipping task scheduling (will retry in 30s)"
+                    f"skipping task scheduling (will retry on the next tick)"
                 )
             return False
 
@@ -128,54 +115,6 @@ class UnifiedTaskScheduler:
             self._db_not_ready_since = None
 
         return True
-
-    def start(self):
-        """Start the cron scheduler."""
-        with self._lock:
-            if self.running:
-                logger.warning("Scheduler is already running")
-                return
-
-            try:
-                # Start the scheduler
-                self.scheduler.start()
-                self.running = True
-
-                # Load database tasks into scheduler
-                self._sync_database_tasks()
-
-                # Add periodic task to check for new database tasks
-                self.scheduler.add_job(
-                    func=self._periodic_database_sync,
-                    trigger="interval",
-                    seconds=self.check_interval,
-                    id="periodic_db_sync",
-                    name="Periodic Database Task Sync",
-                    replace_existing=True,
-                    max_instances=1,  # Prevent overlapping executions
-                )
-
-                logger.info("Task scheduler started")
-                logger.info(f"Loaded {len(self._db_task_jobs)} database tasks")
-                logger.info(f"Periodic database sync will run every {self.check_interval} seconds")
-
-            except Exception as e:
-                logger.exception(f"Failed to start cron scheduler: {str(e)}")
-                raise
-
-    def stop(self):
-        """Stop the cron scheduler."""
-        with self._lock:
-            if not self.running:
-                return
-
-            try:
-                self.scheduler.shutdown()
-                self.running = False
-                self._db_task_jobs.clear()
-                logger.info("Task scheduler stopped")
-            except Exception as e:
-                logger.exception(f"Error stopping cron scheduler: {str(e)}")
 
     def _task_feature_flag_enabled(self, task, feature_flags: dict[str, bool] | None = None) -> bool:
         """Return False if the task carries a feature flag that is currently disabled.
@@ -198,77 +137,85 @@ class UnifiedTaskScheduler:
             feature_flags[feature_flag] = enabled
         return enabled
 
-    def _sync_database_tasks(self):
-        """Synchronize database tasks with the scheduler."""
+    @property
+    def running(self) -> bool:
+        """Report whether any worker has completed a scan recently."""
+        from .models import SchedulerHeartbeat
+
+        cutoff = timezone.now() - timedelta(seconds=3 * self.check_interval)
+        return SchedulerHeartbeat.objects.filter(pk=1, last_tick__gte=cutoff).exists()
+
+    def tick(self) -> None:
+        """Run recovery and scheduling, then record progress for the status API."""
+        from .models import SchedulerHeartbeat
+
         try:
-            from .models import Task
+            if self._periodic_database_sync():
+                SchedulerHeartbeat.objects.update_or_create(pk=1, defaults={"last_tick": timezone.now()})
+        finally:
+            close_old_connections()
 
-            # Get all pending database tasks that are scheduled or recurring
-            scheduled_tasks = Task.scheduled_tasks()
-            recurring_tasks = Task.recurring_tasks()
+    def _advance_template(self, template: "Task", now: datetime, flags: dict[str, bool]) -> None:
+        """Advance a due template and create its pending child in the same transaction."""
+        from .models import Task
 
-            added_scheduled = 0
-            added_recurring = 0
-            feature_flags: dict[str, bool] = {}
+        # Bootstrap existing templates on first sight without replaying historical runs.
+        # Include the current minute if the template existed before its boundary.
+        cron = croniter(template.cron_expression, now, day_or=False)
+        following = cron.get_next(datetime)
+        due = template.next_run_at is not None
+        if not due:
+            previous = cron.get_prev(datetime)
+            due = previous >= max(template.created, now.replace(second=0, microsecond=0))
 
-            # Add scheduled tasks whose feature flag is currently enabled
-            for task in scheduled_tasks:
-                if self._task_feature_flag_enabled(task, feature_flags):
-                    self._add_database_scheduled_task(task)
-                    added_scheduled += 1
+        enabled = due and self._task_feature_flag_enabled(template, flags)
+        with transaction.atomic():
+            won = Task.objects.filter(
+                pk=template.pk,
+                status="pending",
+                cron_expression=template.cron_expression,
+                next_run_at=template.next_run_at,
+            ).update(next_run_at=following)
+            if not won or not enabled:
+                return
+            Task.objects.create(
+                name=f"{template.name} (Execution {now:%Y-%m-%d %H:%M:%S})",
+                function_name=template.function_name,
+                task_data=_inject_dispatch_timestamps(template.function_name, template.task_data or {}),
+                max_attempts=template.max_attempts,
+                created_by_id=template.created_by_id,
+                is_system_task=template.is_system_task,
+            )
 
-            # Add recurring tasks whose feature flag is currently enabled
-            for task in recurring_tasks:
-                if self._task_feature_flag_enabled(task, feature_flags):
-                    self._add_database_recurring_task(task)
-                    added_recurring += 1
+    def _dispatch_due_tasks(self) -> None:
+        """Materialize cron occurrences, then publish eligible one-shots after commit."""
+        from .models import Task
+        from .tasks_system import submit_task_to_dispatcher
 
-            logger.info(f"Synchronized {added_scheduled} scheduled and {added_recurring} recurring database tasks")
+        now = timezone.now()
+        due = Q(next_run_at__isnull=True) | Q(next_run_at__lte=now)
+        flags: dict[str, bool] = {}
+        for template in Task.recurring_tasks().filter(due):
+            try:
+                self._advance_template(template, now, flags)
+            except Exception:
+                logger.exception("Could not schedule recurring task %s", template.pk)
 
-        except Exception as e:
-            logger.exception(f"Error synchronizing database tasks: {e}")
-
-    def _process_immediate_tasks(self, tasks, feature_flags: dict[str, bool]) -> int:
-        """Execute new ready-to-run immediate tasks and return the count handled."""
-        new_immediate = 0
-        for task in tasks:
-            if task.id not in self._db_task_jobs and task.is_ready_to_run():
-                if not self._task_feature_flag_enabled(task, feature_flags):
+        # A failed notification or a crash after this update must not strand work.
+        # Worker execution still requires the atomic pending -> running claim.
+        ready = Task.ready_to_run().filter(due)
+        retry_at = now + timedelta(seconds=2 * self.check_interval)
+        for task in ready.defer("result_data", "error_message", "description"):
+            try:
+                if not self._task_feature_flag_enabled(task, flags):
                     continue
-                logger.info(f"Found new immediate task: {task.name} (ID: {task.id}) - executing now")
-                # Track only while dispatching; pending tasks must be rediscovered
-                # even if execution fails before the submit-specific cleanup.
-                self._db_task_jobs[task.id] = f"db_immediate_{task.id}"
-                try:
-                    self._execute_database_task(task.id)
-                finally:
-                    self._remove_database_task(task.id)
-                new_immediate += 1
-        return new_immediate
+                if ready.filter(pk=task.pk).update(next_run_at=retry_at):
+                    submit_task_to_dispatcher(task)
+            except Exception:
+                logger.exception("Could not publish pending task %s", task.pk)
 
-    def _process_new_tasks(self, tasks, feature_flags: dict[str, bool], add_task, task_type: str) -> int:
-        """Add new untracked tasks of one type and return the count handled."""
-        new_tasks = 0
-        for task in tasks:
-            if task.id in self._db_task_jobs:
-                continue
-            if not self._task_feature_flag_enabled(task, feature_flags):
-                continue
-            logger.info(f"Found new {task_type} task: {task.name} (ID: {task.id})")
-            add_task(task)
-            new_tasks += 1
-        return new_tasks
-
-    def _process_scheduled_tasks(self, tasks, feature_flags: dict[str, bool]) -> int:
-        """Add new scheduled tasks and return the count handled."""
-        return self._process_new_tasks(tasks, feature_flags, self._add_database_scheduled_task, "scheduled")
-
-    def _process_recurring_tasks(self, tasks, feature_flags: dict[str, bool]) -> int:
-        """Add new recurring tasks and return the count handled."""
-        return self._process_new_tasks(tasks, feature_flags, self._add_database_recurring_task, "recurring")
-
-    def _periodic_database_sync(self):
-        """Periodically check for new database tasks and add them to the scheduler."""
+    def _periodic_database_sync(self) -> bool:
+        """Recover failed work even while the controller database is unavailable."""
         close_old_connections()
 
         # Always check for stuck tasks, regardless of AWX DB readiness.
@@ -285,28 +232,12 @@ class UnifiedTaskScheduler:
 
         # Early exit if AWX DB is not ready yet (during controller startup).
         # This prevents collector tasks from being scheduled before migrations complete,
-        # without blocking API responses or individual tasks. The scheduler will retry
-        # every 30s until the database becomes available.
+        # without blocking API responses or individual tasks.
         if not self._check_db_readiness_and_log():
-            return
+            return False
 
         try:
-            from .models import Task
-
-            # Get all pending database tasks (immediate, scheduled, or recurring)
-            immediate_tasks = Task.immediate_tasks()
-            scheduled_tasks = Task.scheduled_tasks()
-            recurring_tasks = Task.recurring_tasks()
-            feature_flags: dict[str, bool] = {}
-
-            new_immediate = self._process_immediate_tasks(immediate_tasks, feature_flags)
-            new_scheduled = self._process_scheduled_tasks(scheduled_tasks, feature_flags)
-            new_recurring = self._process_recurring_tasks(recurring_tasks, feature_flags)
-
-            if new_immediate > 0 or new_scheduled > 0 or new_recurring > 0:
-                logger.info(
-                    f"Periodic sync: {new_immediate} immediate, {new_scheduled} scheduled, {new_recurring} recurring tasks"
-                )
+            self._dispatch_due_tasks()
 
             # Clean up advisory locks held by sessions that outlived their process
             from django.db import connection
@@ -315,7 +246,7 @@ class UnifiedTaskScheduler:
                 # SQL Server application locks are session-owned and cannot be released
                 # by the scheduler, so the PostgreSQL-only cleanup does not apply. Report
                 # the limitation once instead of raising into the catch-all below, which
-                # logged "Error in periodic database sync" on every 30-second tick.
+                # logged "Error in periodic database sync" on every tick.
                 if not self._stale_lock_cleanup_warned:
                     logger.warning(
                         "SQL Server stale advisory lock cleanup is unsupported and will not run; "
@@ -324,9 +255,11 @@ class UnifiedTaskScheduler:
                     self._stale_lock_cleanup_warned = True
             else:
                 self._cleanup_stale_advisory_locks()
+            return True
 
         except Exception as e:
             logger.exception(f"Error in periodic database sync: {e}")
+            return False
 
     def _fail_stuck_tasks(self):
         """Mark tasks stuck in running status as failed after their timeout."""
@@ -415,162 +348,6 @@ class UnifiedTaskScheduler:
         except Exception as e:
             logger.exception(f"Error cleaning up stale advisory locks: {e}")
 
-    def _register_task_job(self, task, job_id: str, trigger, job_name: str, task_type: str) -> bool:
-        """Register a database task job with APScheduler and track it on success."""
-        try:
-            self.scheduler.add_job(
-                func=self._execute_database_task,
-                trigger=trigger,
-                args=[task.id],
-                id=job_id,
-                name=job_name,
-                replace_existing=True,
-                max_instances=1,
-            )
-            self._db_task_jobs[task.id] = job_id
-            return True
-        except Exception as e:
-            logger.exception(f"Failed to add {task_type} database task {task.id}: {e}")
-            return False
-
-    def _add_database_scheduled_task(self, task):
-        """Add a one-time scheduled database task to the scheduler."""
-        if task.id in self._db_task_jobs:
-            return  # Already scheduled
-
-        try:
-            now = timezone.now()
-            if task.scheduled_time <= now:
-                # Execute immediately if past due. Not added to _db_task_jobs, so
-                # periodic sync re-submits until a worker claims the task (status != pending).
-                logger.info(
-                    f"Task {task.name} (ID: {task.id}) is past due (scheduled: {task.scheduled_time}, now: {now}), executing immediately"
-                )
-                self._execute_database_task(task.id)
-                return
-
-            if self._register_task_job(
-                task,
-                f"db_task_{task.id}",
-                DateTrigger(run_date=task.scheduled_time),
-                f"DB Task: {task.name}",
-                "scheduled",
-            ):
-                logger.info(f"Added scheduled database task: {task.name} (ID: {task.id}) at {task.scheduled_time}")
-
-        except Exception as e:
-            logger.exception(f"Failed to add scheduled database task {task.id}: {e}")
-
-    def _add_database_recurring_task(self, task):
-        """Add a recurring database task to the scheduler."""
-        if task.id in self._db_task_jobs:
-            return  # Already scheduled
-
-        try:
-            if self._register_task_job(
-                task,
-                f"db_recurring_{task.id}",
-                CronTrigger.from_crontab(task.cron_expression),
-                f"DB Recurring: {task.name}",
-                "recurring",
-            ):
-                logger.info(
-                    f"Added recurring database task: {task.name} (ID: {task.id}) with cron: {task.cron_expression}"
-                )
-
-        except Exception as e:
-            logger.exception(f"Failed to add recurring database task {task.id}: {e}")
-
-    def _execute_database_task(self, task_id: int):
-        """Execute a database task by submitting it to dispatcherd."""
-        close_old_connections()
-        try:
-            from .models import Task
-
-            # Get the task (don't filter by status for recurring tasks)
-            try:
-                task = Task.objects.get(id=task_id)
-            except Task.DoesNotExist:
-                logger.warning(f"Database task {task_id} not found")
-                self._remove_database_task(task_id)
-                return
-
-            if task.status in ("cancelled", "completed"):
-                logger.warning(f"Task '{task.name}' has status '{task.status}' and will not be executed")
-                self._remove_database_task(task_id)
-                return
-
-            # Check feature flag at runtime so toggling takes effect without restart
-            if not self._task_feature_flag_enabled(task):
-                feature_flag = task.task_data.get("_feature_flag") if task.task_data else None
-                logger.debug(f"Skipping task '{task.name}': feature flag '{feature_flag}' is disabled")
-                if not task.cron_expression:
-                    self._remove_database_task(task_id)
-                return
-
-            # Handle recurring tasks by creating a new execution record
-            if task.cron_expression:
-                # Create a new task record for this execution
-                execution_task = Task.objects.create(
-                    name=f"{task.name} (Execution {timezone.now().strftime('%Y-%m-%d %H:%M:%S')})",
-                    function_name=task.function_name,
-                    task_data=_inject_dispatch_timestamps(task.function_name, task.task_data or {}),
-                    scheduled_time=None,  # Execute immediately
-                    cron_expression=None,  # This is not a recurring task
-                    max_attempts=task.max_attempts,
-                    created_by=task.created_by,
-                    is_system_task=task.is_system_task,
-                )
-
-                logger.info(
-                    f"Created execution record for recurring task: {task.name} → {execution_task.name} (ID: {execution_task.id})"
-                )
-
-                # Submit the execution task (not the original recurring task)
-                from .tasks_system import submit_task_to_dispatcher
-
-                try:
-                    submit_task_to_dispatcher(execution_task)
-                except Exception as e:
-                    # The execution_task stays "pending" and was never tracked in _db_task_jobs,
-                    # so the next _periodic_database_sync immediate_tasks scan re-submits it.
-                    # (Not the _retry_failed_tasks path — that only handles status="failed".)
-                    logger.warning(f"Failed to submit execution of recurring task {task.name}: {e}")
-
-                # Keep the original recurring task unchanged (it stays as template)
-                logger.info(f"Recurring task {task.name} (ID: {task_id}) remains as template for future executions")
-                return
-
-            # Check if task is ready to run
-            if task.status not in ["pending"]:
-                logger.warning(f"Task {task_id} is not in pending status (current: {task.status})")
-                self._remove_database_task(task_id)
-                return
-
-            logger.info(f"Executing database task: {task.name} (ID: {task_id})")
-
-            from .tasks_system import submit_task_to_dispatcher
-
-            try:
-                submit_task_to_dispatcher(task)
-            except Exception as e:
-                logger.warning(f"Failed to submit task {task.name}: {e}")
-            finally:
-                self._remove_database_task(task_id)
-
-        except Exception as e:
-            logger.exception(f"Failed to execute database task {task_id}: {e}")
-
-    def _remove_database_task(self, task_id: int):
-        """Remove a database task from the scheduler."""
-        if task_id in self._db_task_jobs:
-            job_id = self._db_task_jobs[task_id]
-            try:
-                self.scheduler.remove_job(job_id)
-            except Exception as e:
-                logger.debug(f"Job {job_id} not found in scheduler: {e}")
-            del self._db_task_jobs[task_id]
-
 
 # Global scheduler instance
 _scheduler_instance: UnifiedTaskScheduler | None = None
@@ -582,18 +359,3 @@ def get_scheduler() -> UnifiedTaskScheduler:
     if _scheduler_instance is None:
         _scheduler_instance = UnifiedTaskScheduler()
     return _scheduler_instance
-
-
-def start_scheduler():
-    """Start the global scheduler."""
-    scheduler = get_scheduler()
-    scheduler.start()
-    return scheduler
-
-
-def stop_scheduler():
-    """Stop the global scheduler."""
-    global _scheduler_instance
-    if _scheduler_instance:
-        _scheduler_instance.stop()
-        _scheduler_instance = None

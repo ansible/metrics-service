@@ -456,4 +456,4 @@ and hook-created sync tasks to dashboard tables.
 
 - [collectors.md](collectors.md) — hourly collector schedules and rollup pipeline
 - [dashboard-reports-api.md](dashboard-reports-api.md) — REST API consuming synced data
-- [apscheduler.md](apscheduler.md) — how hook-created immediate tasks are submitted
+- [dispatcherd scheduling](dispatcherd-scheduling.md) — how hook-created immediate tasks are submitted

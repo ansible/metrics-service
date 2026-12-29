@@ -4,7 +4,6 @@
 # - init: Database migrations (runs once)
 # - web: Nginx (TLS termination) + Gunicorn (WSGI server)
 # - dispatcherd: Background task workers
-# - scheduler: APScheduler for cron-based task scheduling
 #
 # All containers use the same base image with different entrypoints.
 # Static files are baked into the image at build time (no shared volumes needed).
@@ -30,7 +29,7 @@
 #     METRICS_SERVICE_DATABASES__default__OPTIONS__sslrootcert: /etc/metrics/db-certs/ca.crt
 #     METRICS_SERVICE_DATABASES__default__OPTIONS__sslcert: /etc/metrics/db-certs/metrics.crt
 #     METRICS_SERVICE_DATABASES__default__OPTIONS__sslkey: /etc/metrics/db-certs/metrics.key
-# - Mount the files read-only into init, web, dispatcherd AND scheduler, e.g.
+# - Mount the files read-only into init, web and dispatcherd, e.g.
 #   volumes: ["./db-certs:/etc/metrics/db-certs:ro"]
 #   Keys must be readable by the runtime user and meet libpq file permissions.
 # The database server must already accept these certificates. require/verify-ca
@@ -146,35 +145,6 @@ services:
       METRICS_SERVICE_TASK_TIMEOUT: ${DISPATCHERD_TIMEOUT:-3600}
     healthcheck:
       test: ["CMD-SHELL", "grep -q dispatcherd /proc/1/cmdline"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-    restart: unless-stopped
-    networks:
-      - metrics-service
-
-  scheduler:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: metrics-service-scheduler-prod
-    entrypoint: ["/usr/local/bin/entrypoint-scheduler.sh"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-      init:
-        condition: service_completed_successfully
-      dispatcherd:
-        condition: service_healthy
-    environment:
-      <<: *common-env
-      # Scheduler configuration
-      METRICS_SERVICE_TASK_TIMEOUT: ${DISPATCHERD_TIMEOUT:-3600}
-      SCHEDULER_CHECK_INTERVAL: ${SCHEDULER_CHECK_INTERVAL:-60}
-      SCHEDULER_LOG_LEVEL: ${SCHEDULER_LOG_LEVEL:-INFO}
-    healthcheck:
-      test: ["CMD-SHELL", "grep -q scheduler /proc/1/cmdline"]
       interval: 30s
       timeout: 10s
       retries: 3

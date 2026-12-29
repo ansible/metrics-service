@@ -119,7 +119,7 @@ class Command(BaseCommand):
             "--check-interval",
             type=int,
             default=60,
-            help="Task scheduler check interval in seconds (default: 60)",
+            help="Deprecated; dispatcherd now schedules tasks",
         )
 
     def _add_init_settings_arguments(self, parser):
@@ -205,7 +205,7 @@ class Command(BaseCommand):
             sys.exit(1)
 
     def _handle_run_command(self, options: dict[str, Any]) -> None:
-        """Handle the run command to start the metrics service (API, dispatcherd, scheduler only).
+        """Handle the run command to start the metrics service (API and dispatcherd).
 
         Does not run migrations or init (init-default-settings, init-service-id, init-system-tasks).
         Those are separate steps, e.g. via entrypoint-init.sh or manual metrics-service init-* commands.
@@ -492,13 +492,12 @@ class Command(BaseCommand):
 
     def _start_services(self, config: dict[str, Any]) -> None:
         """
-        Start all 3 services as separate processes and monitor them.
+        Start both services as separate processes and monitor them.
 
-        This is the new simplified approach that directly spawns 3 processes
-        (like the Procfile commands) and exits when any one exits.
+        Exit when either process exits.
         """
         processes = []
-        process_names = ["Django", "Dispatcher", "Scheduler"]
+        process_names = ["Django", "Dispatcher"]
         process_outputs = {}  # Map stdout file descriptor to (process, name)
 
         self._setup_signal_handlers_for_processes(processes)
@@ -541,10 +540,10 @@ class Command(BaseCommand):
         self.output.write(f"Django server: http://{config['host']}:{config['port']}")
         self.output.write(f"Gunicorn workers: {config['gunicorn_workers']}")
         self.output.write(f"Dispatcher workers: {config['dispatcher_workers']}")
-        self.output.write("Task scheduler: APScheduler with cron support")
+        self.output.write("Task scheduling: dispatcherd ScheduledProducer")
 
     def _build_service_commands(self, manage_py: str | Path, config: dict[str, Any]) -> list[list[str]]:
-        """Build commands for all three services (Gunicorn + Dispatcher + Scheduler)."""
+        """Build commands for both services (Gunicorn + Dispatcher)."""
         # Use Gunicorn for production-ready WSGI; logs to stdout for container-friendly output
         django_cmd = [
             sys.executable,
@@ -575,16 +574,7 @@ class Command(BaseCommand):
             f"--log-level={config['log_level']}",
         ]
 
-        scheduler_cmd = [
-            sys.executable,
-            "-u",
-            str(manage_py),
-            "run_task_scheduler",
-            f"--log-level={config['log_level']}",
-            f"--check-interval={config['check_interval']}",
-        ]
-
-        return [django_cmd, dispatcher_cmd, scheduler_cmd]
+        return [django_cmd, dispatcher_cmd]
 
     def _setup_signal_handlers_for_processes(self, processes: list[subprocess.Popen]) -> None:
         """Set up signal handlers for graceful shutdown."""

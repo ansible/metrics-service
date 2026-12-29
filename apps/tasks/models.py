@@ -23,6 +23,12 @@ from apps.tasks.mixins import StatusTrackingMixin
 logger = logging.getLogger(__name__)
 
 
+class SchedulerHeartbeat(models.Model):
+    """Last successful dispatcherd scan across all nodes."""
+
+    last_tick = models.DateTimeField()
+
+
 class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
     """
     Database model for scheduled tasks with enhanced tracking capabilities.
@@ -54,6 +60,9 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
     task_data = models.JSONField(default=dict, help_text="JSON data to pass to the task function")
 
     # Scheduling information
+    # For templates this is the next cron occurrence. For one-shot rows it is
+    # the earliest re-publication time if no worker claims a notification.
+    next_run_at = models.DateTimeField(null=True, blank=True, db_index=True, editable=False)
     scheduled_time = models.DateTimeField(
         null=True, blank=True, help_text="When the task should be executed (null for immediate execution)"
     )
@@ -149,6 +158,7 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
             started_at=None,
             completed_at=None,
             scheduled_time=scheduled_time,
+            next_run_at=None,
             modified=timezone.now(),
         )
         if not updated:
@@ -195,7 +205,7 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
             return None
 
         try:
-            cron = croniter(self.cron_expression, timezone.now())
+            cron = croniter(self.cron_expression, timezone.now(), day_or=False)
             return cron.get_next(datetime).isoformat()
         except Exception:
             return "Invalid cron_expression"

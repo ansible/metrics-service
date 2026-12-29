@@ -33,8 +33,6 @@ class ManagementCommandsCoverageTestCase(TestCase):
 
         # Verify module-level imports
         self.assertTrue(hasattr(run_task_scheduler, "logging"))
-        self.assertTrue(hasattr(run_task_scheduler, "sys"))
-        self.assertTrue(hasattr(run_task_scheduler, "time"))
         self.assertTrue(hasattr(run_task_scheduler, "BaseCommand"))
         self.assertTrue(hasattr(run_task_scheduler, "logger"))
 

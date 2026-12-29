@@ -41,15 +41,15 @@ once a task is `pending` and due, all three flow through the same
 
 | Type | `scheduled_time` | `cron_expression` | Query | How it enters |
 |------|------------------|-------------------|-------|---------------|
-| Immediate | `NULL` | `NULL` | `Task.immediate_tasks()` | Periodic sync submits it to the dispatcher right away |
-| Scheduled | set | `NULL` | `Task.scheduled_tasks()` | APScheduler `DateTrigger` at `scheduled_time` (submitted immediately if past due; may re-submit each sync until claimed) |
-| Recurring | `NULL` | set | `Task.recurring_tasks()` | APScheduler `CronTrigger` — the row is a template, see below |
+| Immediate | `NULL` | `NULL` | `Task.ready_to_run()` | Next scan |
+| Scheduled | set | `NULL` | `Task.ready_to_run()` | First scan at or after `scheduled_time` |
+| Recurring | `NULL` | set | `Task.recurring_tasks()` | When the template cursor is due |
 
 ### Recurring tasks are templates
 
 A recurring task (`cron_expression` set) **never runs itself**. On each cron fire,
-`_execute_database_task()` creates a fresh one-shot child `Task`
-(`cron_expression=None`, `scheduled_time=None`) and submits *that*; the recurring
+`_advance_template()` creates a fresh one-shot child `Task`
+(`cron_expression=None`, `scheduled_time=None`) for publication; the recurring
 row stays `pending` forever as a template.
 
 The child is therefore an ordinary **immediate** task and runs through the full
@@ -149,10 +149,8 @@ flowchart TD
 The periodic sync has three distinct, non-overlapping recovery handlers:
 
 - **Orphaned `pending`** (submit never reached the broker) → recovered by the
-  `immediate_tasks()` re-submission scan, **not** the retry path. A `pending`
-  task that isn't tracked in `_db_task_jobs` is simply re-submitted. The same
-  applies to **past-due scheduled** tasks until a worker claims them (see
-  [apscheduler.md](apscheduler.md)).
+  `ready_to_run()` scan after the publication reservation expires, **not** the retry path.
+  See [dispatcherd scheduling](dispatcherd-scheduling.md).
 - **Stuck `running`** (worker died) → `_fail_stuck_tasks()` moves it to `failed`,
   then `_retry_failed_tasks()` retries it on the next pass.
 - **`failed` with attempts remaining** → `_retry_failed_tasks()` → `retry()`.
@@ -162,8 +160,7 @@ Only the last two involve the retry path; `_retry_failed_tasks()` acts solely on
 
 ## 5. Periodic Sync Flow
 
-`_periodic_database_sync()` runs every 30–60 seconds (class default 30s,
-management command default 60s) and handles all state recovery in a single pass.
+`ScheduledProducer` requests a scan every 15 seconds. Worker capacity affects actual timing.
 
 ```mermaid
 flowchart TD
@@ -176,16 +173,9 @@ flowchart TD
     Retry --> CheckDB{"awx_db_ready?"}
 
     CheckDB -- No --> End["return"]
-    CheckDB -- Yes --> Immediate
-
-    Immediate["Submit immediate pending tasks<br/>Task.immediate_tasks()"]
-    Immediate --> Scheduled
-
-    Scheduled["Register scheduled tasks<br/>Task.scheduled_tasks() → APScheduler DateTrigger<br/>(submit now if past due)"]
-    Scheduled --> Recurring
-
-    Recurring["Sync recurring task jobs<br/>add/remove APScheduler cron jobs"]
-    Recurring --> End
+    CheckDB -- Yes --> Recurring["Advance due templates and create children"]
+    Recurring --> Pending["Reserve and publish due one-shot rows"]
+    Pending --> End
 ```
 
 ## 6. Attempt Counting and Backoff
