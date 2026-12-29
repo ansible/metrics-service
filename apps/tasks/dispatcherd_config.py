@@ -13,6 +13,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 MSSQL_ENGINE = "ansible_base.backends.mssql"
+SCHEDULER_INTERVAL = 15
 
 
 def pyodbc_connection_from_django(using: str = "default", **kwargs: Any) -> Any:
@@ -88,7 +89,13 @@ def setup_dispatcherd_config() -> None:
             logger.info("Configuration file not found, using Django settings")
             config = build_config_from_django_settings()
 
-        # Configure dispatcherd with the merged config
+        # Install on every node, including custom YAML and the settings-only fallback.
+        producers = config.setdefault("producers", {})
+        schedule = producers.setdefault("ScheduledProducer", {}).setdefault("task_schedule", {})
+        schedule["apps.tasks.tasks_system.process_due_tasks"] = {
+            "schedule": SCHEDULER_INTERVAL,
+            "on_duplicate": "discard",
+        }
         dispatcherd.config.setup(config)
 
         # Mark as configured

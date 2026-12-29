@@ -156,8 +156,8 @@ class TestMetricsServiceCommand(BaseCommandTestCase):
         # Should exit when process exits
         mock_exit.assert_called()
 
-        # Verify processes were started (3 processes: Django, Dispatcher, Scheduler)
-        assert mock_popen.call_count == 3
+        # Verify processes were started (2 processes: Django, Dispatcher)
+        assert mock_popen.call_count == 2
 
         # Check output contains startup message
         output = self.out.getvalue()
@@ -228,8 +228,8 @@ class TestMetricsServiceCommand(BaseCommandTestCase):
             # Restore original argv
             metrics_service.sys.argv = original_argv
 
-        # Verify 3 processes were started
-        assert mock_popen.call_count == 3
+        # Verify 2 processes were started
+        assert mock_popen.call_count == 2
 
         # Verify Django command (Gunicorn WSGI server)
         django_call = mock_popen.call_args_list[0]
@@ -250,15 +250,6 @@ class TestMetricsServiceCommand(BaseCommandTestCase):
         assert "--workers=4" in dispatcher_cmd
         assert "--max-tasks=100" in dispatcher_cmd
         assert "--log-level=DEBUG" in dispatcher_cmd
-
-        # Verify Scheduler command
-        scheduler_call = mock_popen.call_args_list[2]
-        scheduler_cmd = scheduler_call[0][0]
-        assert sys.executable in scheduler_cmd
-        assert str(manage_py) in scheduler_cmd
-        assert "run_task_scheduler" in scheduler_cmd
-        assert "--log-level=DEBUG" in scheduler_cmd
-        assert "--check-interval=60" in scheduler_cmd
 
 
 class TestMetricsServiceSignalHandling(BaseCommandTestCase):

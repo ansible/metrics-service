@@ -7,7 +7,7 @@ When installed via pip/uv, the generated script uses the environment's Python.
 Usage:
   metrics-service run
   metrics-service dispatcherd [--workers N] ...
-  metrics-service scheduler [--check-interval N] [--log-level LEVEL] ...
+  metrics-service scheduler  # one manual scan; dispatcherd handles periodic scheduling
   metrics-service init-default-settings
   metrics-service init-service-id
   metrics-service init-system-tasks [--list]
@@ -19,8 +19,7 @@ import sys
 
 # Subcommands that map to Django management commands (argv[1] for execute_from_command_line).
 # One-to-one: metrics-service <key> [args] -> Django argv = [prog, <value>, ...args]
-# Include both short names (dispatcherd, scheduler) and full names (run_dispatcherd, run_task_scheduler)
-# so that "metrics-service run" can spawn children as metrics-service run_dispatcherd / run_task_scheduler.
+# Keep both short names and full command names for existing callers.
 _DJANGO_COMMAND_MAP = {
     "dispatcherd": "run_dispatcherd",
     "scheduler": "run_task_scheduler",

@@ -25,7 +25,7 @@ python manage.py createsuperuser
 ### Running the Service
 
 ```bash
-# Full service (Django + dispatcherd + APScheduler)
+# Full service (Django + dispatcherd)
 python manage.py metrics_service run
 
 # Development server only
@@ -96,7 +96,7 @@ Full architecture docs with Mermaid diagrams: [`docs/README.md`](docs/README.md)
 | Core, DAB, RBAC | [`docs/core-rbac.md`](docs/core-rbac.md) |
 | Task system | [`docs/task-system.md`](docs/task-system.md) |
 | Task states / recovery | [`docs/task-state-machine.md`](docs/task-state-machine.md) |
-| APScheduler | [`docs/apscheduler.md`](docs/apscheduler.md) |
+| Dispatcherd scheduling | [`docs/dispatcherd-scheduling.md`](docs/dispatcherd-scheduling.md) |
 | Collectors | [`docs/collectors.md`](docs/collectors.md) |
 | Dashboard sync | [`docs/dashboard-sync.md`](docs/dashboard-sync.md) |
 

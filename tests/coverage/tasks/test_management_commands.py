@@ -46,50 +46,13 @@ def test_run_dispatcherd_handles_import_error():
 
 # ---------------------------------------------------------------------------
 # run_task_scheduler
-# ---------------------------------------------------------------------------
 @pytest.mark.unit
-def test_run_task_scheduler_starts_scheduler():
-    mock_scheduler = MagicMock()
-    mock_scheduler.running = False  # Exit loop immediately
-
-    with (
-        patch("apps.tasks.cron_scheduler.start_scheduler") as mock_start,
-        patch("apps.tasks.cron_scheduler.get_scheduler", return_value=mock_scheduler),
-        patch("time.sleep"),
-    ):
-        try:
-            call_command("run_task_scheduler", "--check-interval=1")
-        except SystemExit:
-            pass
-    mock_start.assert_called_once()
+def test_run_task_scheduler_runs_a_single_tick():
+    with patch("apps.tasks.tasks_system.process_due_tasks") as tick:
+        call_command("run_task_scheduler")
+    tick.assert_called_once_with()
 
 
-@pytest.mark.unit
-def test_run_task_scheduler_handles_keyboard_interrupt():
-    out = StringIO()
-    mock_scheduler = MagicMock()
-    mock_scheduler.running = True
-
-    with (
-        patch("apps.tasks.cron_scheduler.start_scheduler"),
-        patch("apps.tasks.cron_scheduler.get_scheduler", return_value=mock_scheduler),
-        patch("apps.tasks.cron_scheduler.stop_scheduler") as mock_stop,
-        patch("time.sleep", side_effect=KeyboardInterrupt),
-    ):
-        call_command("run_task_scheduler", "--check-interval=1", stdout=out)
-    mock_stop.assert_called_once()
-
-
-@pytest.mark.unit
-def test_run_task_scheduler_handles_import_error():
-    with patch("apps.tasks.cron_scheduler.start_scheduler", side_effect=ImportError("no mod")):
-        try:
-            call_command("run_task_scheduler")
-        except SystemExit as e:
-            assert e.code == 1
-
-
-# ---------------------------------------------------------------------------
 # reload_config (dynamic_settings)
 # ---------------------------------------------------------------------------
 @pytest.mark.unit

@@ -32,7 +32,7 @@ def test_display_startup_message():
 # _build_service_commands
 # ---------------------------------------------------------------------------
 @pytest.mark.unit
-def test_build_service_commands_returns_three_commands():
+def test_build_service_commands_starts_only_web_and_dispatcherd():
     import sys
 
     cmd = get_cmd()
@@ -47,7 +47,9 @@ def test_build_service_commands_returns_three_commands():
         "check_interval": 60,
     }
     commands = cmd._build_service_commands(sys.argv[0], config)
-    assert len(commands) == 3  # Django, Dispatcher, Scheduler
+    web, dispatcher = commands
+    assert "gunicorn" in web
+    assert "run_dispatcherd" in dispatcher
 
 
 # ---------------------------------------------------------------------------

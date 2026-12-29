@@ -6,7 +6,7 @@ source code.
 
 ## Runtime Overview
 
-The service runs as three cooperating processes when started via
+The service runs as two cooperating services when started via
 `python manage.py metrics_service run` (or `tools/dev.sh` in development):
 
 ```mermaid
@@ -14,7 +14,7 @@ flowchart TB
     subgraph cli [metrics_service run]
         Web["Web process\nGunicorn / runserver"]
         Workers["Worker process\nrun_dispatcherd"]
-        Scheduler["Scheduler process\nrun_task_scheduler"]
+        Workers --> Scheduler["ScheduledProducer\nprocess_due_tasks"]
     end
 
     Web -->|"REST API"| APIClients["API clients / Gateway"]
@@ -31,16 +31,10 @@ flowchart TB
 | Process | Management command | Role |
 |---------|-------------------|------|
 | Web | `runserver` / Gunicorn | REST API, DAB RBAC endpoints, OpenAPI docs |
-| Workers | `run_dispatcherd` | Executes task functions via `execute_db_task` |
-| Scheduler | `run_task_scheduler` | APScheduler reconciliation, submits work to dispatcherd |
+| Workers | `run_dispatcherd` | Schedules via `process_due_tasks` and executes via `execute_db_task` |
 
-The scheduler **does not execute task code** — it discovers `Task` rows in the
-database and submits them to dispatcherd workers. See
-[apscheduler.md](apscheduler.md) and [task-system.md](task-system.md).
-
-In Kubernetes/OpenShift deployments these processes can run as separate pods.
-The scheduler must be running for recurring and immediate tasks to be picked up;
-workers must be running for submitted tasks to execute.
+Every dispatcherd instance schedules and executes work. See
+[dispatcherd scheduling](dispatcherd-scheduling.md) and [task-system.md](task-system.md).
 
 ## Application Map
 
@@ -121,7 +115,7 @@ python manage.py metrics_service init-system-tasks
 | [core-rbac.md](core-rbac.md) | DAB integration, JWT authentication, RBAC roles, gateway resource sync |
 | [task-system.md](task-system.md) | End-to-end task architecture: models, task groups, dispatcherd, queues, API |
 | [task-state-machine.md](task-state-machine.md) | Task states, retries, crash recovery, periodic sync (deep dive) |
-| [apscheduler.md](apscheduler.md) | `UnifiedTaskScheduler`, triggers, `_db_task_jobs`, AWX DB gate |
+| [dispatcherd scheduling](dispatcherd-scheduling.md) | Database claims, recovery and rollout |
 | [dynamic-settings.md](dynamic-settings.md) | Feature enablement settings, `Setting` model, resolution order |
 | [collectors.md](collectors.md) | Metrics collectors, schedules, rollup pipeline |
 | [anonymization-and-transmission.md](anonymization-and-transmission.md) | Anonymization, Segment transmission, opt-out |

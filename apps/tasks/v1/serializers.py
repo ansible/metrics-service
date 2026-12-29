@@ -97,6 +97,12 @@ class TaskSerializer(BaseModelSerializer, StatusFieldMixin):
             "task_data": {"help_text": "JSON data to pass to the task function"},
         }
 
+    def update(self, instance, validated_data):
+        """Recalculate the cursor on the first tick after an edited schedule."""
+        if validated_data.get("cron_expression", instance.cron_expression) != instance.cron_expression:
+            instance.next_run_at = None
+        return super().update(instance, validated_data)
+
     def get_executions_count(self, obj) -> int:
         """Get count of task executions."""
         annotated_count = getattr(obj, "_executions_count", None)

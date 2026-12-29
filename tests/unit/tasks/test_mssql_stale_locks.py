@@ -45,9 +45,7 @@ def test_periodic_sync_skips_sql_server_stale_lock_cleanup_and_warns_once(caplog
         patch.object(scheduler, "_fail_stuck_tasks") as fail_stuck,
         patch.object(scheduler, "_retry_failed_tasks") as retry_failed,
         patch.object(scheduler, "_check_db_readiness_and_log", return_value=True),
-        patch("apps.tasks.models.Task.immediate_tasks", return_value=[]),
-        patch("apps.tasks.models.Task.scheduled_tasks", return_value=[]),
-        patch("apps.tasks.models.Task.recurring_tasks", return_value=[]),
+        patch.object(scheduler, "_dispatch_due_tasks"),
     ):
         scheduler._periodic_database_sync()
         scheduler._periodic_database_sync()

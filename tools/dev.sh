@@ -1,5 +1,5 @@
 #!/bin/bash
-# Dev server script — runs runserver + dispatcherd + scheduler with auto-reload.
+# Dev server script — runs runserver + dispatcherd with auto-reload.
 # Unlike `metrics_service run` (which uses gunicorn), runserver picks up
 # template and code changes without a restart.
 
@@ -82,10 +82,7 @@ PIDS+=($!)
 $MANAGE run_dispatcherd --workers=4 --log-level=DEBUG &
 PIDS+=($!)
 
-$MANAGE run_task_scheduler --log-level=DEBUG --check-interval=60 &
-PIDS+=($!)
-
-echo "Dev server running (runserver + dispatcherd + scheduler)"
+echo "Dev server running (runserver + dispatcherd)"
 echo "Press Ctrl+C to stop"
 
 # Wait for any child to exit — if one crashes, cleanup trap stops the rest.

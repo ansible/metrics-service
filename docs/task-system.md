@@ -1,12 +1,11 @@
 # Task System
 
 The task system provides scheduled and immediate background work for
-metrics-service. It combines database-backed `Task` rows, APScheduler for
-scheduling reconciliation, and dispatcherd workers for execution.
+metrics-service. Dispatcherd workers schedule and execute database-backed `Task` rows.
 
 For task **states, retries, and crash recovery**, see the companion document
-[task-state-machine.md](task-state-machine.md). For APScheduler internals, see
-[apscheduler.md](apscheduler.md).
+[task-state-machine.md](task-state-machine.md). For scheduling internals, see
+[dispatcherd scheduling](dispatcherd-scheduling.md).
 
 ## End-to-End Flow
 
@@ -28,12 +27,12 @@ flowchart LR
 
 1. **Define** tasks in `apps/tasks/task_groups.py` (`TASK_GROUPS`).
 2. **Sync** to the database with `python manage.py metrics_service init-system-tasks`.
-3. **Scheduler** discovers pending tasks every ~30 seconds and submits them to dispatcherd.
+3. **ScheduledProducer** triggers a scan every 15 seconds on each dispatcherd node.
 4. **Workers** claim tasks atomically, run the registered function, and record results.
 
 API-created tasks follow the same path once a `Task` row exists in `pending` status.
 
-## Three-Process Runtime
+## Runtime
 
 ```mermaid
 flowchart TB
@@ -41,13 +40,8 @@ flowchart TB
         API["/api/v1/tasks/\nREST CRUD"]
     end
 
-    subgraph scheduler [Scheduler Process]
-        APS["APScheduler\nUnifiedTaskScheduler"]
-        Sync["_periodic_database_sync"]
-        APS --> Sync
-    end
-
-    subgraph workers [Worker Process]
+    subgraph workers [Dispatcherd]
+        Producer["ScheduledProducer"] --> Sync["process_due_tasks"]
         RD["dispatcherd workers"]
         Exec["execute_db_task"]
         RD --> Exec
@@ -61,13 +55,12 @@ flowchart TB
 
 | Command | Purpose |
 |---------|---------|
-| `python manage.py metrics_service run` | Starts web + workers + scheduler |
-| `python manage.py run_dispatcherd` | Workers only |
-| `python manage.py run_task_scheduler` | Scheduler only |
+| `python manage.py metrics_service run` | Starts web + dispatcherd |
+| `python manage.py run_dispatcherd` | Scheduling and execution |
+| `python manage.py run_task_scheduler` | Perform one scan and exit |
 | `python manage.py metrics_service init-system-tasks` | Sync `TASK_GROUPS` → DB |
 
-In container platforms, run scheduler and workers as separate deployments if you
-need independent scaling. The web process does not execute background tasks.
+Scale dispatcherd replicas together. The web process does not execute background tasks.
 
 ## Data Models
 
@@ -86,8 +79,8 @@ Defined in `apps/tasks/models.py`:
 | Type | `scheduled_time` | `cron_expression` | Entry path |
 |------|------------------|-------------------|------------|
 | Immediate | `NULL` | `NULL` | Periodic sync submits directly |
-| Scheduled | set | `NULL` | APScheduler `DateTrigger` |
-| Recurring | `NULL` | set | APScheduler `CronTrigger` (template row; spawns child tasks) |
+| Scheduled | set | `NULL` | First scan after the scheduled time |
+| Recurring | `NULL` | set | Advance `next_run_at` and create a child in one transaction |
 
 Recurring rows are **templates** — they never run directly. Each cron fire
 creates a one-shot child `Task` that flows through the normal state machine.
@@ -149,7 +142,7 @@ without redeploying task definitions.
 
 `TASK_METADATA` provides queue routing, descriptions, and API documentation.
 `TASK_LOCKS` lists functions that acquire PostgreSQL advisory locks during
-scheduled execution (see [apscheduler.md](apscheduler.md)).
+scheduled execution (see [dispatcherd scheduling](dispatcherd-scheduling.md)).
 
 ## Dispatcherd and Queues
 
@@ -212,9 +205,9 @@ signals module for auto-submission.
 
 During `_periodic_database_sync()`, stuck-task detection and retries run even
 when the Controller (AWX) database is unavailable. **New** task scheduling
-(`immediate_tasks`, `scheduled_tasks`, `recurring_tasks`) waits until
+(`ready_to_run`, `recurring_tasks`) waits until
 `awx_db_ready()` returns true — not only collector tasks. API-created immediate
-tasks are also deferred until AWX is ready. See [apscheduler.md](apscheduler.md).
+tasks are also deferred until AWX is ready. See [dispatcherd scheduling](dispatcherd-scheduling.md).
 
 ## CLI
 
@@ -244,7 +237,7 @@ one-shot tasks (run once on enable), set `cron: None`.
 ## Related Documentation
 
 - [task-state-machine.md](task-state-machine.md) — states, retries, backoff, crash recovery
-- [apscheduler.md](apscheduler.md) — `UnifiedTaskScheduler` internals
+- [dispatcherd scheduling](dispatcherd-scheduling.md) — `UnifiedTaskScheduler` internals
 - [collectors.md](collectors.md) — metrics collection pipeline
 - [dashboard-sync.md](dashboard-sync.md) — automation-reports data sync
 - [core-rbac.md](core-rbac.md) — API authentication and permissions

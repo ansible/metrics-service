@@ -196,6 +196,8 @@ class TestSetupDispatcherdConfig:
 
         mock_load_config.assert_called_once_with(mock_config_file)
         mock_dispatcherd.config.setup.assert_called_once_with(mock_config)
+        schedule = mock_config["producers"]["ScheduledProducer"]["task_schedule"]
+        assert schedule["apps.tasks.tasks_system.process_due_tasks"] == {"schedule": 15, "on_duplicate": "discard"}
         assert mock_dispatcherd.config._configured is True
 
     @patch("apps.tasks.dispatcherd_config.build_config_from_django_settings")
@@ -221,6 +223,10 @@ class TestSetupDispatcherdConfig:
 
         mock_build_config.assert_called_once()
         mock_dispatcherd.config.setup.assert_called_once_with(mock_config)
+        assert (
+            "apps.tasks.tasks_system.process_due_tasks"
+            in mock_config["producers"]["ScheduledProducer"]["task_schedule"]
+        )
         assert mock_dispatcherd.config._configured is True
 
     @patch("apps.tasks.dispatcherd_config.get_config_file_path")
