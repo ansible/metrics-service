@@ -1,7 +1,6 @@
 """Read-only, opt-in generation reads for BI under the existing analytics permission."""
 
 import json
-from uuid import UUID
 
 from ansible_base.rbac.api.permissions import IsSystemAdminOrAuditor
 from django.conf import settings
@@ -20,15 +19,11 @@ class ParquetGenerationsView(APIView):
     def get(self, request):
         if not getattr(settings, "POC_ANALYTICS_STORE", ""):
             raise NotFound()
-        from apps.analytics.parquet_generation import load_manifest, store_root
+        from apps.analytics.parquet_generation import committed_paths, load_manifest
 
         results = []
-        for file in store_root().glob("*/manifest.json"):
-            try:
-                UUID(file.parent.name)
-            except ValueError:
-                continue  # Ignore staging and private outboxes.
-            data = load_manifest(file.parent)
+        for path in committed_paths():
+            data = load_manifest(path)
             results.append({k: data[k] for k in ("generation", "source", "since", "until", "observed_at")})
         return Response({"results": sorted(results, key=lambda x: x["until"], reverse=True)[:100]})
 
@@ -48,9 +43,10 @@ class ParquetRowsView(APIView):
         from apps.analytics.parquet_generation import generation_path, load_manifest, open_dataset
 
         path = generation_path(generation)
-        if not (path / "manifest.json").is_file():
-            raise NotFound()
-        manifest = load_manifest(path)
+        try:
+            manifest = load_manifest(path)
+        except FileNotFoundError as exc:
+            raise NotFound() from exc
         meta = manifest["datasets"].get(collector)
         if not meta:
             raise NotFound()

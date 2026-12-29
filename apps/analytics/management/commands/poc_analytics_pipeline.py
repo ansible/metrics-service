@@ -23,6 +23,7 @@ class Command(BaseCommand):
             subs.add_parser(kind).add_argument("generation", type=UUID)
 
     def handle(self, *args, **options):
+        from apps.analytics import parquet_s3
         from apps.analytics.parquet_delivery import deliver
         from apps.analytics.parquet_exports import prepare
         from apps.analytics.parquet_generation import collect, collect_hours, generation_path, verify_generation
@@ -31,6 +32,8 @@ class Command(BaseCommand):
 
         action = options["action"]
         try:
+            if parquet_s3.enabled() and action in {"send-hcc", "send-segment", "prepare"}:
+                raise CommandError("The local export outbox and its delivery receipts are not shared in S3 mode")
             if action == "collect":
                 manifest = collect(connections["awx"], options["expected_source"], options["since"], options["until"])
                 result = parquet_collection_result(manifest)

@@ -159,10 +159,12 @@ def _load_generation(source, hour, hour_end):
     """Return (path, manifest, generation_id) for the committed hour generation."""
     generation = window_generation_id(source, hour, hour_end)
     path = generation_path(generation)
-    if not path.exists():
-        raise ParquetGenerationMissingError(f"No committed generation for {hour.isoformat()}..{hour_end.isoformat()}")
     try:
         manifest = load_manifest(path)
+    except FileNotFoundError as exc:
+        raise ParquetGenerationMissingError(
+            f"No committed generation for {hour.isoformat()}..{hour_end.isoformat()}"
+        ) from exc
     except Exception as exc:
         raise ParquetGenerationUnreadyError(f"Generation {generation} manifest is unreadable: {exc}") from exc
     if manifest.get("source") != str(source):

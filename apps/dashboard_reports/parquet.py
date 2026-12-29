@@ -10,7 +10,7 @@ import duckdb
 from django.conf import settings
 from django.db import connection, transaction
 
-from apps.analytics.parquet_generation import generation_path, load_manifest, open_dataset, store_root
+from apps.analytics.parquet_generation import committed_paths, dataset_files, generation_path, load_manifest
 from apps.dashboard_reports.job_definition import (
     DASHBOARD_COLUMNS,
     DASHBOARD_JOB_STATUSES,
@@ -30,14 +30,20 @@ HOSTS = "controller.job_host_summary_service"
 
 
 def _jobs(path, manifest, since: datetime | None = None, until: datetime | None = None):
+    with dataset_files(path, manifest, JOBS, HOSTS) as directory:
+        yield from _local_jobs(directory, manifest, since, until)
+
+
+def _local_jobs(path, manifest, since, until):
+    import pyarrow.parquet as pq
+
     # Fail before modifying the projection if either required artifact is missing or corrupt.
     required = {
         JOBS: set(DASHBOARD_COLUMNS) - set(OPTIONAL_DASHBOARD_COLUMNS) - {"launched_by_username"},
         HOSTS: {"id", "job_remote_id", "host_remote_id", "host_name"},
     }
     for dataset, columns in required.items():
-        file = open_dataset(path, manifest, dataset)
-        missing = columns.difference(file.schema_arrow.names)
+        missing = columns.difference(pq.read_schema(path / f"{dataset}.parquet").names)
         if missing or not manifest["datasets"][dataset]["windowed"]:
             raise ValueError(f"Invalid dashboard input {dataset}; missing columns: {sorted(missing)}")
 
@@ -113,17 +119,9 @@ def iter_committed_generations(since: datetime | None, until: datetime | None):
     In-progress staging directories and non-generation entries are ignored.
     """
     source = expected_source()
-    root = store_root()
-    if not root.is_dir():
-        return
     candidates = []
-    for item in root.iterdir():
-        if not item.is_dir() or item.name.startswith("."):
-            continue
-        try:
-            generation = UUID(item.name)
-        except ValueError:
-            continue
+    for item in committed_paths():
+        generation = UUID(item.name)
         manifest = load_manifest(item)
         if UUID(str(manifest.get("source"))) != source:
             continue
@@ -207,11 +205,10 @@ def _distinct_from_dashboard(path, manifest, columns: str, ids, where_column: st
     # Identifiers are internal constants (never user input); validate to keep the SQL static.
     if not _SAFE_IDENTIFIER.fullmatch(columns) or not _SAFE_IDENTIFIER.fullmatch(where_column):
         raise ValueError("Unsafe SQL identifier in _distinct_from_dashboard")
-    open_dataset(path, manifest, JOBS)  # raises on missing or corrupt files
     rows = []
     ids_list = list(ids)
-    file = str(path / f"{JOBS}.parquet")
-    with duckdb.connect(":memory:") as db:
+    with dataset_files(path, manifest, JOBS) as directory, duckdb.connect(":memory:") as db:
+        file = str(directory / f"{JOBS}.parquet")
         for start in range(0, len(ids_list), chunk_size):
             chunk = ids_list[start : start + chunk_size]
             if not chunk:

@@ -1,12 +1,14 @@
-"""Collect the Controller registry into one immutable local Parquet generation."""
+"""Collect the Controller registry into an immutable filesystem or S3 generation."""
 
 import errno
 import json
+import re
 import shutil
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import pyarrow as pa
@@ -18,6 +20,7 @@ from metrics_utility.library.collectors.controller import workflow_job_node_tabl
 from metrics_utility.library.collectors.controller.hcc_tables import host_metric_table, unified_jobs_table
 from metrics_utility.library.collectors.row_batches import RowBatchOutput
 
+from apps.analytics import parquet_s3
 from apps.analytics.exclusions import apply_exclusions
 from apps.analytics.parquet_pilot import _digest
 from apps.analytics.persist import _get_cluster_id
@@ -65,28 +68,66 @@ def window_generation_id(source: UUID, since: datetime, until: datetime) -> UUID
 
 
 def load_manifest(path):
+    if parquet_s3.enabled():
+        return parquet_s3.S3Store().manifest(path.name)
     data = json.loads((path / "manifest.json").read_text())
     if data["generation"] != path.name:
         raise ValueError("Manifest identity mismatch")
     return data
 
 
+def committed_paths() -> Iterator[Path]:
+    """Yield handles for committed manifests, including on workers with empty scratch."""
+    if parquet_s3.enabled():
+        for generation in parquet_s3.S3Store().generations():
+            yield generation_path(generation)
+        return
+    for file in store_root().glob("*/manifest.json"):
+        try:
+            UUID(file.parent.name)
+        except ValueError:
+            continue
+        yield file.parent
+
+
+@contextmanager
+def dataset_files(path: Path, manifest: dict, *names: str) -> Iterator[Path]:
+    """Expose only verified files for the lifetime of a DuckDB or Arrow read."""
+    for name in names:
+        if name not in manifest["datasets"] or not re.fullmatch(r"(controller|hcc)\.[a-zA-Z0-9_]+", name):
+            raise ValueError(f"Invalid dataset {name}")
+    if parquet_s3.enabled():
+        store = parquet_s3.S3Store()
+        with TemporaryDirectory(prefix="metrics-read-", dir=_scratch()) as tmp:
+            for name in names:
+                store.download(manifest, name, Path(tmp) / f"{name}.parquet")
+            yield Path(tmp)
+        return
+    for name in names:
+        if _digest(path / f"{name}.parquet") != manifest["datasets"][name]["sha256"]:
+            raise ValueError(f"Checksum mismatch for {name}")
+    yield path
+
+
+def _scratch() -> Path:
+    root = store_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return root
+
+
 def open_dataset(path, manifest, name):
-    entry = manifest["datasets"][name]
-    file = path / f"{name}.parquet"
-    if _digest(file) != entry["sha256"]:
-        raise ValueError(f"Checksum mismatch for {name}")
-    return pq.ParquetFile(file)
+    with dataset_files(path, manifest, name) as directory:
+        # The POSIX mapping remains readable after temporary S3 scratch is unlinked.
+        return pq.ParquetFile(directory / f"{name}.parquet", memory_map=True)
 
 
 def verify_generation(generation: UUID) -> dict:
-    """Verify a complete local generation without connecting to Controller."""
+    """Verify a committed generation without connecting to Controller."""
     path = generation_path(generation)
     manifest = load_manifest(path)
     datasets = manifest["datasets"]
     expected_files = {f"{name}.parquet" for name in datasets}
-    actual_files = {file.name for file in path.glob("*.parquet")}
-    if not datasets or actual_files != expected_files:
+    if not datasets or (not parquet_s3.enabled() and {file.name for file in path.glob("*.parquet")} != expected_files):
         raise ValueError("Parquet files do not match the manifest inventory")
     for name, entry in datasets.items():
         with open_dataset(path, manifest, name) as parquet:
@@ -169,10 +210,17 @@ def collect(connection, source, since, until):
     if since.tzinfo is None or until.tzinfo is None or since >= until or until > datetime.now(UTC):
         raise ValueError("Supply a closed past window with explicit timezone offsets")
     since, until = since.astimezone(UTC), until.astimezone(UTC)
-    root = store_root()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = _scratch()
     generation = str(window_generation_id(source, since, until))
     path = root / generation
+    remote = parquet_s3.S3Store() if parquet_s3.enabled() else None
+    if remote:
+        if str(source) != remote.source:
+            raise ValueError("Configured S3 source does not match requested Controller")
+        try:
+            return remote.manifest(generation)
+        except FileNotFoundError:
+            pass
     stage = Path(mkdtemp(dir=root, prefix=".stage-"))
     try:
         with transaction.atomic(using=connection.alias):
@@ -181,7 +229,7 @@ def collect(connection, source, since, until):
             actual = _get_cluster_id(connection)
             if not actual or UUID(actual) != source:
                 raise ValueError("Controller identity mismatch")
-            if path.exists():
+            if not remote and path.exists():
                 return load_manifest(path)
             observed = datetime.now(UTC)
             datasets = _gather(connection, stage, since, until)
@@ -193,6 +241,8 @@ def collect(connection, source, since, until):
             "observed_at": observed.isoformat(),
             "datasets": datasets,
         }
+        if remote:
+            return remote.publish(stage, manifest)
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         try:
             stage.rename(path)
@@ -220,9 +270,12 @@ def collect_hours(connection: BaseDatabaseWrapper, source: UUID, since: datetime
         end = since + timedelta(hours=1)
         generation = window_generation_id(source, since, end)
         path = generation_path(generation)
-        if path.exists():
-            verify_generation(generation)
+        try:
             manifest = load_manifest(path)
+        except FileNotFoundError:
+            yield collect(connection, source, since, end)
+        else:
+            verify_generation(generation)
             if (manifest["source"], manifest["since"], manifest["until"]) != (
                 str(source),
                 since.isoformat(),
@@ -230,6 +283,4 @@ def collect_hours(connection: BaseDatabaseWrapper, source: UUID, since: datetime
             ):
                 raise ValueError(f"Manifest source or window mismatch for {generation}")
             yield manifest
-        else:
-            yield collect(connection, source, since, end)
         since = end
