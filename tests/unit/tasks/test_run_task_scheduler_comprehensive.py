@@ -16,7 +16,12 @@ from django.test import TestCase
 
 @pytest.mark.unit
 class TestRunTaskSchedulerCommand(TestCase):
-    """Test cases for run_task_scheduler management command."""
+    """Standalone scheduler command behavior on backends without session locks."""
+
+    def setUp(self):
+        vendor = patch("apps.tasks.management.commands.run_task_scheduler.connection")
+        vendor.start().vendor = "sqlite"
+        self.addCleanup(vendor.stop)
 
     def test_add_arguments_method(self):
         """Test that add_arguments properly configures command line arguments."""

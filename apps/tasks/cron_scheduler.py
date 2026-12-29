@@ -7,15 +7,21 @@ and database tasks without database polling, using APScheduler for optimal perfo
 
 import logging
 import threading
+from collections.abc import Callable
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from ansible_base.lib.mssql.vendor import is_mssql
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from django.conf import settings as django_settings
 from django.db import close_old_connections
 from django.utils import timezone
+
+if TYPE_CHECKING:
+    from .models import Task
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +79,10 @@ class UnifiedTaskScheduler:
 
     def __init__(self, check_interval: int = 30):
         """Initialize the task scheduler."""
-        self.scheduler = BackgroundScheduler()
+        self._executor = ThreadPoolExecutor()
+        self.scheduler = BackgroundScheduler(executors={"default": self._executor})
         self.running = False
+        self.is_leader: Callable[[], bool] = lambda: True
         self._lock = threading.Lock()
         self.check_interval = check_interval
 
@@ -170,7 +178,10 @@ class UnifiedTaskScheduler:
                 return
 
             try:
-                self.scheduler.shutdown()
+                # APScheduler holds its job-store lock during shutdown. Callbacks
+                # may need that lock to remove jobs, so join them only afterwards.
+                self.scheduler.shutdown(wait=False)
+                self._executor.shutdown(wait=True)
                 self.running = False
                 self._db_task_jobs.clear()
                 logger.info("Task scheduler stopped")
@@ -270,6 +281,8 @@ class UnifiedTaskScheduler:
     def _periodic_database_sync(self):
         """Periodically check for new database tasks and add them to the scheduler."""
         close_old_connections()
+        if not self.is_leader():
+            return
 
         # Always check for stuck tasks, regardless of AWX DB readiness.
         # Stuck task timeout reconciliation should not be paused during controller startup.
@@ -481,31 +494,46 @@ class UnifiedTaskScheduler:
         except Exception as e:
             logger.exception(f"Failed to add recurring database task {task.id}: {e}")
 
+    def _get_dispatchable_task(self, task_id: int) -> "Task | None":
+        """Reload the task and check its current status and feature flag at trigger time."""
+        from .models import Task
+
+        try:
+            task = Task.objects.get(id=task_id)
+        except Task.DoesNotExist:
+            logger.warning(f"Database task {task_id} not found")
+            self._remove_database_task(task_id)
+            return None
+
+        if task.status in ("cancelled", "completed"):
+            logger.warning(f"Task '{task.name}' has status '{task.status}' and will not be executed")
+            self._remove_database_task(task_id)
+            return None
+
+        if not self._task_feature_flag_enabled(task):
+            feature_flag = (task.task_data or {}).get("_feature_flag")
+            logger.debug(f"Skipping task '{task.name}': feature flag '{feature_flag}' is disabled")
+            if not task.cron_expression:
+                self._remove_database_task(task_id)
+            return None
+
+        return task
+
     def _execute_database_task(self, task_id: int):
         """Execute a database task by submitting it to dispatcherd."""
         close_old_connections()
         try:
             from .models import Task
 
-            # Get the task (don't filter by status for recurring tasks)
-            try:
-                task = Task.objects.get(id=task_id)
-            except Task.DoesNotExist:
-                logger.warning(f"Database task {task_id} not found")
-                self._remove_database_task(task_id)
+            task = self._get_dispatchable_task(task_id)
+            if task is None:
                 return
 
-            if task.status in ("cancelled", "completed"):
-                logger.warning(f"Task '{task.name}' has status '{task.status}' and will not be executed")
-                self._remove_database_task(task_id)
-                return
-
-            # Check feature flag at runtime so toggling takes effect without restart
-            if not self._task_feature_flag_enabled(task):
-                feature_flag = task.task_data.get("_feature_flag") if task.task_data else None
-                logger.debug(f"Skipping task '{task.name}': feature flag '{feature_flag}' is disabled")
+            # The session can disappear between heartbeats while a job is queued.
+            if not self.is_leader():
+                # DateTrigger has already fired. Let the next sync rediscover it.
                 if not task.cron_expression:
-                    self._remove_database_task(task_id)
+                    self._db_task_jobs.pop(task_id, None)
                 return
 
             # Handle recurring tasks by creating a new execution record

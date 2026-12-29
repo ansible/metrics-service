@@ -202,6 +202,25 @@ locks during scheduled execution to prevent overlapping collector runs.
 locks matching `TASK_LOCKS` names when idle longer than `TASK_TIMEOUT`. This
 handles network partitions that leave locks alive after workers are marked failed.
 
+## Scheduler leader election (PostgreSQL and SQL Server)
+
+Both `metrics_service run` and `run_task_scheduler` automatically elect one
+scheduler per PostgreSQL or SQL Server database. Stop older scheduler versions before
+starting multiple candidates: older versions do not participate in the lock.
+Other database backends retain the standalone scheduler.
+
+Each candidate needs one persistent database session (direct or session
+pooling, not transaction pooling). Only the holder of the PostgreSQL advisory
+lock or SQL Server session application lock (`sp_getapplock`) starts
+APScheduler. Standbys retry every five seconds. Once the database
+releases a disconnected leader's lock, a standby can take over and reload
+tasks. Network failure detection can take longer than five seconds.
+
+In election mode the five-second ownership check replaces the CLI idle loop
+below. Periodic sync and task dispatch also check ownership. This does not
+cancel work already in flight, guarantee exactly-once execution, or replay
+cron occurrences missed during a handover.
+
 ## CLI and the Check-Interval Quirk
 
 ```bash

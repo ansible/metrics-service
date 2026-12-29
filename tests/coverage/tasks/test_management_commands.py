@@ -53,6 +53,7 @@ def test_run_task_scheduler_starts_scheduler():
     mock_scheduler.running = False  # Exit loop immediately
 
     with (
+        patch("apps.tasks.management.commands.run_task_scheduler.connection"),
         patch("apps.tasks.cron_scheduler.start_scheduler") as mock_start,
         patch("apps.tasks.cron_scheduler.get_scheduler", return_value=mock_scheduler),
         patch("time.sleep"),
@@ -71,6 +72,7 @@ def test_run_task_scheduler_handles_keyboard_interrupt():
     mock_scheduler.running = True
 
     with (
+        patch("apps.tasks.management.commands.run_task_scheduler.connection"),
         patch("apps.tasks.cron_scheduler.start_scheduler"),
         patch("apps.tasks.cron_scheduler.get_scheduler", return_value=mock_scheduler),
         patch("apps.tasks.cron_scheduler.stop_scheduler") as mock_stop,
@@ -82,7 +84,10 @@ def test_run_task_scheduler_handles_keyboard_interrupt():
 
 @pytest.mark.unit
 def test_run_task_scheduler_handles_import_error():
-    with patch("apps.tasks.cron_scheduler.start_scheduler", side_effect=ImportError("no mod")):
+    with (
+        patch("apps.tasks.management.commands.run_task_scheduler.connection"),
+        patch("apps.tasks.cron_scheduler.start_scheduler", side_effect=ImportError("no mod")),
+    ):
         try:
             call_command("run_task_scheduler")
         except SystemExit as e:
