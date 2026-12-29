@@ -9,6 +9,7 @@ import logging
 import threading
 from collections.abc import Callable
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from ansible_base.lib.mssql.vendor import is_mssql
 from apscheduler.executors.pool import ThreadPoolExecutor
@@ -18,6 +19,9 @@ from apscheduler.triggers.date import DateTrigger
 from django.conf import settings as django_settings
 from django.db import close_old_connections
 from django.utils import timezone
+
+if TYPE_CHECKING:
+    from .models import Task
 
 logger = logging.getLogger(__name__)
 
@@ -490,31 +494,39 @@ class UnifiedTaskScheduler:
         except Exception as e:
             logger.exception(f"Failed to add recurring database task {task.id}: {e}")
 
+    def _get_dispatchable_task(self, task_id: int) -> "Task | None":
+        """Reload the task and check its current status and feature flag at trigger time."""
+        from .models import Task
+
+        try:
+            task = Task.objects.get(id=task_id)
+        except Task.DoesNotExist:
+            logger.warning(f"Database task {task_id} not found")
+            self._remove_database_task(task_id)
+            return None
+
+        if task.status in ("cancelled", "completed"):
+            logger.warning(f"Task '{task.name}' has status '{task.status}' and will not be executed")
+            self._remove_database_task(task_id)
+            return None
+
+        if not self._task_feature_flag_enabled(task):
+            feature_flag = (task.task_data or {}).get("_feature_flag")
+            logger.debug(f"Skipping task '{task.name}': feature flag '{feature_flag}' is disabled")
+            if not task.cron_expression:
+                self._remove_database_task(task_id)
+            return None
+
+        return task
+
     def _execute_database_task(self, task_id: int):
         """Execute a database task by submitting it to dispatcherd."""
         close_old_connections()
         try:
             from .models import Task
 
-            # Get the task (don't filter by status for recurring tasks)
-            try:
-                task = Task.objects.get(id=task_id)
-            except Task.DoesNotExist:
-                logger.warning(f"Database task {task_id} not found")
-                self._remove_database_task(task_id)
-                return
-
-            if task.status in ("cancelled", "completed"):
-                logger.warning(f"Task '{task.name}' has status '{task.status}' and will not be executed")
-                self._remove_database_task(task_id)
-                return
-
-            # Check feature flag at runtime so toggling takes effect without restart
-            if not self._task_feature_flag_enabled(task):
-                feature_flag = task.task_data.get("_feature_flag") if task.task_data else None
-                logger.debug(f"Skipping task '{task.name}': feature flag '{feature_flag}' is disabled")
-                if not task.cron_expression:
-                    self._remove_database_task(task_id)
+            task = self._get_dispatchable_task(task_id)
+            if task is None:
                 return
 
             # The session can disappear between heartbeats while a job is queued.
