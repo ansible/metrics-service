@@ -443,8 +443,8 @@ class TestSendToSegmentStructured:
         assert "data_size_bytes" in result
 
     @patch("apps.tasks.models.AnonymizedMetricsPayload")
-    def test_get_payloads_includes_unavailable_status(self, mock_model):
-        """Test that _get_payloads_to_send includes 'unavailable' status payloads."""
+    def test_get_payloads_excludes_unavailable_status(self, mock_model):
+        """Unavailable is terminal (no retry), so it must not be re-selected for automatic sends."""
         from datetime import timedelta
 
         from django.utils import timezone
@@ -458,8 +458,8 @@ class TestSendToSegmentStructured:
 
         mock_model.objects.filter.assert_called_once()
         filter_call_args = mock_model.objects.filter.call_args[0]
-        # Check that the Q object includes unavailable in the status list
-        assert any("unavailable" in str(arg) for arg in filter_call_args)
+        # Check that the Q object does not include unavailable in the status list
+        assert not any("unavailable" in str(arg) for arg in filter_call_args)
 
     @patch("apps.tasks.collectors.send_anonymized_to_segment.logger")
     def test_handle_failed_send_structured_logging(self, mock_logger):
