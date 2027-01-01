@@ -460,6 +460,66 @@ class TemplateMetadata(CommonModel):
         return update_fields
 
 
+class TemplateMetadataOverride(CommonModel):
+    """
+    Private per-user, per-organization override for TemplateMetadata time estimates.
+
+    Keyed by user + organization ansible_id (UUID) + TemplateMetadata. A null time field means
+    "no private value set"; readers fall back to the shared TemplateMetadata value (the same
+    fallback convention TemplateMetadata uses for its own defaults).
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="template_metadata_overrides",
+        help_text="User who owns this private override",
+    )
+
+    organization_ansible_id: "models.UUIDField[str | uuid.UUID, uuid.UUID]" = models.UUIDField(
+        db_index=True,
+        help_text="Organization ansible_id (UUID) this private override is scoped to",
+    )
+
+    template_metadata = models.ForeignKey(
+        TemplateMetadata,
+        on_delete=models.CASCADE,
+        related_name="overrides",
+        help_text="Shared template metadata row this override applies to",
+    )
+
+    time_taken_manually_execute_minutes = models.BigIntegerField(
+        null=True,
+        blank=True,
+        help_text="Private override: Estimated time to perform this task manually (minutes)",
+        validators=[MinValueValidator(0)],
+    )
+
+    time_taken_create_automation_minutes = models.BigIntegerField(
+        null=True,
+        blank=True,
+        help_text="Private override: Estimated time spent creating this automation (minutes)",
+        validators=[MinValueValidator(0)],
+    )
+
+    class Meta:
+        """Database and display configuration for TemplateMetadataOverride."""
+
+        db_table = "dashboard_template_metadata_override"
+        verbose_name = "Template Metadata Override"
+        verbose_name_plural = "Template Metadata Overrides"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "organization_ansible_id", "template_metadata"],
+                name="template_metadata_override_unique",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        """Return a string representation of the override."""
+        return f"Override for {self.template_metadata_id} (user={self.user_id}, org={self.organization_ansible_id})"
+
+
 class JobStatusChoices(models.TextChoices):
     """Text choices for AWX job execution status values."""
 

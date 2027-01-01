@@ -15,7 +15,21 @@ from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connections, models
-from django.db.models import Case, Count, F, OuterRef, Q, QuerySet, Subquery, Sum, Value, When
+from django.db.models import (
+    Case,
+    Count,
+    F,
+    FilteredRelation,
+    Max,
+    Min,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    Sum,
+    Value,
+    When,
+)
 from django.db.models.functions import Cast, Coalesce, Trunc
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
@@ -606,12 +620,39 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
             return ReadScope()
         return request_read_scope(request)
 
+    def _template_metadata_override_join(self, user: Any) -> FilteredRelation | None:
+        """
+        LEFT OUTER JOIN from a job's template to the caller's scoped override of that template.
+
+        Keyed on (caller, the job's ``organization_ansible_id``, and the job's ``template_metadata``);
+        the unique constraint on TemplateMetadataOverride caps this at one joined row per job, so
+        aggregation cardinality is unchanged. Jobs with a NULL ``organization_ansible_id`` match no
+        override (fail closed: the shared TemplateMetadata values are reported).
+        """
+        if user is None or not getattr(user, "is_authenticated", False):
+            return None
+        return FilteredRelation(
+            "template_metadata__overrides",
+            condition=Q(
+                template_metadata__overrides__user=user,
+                template_metadata__overrides__organization_ansible_id=F("organization_ansible_id"),
+            ),
+        )
+
     def _build_aggregated_queryset(self, base_qs: QuerySet[JobData]) -> QuerySet:
         """
         Applies grouping, cost, and time annotations to a pre-filtered JobData queryset.
         Must be called after all CustomReportFilter filtering has been applied to base_qs,
         because the custom filter methods (after_date, organizations, etc.) are only available
         on JobDataQuerySet, not on the ValuesQuerySet this method returns.
+
+        Per-user, per-organization TemplateMetadataOverride rows are honored field-by-field:
+        a null override estimate falls back to the shared TemplateMetadata value. Grouping is by
+        template only; manual totals sum the per-job effective manual estimates, the reported
+        per-run creation estimate is the MAX effective creation estimate across the included
+        jobs (charged once per template row, ignored when template creation time is disabled),
+        and the per-run manual estimate is null when the included jobs disagree (no single
+        estimate).
         """
         subscription_cost = self._subscription_cost()
         average_cost_employee_minute = subscription_cost.cost_employee_per_minute
@@ -623,32 +664,50 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
         )
         enable_template_creation_time = subscription_cost.include_template_creation_time_in_costs
 
-        coalesced_manual_minutes = Coalesce(F("time_taken_manually_execute_minutes"), Value(0))
-        coalesced_create_minutes = Coalesce(F("time_taken_create_automation_minutes"), Value(0))
+        request = getattr(self, "request", None)
+        override_join = self._template_metadata_override_join(getattr(request, "user", None))
+        shared_manual = F("template_metadata__time_taken_manually_execute_minutes")
+        shared_create = F("template_metadata__time_taken_create_automation_minutes")
 
-        if enable_template_creation_time:
-            automated_costs = (coalesced_create_minutes * average_cost_employee_minute) + (
-                F("elapsed") * aap_subscription_per_second
+        # Exclude rows without template_metadata: ReportSerializer.id sources from
+        # template_metadata_id, so null rows would cause serialization to fail.
+        override_base = base_qs.filter(template_metadata_id__isnull=False)
+        if override_join is not None:
+            # Field-by-field fallback: a null override estimate resolves to the shared row.
+            # Effective estimates must be annotated per job, before grouping by template.
+            override_base = override_base.annotate(
+                _template_metadata_override=override_join,
+                _eff_manual=Coalesce(
+                    F("_template_metadata_override__time_taken_manually_execute_minutes"), shared_manual
+                ),
+                _eff_create=Coalesce(
+                    F("_template_metadata_override__time_taken_create_automation_minutes"), shared_create
+                ),
             )
-            time_savings = F("manual_time") - F("elapsed") - (coalesced_create_minutes * decimal.Decimal(60))
+            eff_manual = F("_eff_manual")
+            eff_create = F("_eff_create")
+        else:
+            # No authenticated caller (e.g. unit mocks): shared estimates only.
+            eff_manual = shared_manual
+            eff_create = shared_create
+
+        manual_minutes = Coalesce(F("_manual_total"), Value(0))
+        if enable_template_creation_time:
+            automated_costs = Coalesce(F("time_taken_create_automation_minutes"), Value(0)) * (
+                average_cost_employee_minute
+            ) + (F("elapsed") * aap_subscription_per_second)
+            time_savings = (
+                F("manual_time")
+                - F("elapsed")
+                - (Coalesce(F("time_taken_create_automation_minutes"), Value(0)) * decimal.Decimal(60))
+            )
         else:
             automated_costs = F("elapsed") * aap_subscription_per_second
             time_savings = F("manual_time") - F("elapsed")
-
-        # Manual minutes are a per-job-run estimate (see TemplateMetadata defaults); scale by runs,
-        # not Sum(num_hosts), which would mis-apply one run's minute estimate across all hosts.
-        manual_costs = F("runs") * coalesced_manual_minutes * average_cost_employee_minute
-        manual_time = F("runs") * (coalesced_manual_minutes * 60)
-
         return (
-            # Exclude rows without template_metadata: ReportSerializer.id sources from
-            # template_metadata_id, so null rows would cause serialization to fail.
-            base_qs.filter(template_metadata_id__isnull=False)
-            .values(
+            override_base.values(
                 "template_metadata_id",
                 "template_metadata__template_name",
-                time_taken_manually_execute_minutes=F("template_metadata__time_taken_manually_execute_minutes"),
-                time_taken_create_automation_minutes=F("template_metadata__time_taken_create_automation_minutes"),
             )
             .annotate(
                 runs=Count("id"),
@@ -656,11 +715,24 @@ class DashboardReportViewSet(ReadOnlyModelViewSet):
                 failed_runs=Count("id", filter=Q(status=JobStatusChoices.FAILED)),
                 elapsed=Sum("elapsed"),
                 num_hosts=Sum("num_hosts"),
+                # Per-job effective estimates summed across included jobs (manual) and maximized
+                # across included jobs (creation, applied once per template below).
+                _manual_total=Sum(eff_manual),
+                _manual_nonnull=Count(eff_manual),
+                _manual_min=Min(eff_manual),
+                _manual_max=Max(eff_manual),
+                time_taken_create_automation_minutes=Max(eff_create),
             )
             .annotate(
+                # No single per-run manual estimate when the included jobs disagree: report null.
+                time_taken_manually_execute_minutes=Case(
+                    When(_manual_nonnull=F("runs"), _manual_min=F("_manual_max"), then=F("_manual_max")),
+                    default=Value(None),
+                    output_field=models.BigIntegerField(null=True),
+                ),
+                manual_costs=manual_minutes * average_cost_employee_minute,
+                manual_time=manual_minutes * 60,
                 automated_costs=automated_costs,
-                manual_costs=manual_costs,
-                manual_time=manual_time,
             )
             .annotate(
                 time_savings=time_savings,
