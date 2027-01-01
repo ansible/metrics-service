@@ -286,13 +286,30 @@ toward resolution. Terminal states are ignored by the sync.
 
 ## 9. Design Invariants
 
-These are the rules the state machine depends on for correctness.
-The `/state-machine-review` skill checks these automatically.
+These are the properties the state machine depends on for correctness. Check
+changes against the properties, not against a list of functions: a new writer is
+fine as long as it keeps them.
 
-1. **`submit_task_to_dispatcher` never sets status** — it raises on failure so callers decide error policy
-2. **`retry()` is an atomic state writer** — conditional `UPDATE WHERE status='failed'`, never calls submit, never touches TaskExecution
-3. **Periodic sync is the sole automatic retry** — `execute_claimed` and `execute_db_task` never call retry
-4. **`attempts` increments exactly once per attempt** — in `_claim_task` (atomic) or `handle_task_error` (pre-claim failure)
-5. **Terminal states are never overwritten** — `_claim_task` filters `status='pending'`, `_fail_stuck_tasks` filters `status='running'`
-6. **All retry callers go through `task.retry()`** — API, CLI, and periodic scheduler; no manual field setting
-7. **Only `_claim_task` sets `running`** — `update_task_status` raises `ValueError` on `status="running"`; the `pending → running` claim (set `started_at`, increment `attempts`) is owned exclusively by `_claim_task`, atomically
+1. **Every status write is guarded by the row's own current state** — in the
+   same statement (`UPDATE ... WHERE status = ...`) or on the row locked with
+   `select_for_update()`, never read-then-save. The guard of each transition is
+   in §3: the claim needs `pending`, a worker result its claim's `attempts` and
+   `running` (or `cancelled`, for a success), timeout recovery `running` past
+   `TASK_TIMEOUT`, `retry()` `failed`, cancelling `pending` or `running`.
+2. **Only the claim starts an attempt** — `_claim_task` alone sets `running` and
+   `started_at`, increments `attempts` and creates the `TaskExecution`. Since
+   nothing else changes `attempts`, it identifies the claim.
+3. **An execution is closed once** — by its worker or by timeout recovery,
+   whichever comes first, and never reopened.
+4. **The periodic sync recovers every non-terminal state, and is the only
+   automatic retry** — a task that was not claimed stays `pending` and is
+   submitted again; a stuck one times out to `failed`; a `failed` one with
+   attempts left is retried.
+
+Races whose worst outcome is repaired by (4) need no extra locking. A guard is
+only needed where an outcome would otherwise stick, such as a terminal state
+overwritten or a retry lost.
+
+Submitting a task twice is harmless, as only one claim succeeds. With more than
+one scheduler, a recurring task can still fire once per scheduler, so task
+functions must tolerate running twice.
