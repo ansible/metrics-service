@@ -11,6 +11,7 @@ import pytest
 from django.db import DatabaseError, models
 from django.db.utils import ConnectionHandler
 from django.http import QueryDict
+from rest_framework.exceptions import NotFound
 from rest_framework.request import Request
 
 from apps.dashboard_reports.filters import (
@@ -409,6 +410,145 @@ class TestFilterOptionsViewSet:
     def test_not_found_msg(self, viewset):
         """not_found_msg formats the pk correctly."""
         assert "42" in viewset.not_found_msg(42)
+
+
+@pytest.mark.unit
+class TestFilterOptionsViewSetPageValidation:
+    """Regression tests for page validation in FilterOptionsViewSet.list (DRF invalid page semantics)."""
+
+    @pytest.fixture
+    def viewset(self):
+        vs = FilterOptionsViewSet()
+        vs.awx_query_function = MagicMock(return_value=([{"id": 1, "name": "org1"}], 25))
+        return vs
+
+    def _request(self, query_string: str, scope_kind: ReadScopeKind = ReadScopeKind.GLOBAL) -> MagicMock:
+        request = MagicMock()
+        request._read_scope = ReadScope(scope_kind)
+        request.query_params = QueryDict(query_string)
+        request.get_full_path.return_value = f"/api/v1/dashboard_reports/labels/?{query_string}"
+        return request
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_page_zero_does_not_fetch(self, mock_conn, viewset):
+        request = self._request("page=0")
+        with pytest.raises(NotFound):
+            viewset.list(request)
+        viewset.awx_query_function.assert_not_called()
+        mock_conn.assert_not_called()
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_page_negative_does_not_fetch(self, mock_conn, viewset):
+        request = self._request("page=-2")
+        with pytest.raises(NotFound):
+            viewset.list(request)
+        viewset.awx_query_function.assert_not_called()
+        mock_conn.assert_not_called()
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_page_non_integer_does_not_fetch(self, mock_conn, viewset):
+        request = self._request("page=abc")
+        with pytest.raises(NotFound):
+            viewset.list(request)
+        viewset.awx_query_function.assert_not_called()
+        mock_conn.assert_not_called()
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_page_float_string_does_not_fetch(self, mock_conn, viewset):
+        request = self._request("page=1.5")
+        with pytest.raises(NotFound):
+            viewset.list(request)
+        viewset.awx_query_function.assert_not_called()
+        mock_conn.assert_not_called()
+
+    def test_list_invalid_page_detail_matches_drf(self, viewset):
+        request = self._request("page=abc")
+        with pytest.raises(NotFound) as excinfo:
+            viewset.list(request)
+        assert str(excinfo.value.detail) == "Invalid page."
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_invalid_page_does_not_fetch_when_scope_denied(self, mock_conn, viewset):
+        request = self._request("page=0", scope_kind=ReadScopeKind.NONE)
+        with pytest.raises(NotFound):
+            viewset.list(request)
+        viewset.awx_query_function.assert_not_called()
+        mock_conn.assert_not_called()
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_first_page_fetches_with_offset_zero(self, mock_conn, viewset):
+        mock_db = MagicMock()
+        mock_conn.return_value = mock_db
+        request = self._request("page=1")
+        viewset.request = request
+        response = viewset.list(request)
+        assert response.status_code == 200
+        kwargs = viewset.awx_query_function.call_args.kwargs
+        assert kwargs["offset"] == 0
+        assert kwargs["limit"] == 50
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_later_page_fetches_with_offset(self, mock_conn, viewset):
+        mock_db = MagicMock()
+        mock_conn.return_value = mock_db
+        request = self._request("page=3&page_size=10")
+        viewset.request = request
+        response = viewset.list(request)
+        assert response.status_code == 200
+        kwargs = viewset.awx_query_function.call_args.kwargs
+        assert kwargs["offset"] == 20
+        assert kwargs["limit"] == 10
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_last_page_alias_fetches_final_page(self, mock_conn, viewset):
+        # total=25 with page_size=10 -> 3 pages; the alias must fetch offset 20, not page 1.
+        mock_db = MagicMock()
+        mock_conn.return_value = mock_db
+        request = self._request("page=last&page_size=10")
+        viewset.request = request
+        response = viewset.list(request)
+        assert response.status_code == 200
+        assert response.data["count"] == 25
+        offsets = [call.kwargs["offset"] for call in viewset.awx_query_function.call_args_list]
+        assert offsets[-1] == 20
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_out_of_range_page_raises_not_found(self, mock_conn, viewset):
+        mock_db = MagicMock()
+        mock_conn.return_value = mock_db
+        viewset.awx_query_function = MagicMock(return_value=([], 3))  # one page of 50
+        request = self._request("page=2")
+        viewset.request = request
+        with pytest.raises(NotFound):
+            viewset.list(request)
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_huge_page_offset_exceeding_bigint_does_not_fetch(self, mock_conn, viewset):
+        # (page - 1) * page_size would overflow Postgres' signed 64-bit OFFSET; refuse before any SQL.
+        request = self._request("page=99999999999999999999")
+        with pytest.raises(NotFound):
+            viewset.list(request)
+        viewset.awx_query_function.assert_not_called()
+        mock_conn.assert_not_called()
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_huge_page_offset_exceeding_bigint_with_page_size_does_not_fetch(self, mock_conn, viewset):
+        request = self._request("page=46116860184273882&page_size=200")
+        with pytest.raises(NotFound):
+            viewset.list(request)
+        viewset.awx_query_function.assert_not_called()
+        mock_conn.assert_not_called()
+
+    @patch("apps.dashboard_reports.viewsets.filter_options.get_db_connection")
+    def test_list_empty_page_param_defaults_to_first_page(self, mock_conn, viewset):
+        # Installed DRF: request.query_params.get('page') or 1 — an empty ?page= means page 1.
+        mock_db = MagicMock()
+        mock_conn.return_value = mock_db
+        request = self._request("page=")
+        viewset.request = request
+        response = viewset.list(request)
+        assert response.status_code == 200
+        assert viewset.awx_query_function.call_args.kwargs["offset"] == 0
 
 
 @pytest.mark.unit
