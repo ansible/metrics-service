@@ -376,6 +376,19 @@ def test_local_post_hook_observes_dab_yaml_and_environment(use_environment, tmp_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("endpoint", [None, "https://collector.example.com:4317"])
+def test_observability_requires_collector_endpoint(endpoint):
+    overrides = {"METRICS_SERVICE_ANSIBLE_OBSERVABILITY_OTLP_ENDPOINT": endpoint} if endpoint else {}
+    settings = _loaded_settings(
+        overrides, ["INSTALLED_APPS", "ANSIBLE_OBSERVABILITY_OTLP_ENDPOINT", "ANSIBLE_OBSERVABILITY_SERVICE_NAME"]
+    )
+
+    assert ("ansible_base.observability" in settings["INSTALLED_APPS"]) is bool(endpoint)
+    assert settings["ANSIBLE_OBSERVABILITY_OTLP_ENDPOINT"] == endpoint
+    assert settings["ANSIBLE_OBSERVABILITY_SERVICE_NAME"] == "metrics-service"
+
+
+@pytest.mark.unit
 def test_prometheus_hook_wraps_environment_middleware_after_local_settings(tmp_path):
     local_file = tmp_path / "settings.local.py"
     local_file.write_text("DEBUG = False\n")

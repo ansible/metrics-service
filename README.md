@@ -474,6 +474,18 @@ export METRICS_SERVICE_DATABASES__default__HOST=localhost
 export METRICS_SERVICE_DATABASES__default__PORT=5432
 ```
 
+### OpenTelemetry
+
+To export traces and logs through django-ansible-base, set the OTLP/gRPC collector
+endpoint before starting Metrics Service:
+
+```bash
+export METRICS_SERVICE_ANSIBLE_OBSERVABILITY_OTLP_ENDPOINT=https://collector.example.com:4317
+```
+
+Export is disabled by default. The service name defaults to `metrics-service`;
+override it with `METRICS_SERVICE_ANSIBLE_OBSERVABILITY_SERVICE_NAME`.
+
 ### Logging Configuration
 
 Metrics Service uses a centralized logging system that integrates with Django's logging framework. All log levels are controlled by a single environment variable.

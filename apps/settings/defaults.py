@@ -5,6 +5,7 @@ The settings here overrides any setting previously loaded
 from the `metrics_service.settings`.
 """
 
+import os
 from pathlib import Path
 
 from dynaconf import Dynaconf, post_hook
@@ -27,6 +28,11 @@ dab_applications = [
     "ansible_base.rest_filters",
     "ansible_base.rest_pagination",
 ]
+
+# DAB starts exporting on app startup, even without a configured collector.
+ANSIBLE_OBSERVABILITY_SERVICE_NAME = "metrics-service"
+if os.getenv("METRICS_SERVICE_ANSIBLE_OBSERVABILITY_OTLP_ENDPOINT", "").strip():
+    dab_applications.append("ansible_base.observability")
 
 # List of applications from the apps/ folder
 project_applications = [
@@ -270,8 +276,6 @@ def load_prometheus_middlewares(settings: Dynaconf) -> dict:
 @post_hook
 def load_segment_write_key(settings: Dynaconf) -> dict:
     """Load SEGMENT_WRITE_KEY from file if configured."""
-    import os
-
     from apps.core.segment import read_segment_key_from_path
 
     # Respect env/settings precedence: do not overwrite if already set
@@ -301,7 +305,6 @@ def parse_allowed_hosts_env(settings: Dynaconf) -> dict:
     """Parse METRICS_SERVICE_ALLOWED_HOSTS from environment (CSV or JSON array)."""
     import json
     import logging
-    import os
 
     if not os.environ.get("METRICS_SERVICE_ALLOWED_HOSTS"):
         return {}
@@ -334,7 +337,6 @@ def parse_allowed_hosts_env(settings: Dynaconf) -> dict:
 def setup_json_logging_for_production(settings: Dynaconf) -> dict:
     """Enable JSON logging when in production mode or when METRICS_SERVICE_LOG_FORMAT=json."""
     import copy
-    import os
 
     environment = os.environ.get("METRICS_SERVICE_MODE", "development").lower()
     if environment == "production" or os.environ.get("METRICS_SERVICE_LOG_FORMAT", "").lower() == "json":
