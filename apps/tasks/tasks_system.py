@@ -282,9 +282,7 @@ def execute_db_task(**kwargs) -> dict[str, Any]:
         return execute_claimed(task, execution)
 
     except Exception as e:
-        return handle_task_error(
-            task, execution, task_id=task_id, execution_id=(execution.id if execution else None), exception=e
-        )
+        return handle_task_error(task, execution, task_id=task_id, exception=e)
 
 
 def submit_task_to_dispatcher(task: Any) -> None:
