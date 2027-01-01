@@ -296,6 +296,20 @@ class TaskExecutionSerializer(BaseModelSerializer):
             "task": {"view_name": "tasks:v1:task-detail"},
         }
 
+    def validate_status(self, value: str) -> str:
+        """
+        Reject marking an execution pending or running through the API.
+
+        Only a worker's claim starts an attempt. A live execution revived here would make the scheduler
+        skip its task as already submitted, until timeout recovery closes the execution.
+        """
+        if value in ("pending", "running") and getattr(self.instance, "status", None) != value:
+            raise serializers.ValidationError(
+                f"Executions only become {value} when a worker claims their task; "
+                "use the task retry endpoint to run it again."
+            )
+        return value
+
     def get_duration(self, obj) -> float | None:
         """Get execution duration in seconds."""
         if obj.started_at and obj.completed_at:

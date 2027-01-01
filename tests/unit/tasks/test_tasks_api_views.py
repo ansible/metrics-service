@@ -817,6 +817,30 @@ class TestTaskExecutionViewSet(APITestCase):
         assert response.status_code == status.HTTP_200_OK
         assert response.data["status"] == "running"
 
+    def test_execution_cannot_be_revived_as_live(self):
+        """Only a worker's claim makes an execution pending or running."""
+        self.client.force_authenticate(user=self.user)
+        done = TaskExecution.objects.create(task=self.task, status="completed")
+        url = reverse("tasks:v1:taskexecution-detail", kwargs={"pk": done.pk})
+
+        for live in ("pending", "running"):
+            response = self.client.patch(url, {"status": live}, format="json")
+            assert response.status_code == status.HTTP_400_BAD_REQUEST
+            assert list(response.data) == ["status"]
+
+        done.refresh_from_db()
+        assert done.status == "completed"
+
+    def test_execution_edits_that_keep_its_status_are_allowed(self):
+        """Editing a running execution without changing its status, or closing it, stays possible."""
+        self.client.force_authenticate(user=self.user)
+        running = TaskExecution.objects.create(task=self.task, status="running")
+        url = reverse("tasks:v1:taskexecution-detail", kwargs={"pk": running.pk})
+
+        response = self.client.patch(url, {"status": "running", "worker_id": "w2"}, format="json")
+        assert response.status_code == status.HTTP_200_OK
+        assert self.client.patch(url, {"status": "failed"}, format="json").status_code == status.HTTP_200_OK
+
     def test_execution_viewset_initialization(self):
         """Test TaskExecutionViewSet can be initialized."""
         viewset = TaskExecutionViewSet()
