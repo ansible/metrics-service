@@ -9287,7 +9287,7 @@
         "/api/v1/tasks/{id}/cancel/": {
             "post": {
                 "operationId": "tasks_cancel_create",
-                "description": "This endpoint replicates the functionality of: 'python manage.py manage_tasks cancel <task_id>'",
+                "description": "Cancel a pending or running task so it is not run or retried. A running worker is not stopped: if it succeeds, the task is completed after all. Other states return 400.",
                 "summary": "Cancel a pending or running task.",
                 "parameters": [
                     {

@@ -12,7 +12,7 @@ from ansible_base.activitystream.models import AuditableModel
 from ansible_base.lib.abstract_models import CommonModel, NamedCommonModel
 from croniter import croniter
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from apps.core.json_utils import json_size_bytes, to_jsonable
@@ -159,6 +159,30 @@ class Task(NamedCommonModel, AuditableModel, StatusTrackingMixin):
         self.started_at = None
         self.completed_at = None
         self.scheduled_time = scheduled_time
+        return True
+
+    def cancel(self) -> bool:
+        """
+        Cancel a pending or running task, so it is neither run nor retried.
+
+        This does not stop a running worker. If that worker succeeds, the task still ends up completed;
+        a failure or timeout leaves it cancelled, so it is not retried. The status is checked on the
+        locked row, so a result committed in the meantime wins.
+
+        Returns:
+            bool: True if the task was cancelled, False if it was already in another state
+        """
+        from .utils import _lock_one
+
+        with transaction.atomic():
+            task = _lock_one(Task.objects.filter(pk=self.pk, status__in=("pending", "running")))
+            if task is None:
+                return False
+            task.status = "cancelled"
+            task.completed_at = timezone.now()
+            task.save(update_fields=["status", "completed_at", "modified"])
+
+        self.status, self.completed_at = task.status, task.completed_at
         return True
 
     def can_delete(self) -> bool:

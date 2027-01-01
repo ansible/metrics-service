@@ -41,13 +41,17 @@ class TaskUtilsTestCase(TestCase):
             "awx_database, database",
         )
 
-    def test_handle_task_error_with_instances(self):
-        """Test error handling with task and execution instances."""
-        execution = TaskExecution.objects.create(task=self.task, status="running", worker_id="test-worker")
+    def _claim(self):
+        """Claim self.task the way a worker does, returning (task, execution)."""
+        from apps.tasks.tasks_system import _claim_task
 
-        result = utils.handle_task_error(
-            task_instance=self.task, execution_instance=execution, error_message="Test error"
-        )
+        return _claim_task(self.task.id)
+
+    def test_handle_task_error_with_instances(self):
+        """Test error handling with a claimed task and execution."""
+        task, execution = self._claim()
+
+        result = utils.handle_task_error(task_instance=task, execution_instance=execution, error_message="Test error")
 
         self.task.refresh_from_db()
         execution.refresh_from_db()
@@ -65,37 +69,26 @@ class TaskUtilsTestCase(TestCase):
 
     def test_handle_task_error_with_exception(self):
         """Test error handling with exception."""
-        utils.handle_task_error(task_instance=self.task, exception=ValueError("Test exception"))
+        task, execution = self._claim()
+        utils.handle_task_error(task, execution, exception=ValueError("Test exception"))
 
         self.task.refresh_from_db()
         self.assertEqual(self.task.status, "failed")
         self.assertIn("Test exception", self.task.error_message)
 
-    def test_handle_task_error_with_ids(self):
-        """Test error handling with task and execution IDs."""
-        execution = TaskExecution.objects.create(task=self.task, status="running", worker_id="test-worker")
-
-        utils.handle_task_error(task_id=self.task.id, execution_id=execution.id, error_message="Test error")
-
-        self.task.refresh_from_db()
-        execution.refresh_from_db()
-
-        self.assertEqual(self.task.status, "failed")
-        self.assertEqual(execution.status, "failed")
-
-    def test_handle_task_error_invalid_ids(self):
-        """Test error handling with invalid IDs."""
-        result = utils.handle_task_error(task_id=99999, execution_id=99999, error_message="Test error")
+    def test_handle_task_error_without_claim(self):
+        """Without a claim there is nothing to finalize, only an error result."""
+        result = utils.handle_task_error(task_id=99999, error_message="Test error")
 
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["error"], "Test error")
 
     def test_update_task_status_completed(self):
         """Test updating task status to completed."""
-        execution = TaskExecution.objects.create(task=self.task, status="running", worker_id="test-worker")
+        task, execution = self._claim()
 
         result_data = {"result": "success"}
-        utils.update_task_status(self.task, execution, "completed", result_data)
+        utils.update_task_status(task, execution, "completed", result_data)
 
         self.task.refresh_from_db()
         execution.refresh_from_db()
@@ -110,13 +103,21 @@ class TaskUtilsTestCase(TestCase):
 
     def test_update_task_status_failed(self):
         """Test updating task status to failed."""
-        utils.update_task_status(self.task, None, "failed", error_message="Test error")
+        task, execution = self._claim()
+        utils.update_task_status(task, execution, "failed", error_message="Test error")
 
         self.task.refresh_from_db()
 
         self.assertEqual(self.task.status, "failed")
         self.assertEqual(self.task.error_message, "Test error")
         self.assertIsNotNone(self.task.completed_at)
+
+    def test_update_task_status_rejects_non_terminal_status(self):
+        """Only the claim moves a task to running; results must be terminal."""
+        task, execution = self._claim()
+        for status in ("running", "pending", "cancelled"):
+            with self.assertRaises(ValueError):
+                utils.update_task_status(task, execution, status)
 
     def test_create_task_result_success(self):
         """Test creating successful task result."""

@@ -22,6 +22,8 @@ stateDiagram-v2
     pending --> cancelled: API POST /cancel<br/>or CLI cancel
     running --> cancelled: API POST /cancel<br/>or CLI cancel
 
+    cancelled --> completed: Worker success<br/>after cancellation
+
     completed --> [*]
     cancelled --> [*]
 
@@ -74,17 +76,22 @@ its backoff delay is effectively a **scheduled** task until the delay elapses
 | # | From | To | Trigger | Code | attempts? |
 |---|------|----|---------|------|-----------|
 | 1 | `pending` | `running` | Dispatcher worker picks up task | `tasks_system.py:_claim_task()` | +1 (atomic F-expression) |
-| 2 | `running` | `completed` | Task function returns success | `utils.py:update_task_status()` | no |
-| 3 | `running` | `failed` | Task function returns error | `utils.py:update_task_status()` | no |
-| 4 | `running` | `failed` | Unhandled exception in worker | `utils.py:handle_task_error()` | no |
+| 2 | `running` | `completed` | Task function returns success, claim still current | `utils.py:update_task_status()` | no |
+| 3 | `running` | `failed` | Task function returns error, claim still current | `utils.py:update_task_status()` | no |
+| 4 | `running` | `failed` | Unhandled exception in worker, claim still current | `utils.py:handle_task_error()` | no |
 | 5 | `running` | `failed` | Stuck beyond TASK_TIMEOUT (1h) | `cron_scheduler.py:_fail_stuck_tasks()` | no |
-| 6 | `pending` | `failed` | Error before _claim_task runs | `utils.py:handle_task_error()` | +1 |
-| 7 | `failed` | `pending` | Periodic retry (auto, non-recurring only) | `cron_scheduler.py:_retry_failed_tasks()` → `task.retry()` | no (already counted) |
-| 8 | `failed` | `pending` | API `POST /retry` | `v1/views.py` → `task.retry()` | no |
-| 9 | `failed` | `pending` | CLI `tasks retry <id>` | `metrics_service.py` → `task.retry()` | no |
-| 10 | `failed` | `pending` | CLI `tasks retry <id> --force` | `metrics_service.py` → `task.retry(force=True)` | no |
-| 11 | `pending` | `cancelled` | API `POST /cancel` or CLI | `v1/views.py` / `metrics_service.py` | no |
-| 12 | `running` | `cancelled` | API `POST /cancel` or CLI | `v1/views.py` / `metrics_service.py` | no |
+| 6 | `failed` | `pending` | Periodic retry (auto, non-recurring only) | `cron_scheduler.py:_retry_failed_tasks()` → `task.retry()` | no (already counted) |
+| 7 | `failed` | `pending` | API `POST /retry` | `v1/views.py` → `task.retry()` | no |
+| 8 | `failed` | `pending` | CLI `tasks retry <id>` | `metrics_service.py` → `task.retry()` | no |
+| 9 | `failed` | `pending` | CLI `tasks retry <id> --force` | `metrics_service.py` → `task.retry(force=True)` | no |
+| 10 | `pending` | `cancelled` | API `POST /cancel` or CLI | `models.py:Task.cancel()` | no |
+| 11 | `running` | `cancelled` | API `POST /cancel` or CLI | `models.py:Task.cancel()` | no |
+| 12 | `cancelled` | `completed` | Task function of a cancelled running task returns success | `utils.py:update_task_status()` | no |
+
+Cancelling checks the status on the locked row, so it never overwrites a result
+committed in the meantime. It does not stop a running worker. Cancelling a
+running task means it is not retried: a failure or timeout leaves it cancelled,
+while a success still completes it.
 
 ### Retry paths
 
@@ -106,9 +113,16 @@ in `_claim_task()`, via an atomic `UPDATE ... SET attempts = attempts + 1
 WHERE status = 'pending'`. This guarantees convergence — every retry burns
 one attempt, and `max_attempts` (default 3) caps the total.
 
-Exception: `handle_task_error()` increments attempts when a task fails before
-reaching `_claim_task` (previous_status == "pending"), since the atomic
-increment never ran.
+Because nothing else changes `attempts`, it also identifies the claim. A worker's
+result is written to the Task only with the `attempts` value that worker's claim
+set, and only while the Task is `running`, or `cancelled` for a success.
+Cancelling never stops the worker, so work that did complete is recorded; a
+failure leaves the Task cancelled, and so not retried. A worker that finishes
+after a timeout, or after a retry was claimed again, cannot overwrite either.
+Its `TaskExecution` records the outcome unless timeout recovery closed it first.
+
+An error before the claim (for example the claim itself raising) writes nothing:
+the task is still `pending` and the next periodic sync submits it again.
 
 ## 4. Crash Recovery
 
@@ -292,7 +306,7 @@ The `/state-machine-review` skill checks these automatically.
 1. **`submit_task_to_dispatcher` never sets status** — it raises on failure so callers decide error policy
 2. **`retry()` is an atomic state writer** — conditional `UPDATE WHERE status='failed'`, never calls submit, never touches TaskExecution
 3. **Periodic sync is the sole automatic retry** — `execute_claimed` and `execute_db_task` never call retry
-4. **`attempts` increments exactly once per attempt** — in `_claim_task` (atomic) or `handle_task_error` (pre-claim failure)
-5. **Terminal states are never overwritten** — `_claim_task` filters `status='pending'`, `_fail_stuck_tasks` filters `status='running'`
+4. **`attempts` increments exactly once per attempt** — only in `_claim_task` (atomic), which makes it the claim's identity
+5. **Terminal states are never overwritten** — `_claim_task` filters `status='pending'`, `_fail_stuck_tasks` filters `status='running'`, worker results filter the claim's `attempts` and `status='running'`. The one exception: a success of a cancelled running task's own claim completes it
 6. **All retry callers go through `task.retry()`** — API, CLI, and periodic scheduler; no manual field setting
-7. **Only `_claim_task` sets `running`** — `update_task_status` raises `ValueError` on `status="running"`; the `pending → running` claim (set `started_at`, increment `attempts`) is owned exclusively by `_claim_task`, atomically
+7. **Only `_claim_task` sets `running`** — `update_task_status` only accepts `completed`/`failed`; the `pending → running` claim (set `started_at`, increment `attempts`) is owned exclusively by `_claim_task`, atomically

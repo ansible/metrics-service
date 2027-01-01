@@ -255,7 +255,10 @@ class TaskViewSet(BaseViewSet):
 
     @extend_schema(
         summary="Cancel a pending or running task.",
-        description="This endpoint replicates the functionality of: 'python manage.py manage_tasks cancel <task_id>'",
+        description=(
+            "Cancel a pending or running task so it is not run or retried. A running worker is not stopped: "
+            "if it succeeds, the task is completed after all. Other states return 400."
+        ),
         responses={
             200: inline_serializer(name="TaskCancelResponse", fields={"message": serializers.CharField()}),
             400: inline_serializer(name="TaskCancelErrorResponse", fields={"error": serializers.CharField()}),
@@ -266,9 +269,6 @@ class TaskViewSet(BaseViewSet):
         """
         Cancel a pending or running task.
 
-        This endpoint replicates the functionality of:
-        python manage.py manage_tasks cancel <task_id>
-
         Args:
             request: HTTP request
             pk: Primary key of the task
@@ -278,12 +278,10 @@ class TaskViewSet(BaseViewSet):
         """
         task = self.get_object()
 
-        if task.status in ["completed", "cancelled", "failed"]:
+        if not task.cancel():
+            task.refresh_from_db(fields=["status"])
             error_response = build_error_response(f"Cannot cancel task with status: {task.status}", status_code=400)
             return Response(error_response, status=status.HTTP_400_BAD_REQUEST)
-
-        task.status = "cancelled"
-        task.save(update_fields=["status", "modified"])
 
         return Response({"message": f"Task '{task.name}' cancelled"})
 

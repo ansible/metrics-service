@@ -750,45 +750,6 @@ class TestTaskRetryBehavior(TestCase):
         assert result is False
 
     # Tests from test_handle_task_error_attempts.py
-    def test_handle_task_error_increments_attempts_for_pending_task(self):
-        """
-        Test that handle_task_error increments attempts for a task that fails
-        before reaching "running" status (early failure scenario).
-        """
-        from apps.tasks.utils import handle_task_error
-
-        # Create a task in pending status (never started running)
-        task = Task(
-            name="Test Task",
-            function_name="test_func",
-            status="pending",
-            attempts=0,
-            max_attempts=3,
-            created_by=self.user,
-        )
-        task.save()
-
-        # Create an execution record
-        execution = TaskExecution.objects.create(task=task, status="pending", worker_id="test-worker")
-
-        # Simulate an error that occurs before the task reaches "running" status
-        # (e.g., function not found, invalid parameters, etc.)
-        result = handle_task_error(
-            task_instance=task,
-            execution_instance=execution,
-            error_message="Function not found",
-        )
-
-        # Refresh from database
-        task.refresh_from_db()
-
-        # Verify attempts was incremented
-        assert task.attempts == 1, "Attempts should be incremented for early failure"
-        assert task.status == "failed"
-        assert task.error_message == "Function not found"
-        assert task.completed_at is not None
-        assert result["status"] == "error"
-
     def test_handle_task_error_does_not_double_increment_for_running_task(self):
         """
         Test that handle_task_error does NOT double-increment attempts for a task
@@ -830,88 +791,40 @@ class TestTaskRetryBehavior(TestCase):
         assert task.completed_at is not None
         assert result["status"] == "error"
 
-    def test_handle_task_error_allows_correct_retry_behavior(self):
-        """
-        Test that the fix prevents infinite retry loops by correctly
-        incrementing attempts for early failures.
-        """
+    def test_repeated_failures_converge_on_max_attempts(self):
+        """Each claim burns one attempt, so claim -> fail -> retry stops at max_attempts."""
+        from apps.tasks.tasks_system import _claim_task
         from apps.tasks.utils import handle_task_error
 
-        # Create a task that will fail before reaching "running" status
-        task = Task(
-            name="Test Task",
-            function_name="test_func",
-            status="pending",
-            attempts=0,
-            max_attempts=3,
-            created_by=self.user,
-        )
-        task.save()
+        task = Task.objects.create(name="Test Task", function_name="test_func", max_attempts=3, created_by=self.user)
 
-        execution = TaskExecution.objects.create(task=task, status="pending", worker_id="test-worker")
-
-        # Simulate multiple early failures (e.g., function not found each time)
         for expected_attempts in range(1, 4):
-            # Simulate failure before reaching "running" status
-            handle_task_error(
-                task_instance=task,
-                execution_instance=execution,
-                error_message="Function not found",
-            )
+            claimed, execution = _claim_task(task.id)
+            handle_task_error(claimed, execution, error_message="Function not found")
 
             task.refresh_from_db()
-            assert task.attempts == expected_attempts, f"Attempts should be {expected_attempts}"
-            assert task.status == "failed"
+            execution.refresh_from_db()
+            assert task.attempts == expected_attempts
+            assert task.status == execution.status == "failed"
+            assert task.retry() is (expected_attempts < 3)
 
-            # After each failure, check if task can be retried
-            # Task should be retryable before max_attempts is reached
-            if expected_attempts < 3:
-                assert task.can_retry() is True, f"Task should be retryable at attempt {expected_attempts}"
-                # Reset task to pending to simulate retry (this is what would happen in practice)
-                task.status = "pending"
-                task.error_message = ""
-                task.save()
-            else:
-                assert task.can_retry() is False, "Task should not be retryable after max_attempts reached"
+        assert TaskExecution.objects.filter(task=task).count() == 3
 
-        # Final verification: After 3 attempts, task should NOT be retryable
-        task.refresh_from_db()
-        assert task.attempts == 3
-        assert task.can_retry() is False, "Task should not be retryable after max_attempts reached"
+    def test_failure_before_claim_leaves_task_pending(self):
+        """A claim that raises rolls back: the task stays pending for the next sync, attempts untouched."""
+        from apps.tasks.tasks_system import execute_db_task
 
-    def test_handle_task_error_with_task_id_and_execution_id(self):
-        """
-        Test that handle_task_error works correctly when called with
-        task_id and execution_id instead of instances.
-        """
-        from apps.tasks.utils import handle_task_error
+        task = Task.objects.create(name="Test Task", function_name="test_func", created_by=self.user)
 
-        task = Task(
-            name="Test Task",
-            function_name="test_func",
-            status="pending",
-            attempts=0,
-            max_attempts=3,
-            created_by=self.user,
-        )
-        task.save()
-
-        execution = TaskExecution.objects.create(task=task, status="pending", worker_id="test-worker")
-
-        # Call with IDs instead of instances (as done in execute_db_task line 404)
-        result = handle_task_error(
-            task_id=task.id,
-            execution_id=execution.id,
-            error_message="Task failed with exception",
-        )
+        with patch("apps.tasks.tasks_system._claim_task", side_effect=RuntimeError("db hiccup")):
+            result = execute_db_task(task_id=task.id)
 
         task.refresh_from_db()
-
-        # Verify attempts was incremented
-        assert task.attempts == 1, "Attempts should be incremented when called with task_id"
-        assert task.status == "failed"
-        assert task.error_message == "Task failed with exception"
         assert result["status"] == "error"
+        assert "db hiccup" in result["error"]
+        assert task.status == "pending"
+        assert task.attempts == 0
+        assert not TaskExecution.objects.filter(task=task).exists()
 
 
 # =============================================================================
