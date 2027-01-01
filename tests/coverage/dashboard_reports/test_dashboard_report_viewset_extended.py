@@ -369,7 +369,8 @@ def test_get_chart_data_sets_kind_on_charts():
     When _get_date_range_and_kind returns valid data, get_chart_data calls
     _prepare_chart_querysets and _format_chart_result, then attaches the correct 'kind'
     to both chart dicts.  We mock at the _format_chart_result boundary so we don't need
-    to replicate the full generate_series QuerySet chain.
+    to replicate the full generate_series QuerySet chain.  request is None so this
+    intentionally exercises the request-less legacy generate_series fallback.
     """
     from apps.dashboard_reports.viewsets.dashboard_report import DashboardReportViewSet
 
@@ -377,7 +378,7 @@ def test_get_chart_data_sets_kind_on_charts():
     end = datetime(2025, 5, 10, tzinfo=UTC)
 
     vs = _make_viewset_with_dates(start, end)
-    vs.request = MagicMock()
+    vs.request = None
     vs.filter_backends = []
 
     # Fake the chart structure that _format_chart_result would produce
