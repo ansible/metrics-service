@@ -5,6 +5,8 @@ This module provides extensive coverage for the main URL configuration,
 including URL pattern resolution, view integration, and routing behavior.
 """
 
+from unittest.mock import patch
+
 import pytest
 from django.test import Client, TestCase
 from django.urls import NoReverseMatch, resolve, reverse
@@ -26,7 +28,8 @@ class TestHealthURLsIntegration(TestCase):
         assert resolver_match is not None
         assert resolver_match.url_name == "health"
 
-    def test_health_endpoint_response(self):
+    @patch("apps.core.views.health.close_old_connections")
+    def test_health_endpoint_response(self, mock_close):
         """Test that the health endpoint returns 200."""
         response = self.client.get("/health/")
         assert response.status_code == 200

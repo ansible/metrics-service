@@ -13,26 +13,41 @@ from rest_framework.test import APIClient
 class TestHealthEndpoint:
     """Test cases for /health endpoint."""
 
-    def test_health_check_returns_200_when_database_is_healthy(self, client, db):
+    @patch("apps.core.views.health.close_old_connections")
+    def test_health_check_returns_200_when_database_is_healthy(self, mock_close, client, db):
         """Test that health endpoint returns 200 when database is accessible."""
         response = client.get("/health/")
         assert response.status_code == status.HTTP_200_OK
 
-    def test_health_check_returns_correct_json_structure(self, client, db):
+    @patch("apps.core.views.health.close_old_connections")
+    def test_health_check_returns_correct_json_structure(self, mock_close, client, db):
         """Test that health endpoint returns correct JSON structure when healthy."""
         response = client.get("/health/")
         json_response = response.json()
         assert json_response["status"] == "good"
         assert json_response["checks"]["database"] == "ok"
 
-    def test_health_check_returns_503_when_database_fails(self, client, db):
+    @patch("apps.core.views.health.close_old_connections")
+    def test_health_check_returns_503_when_database_fails(self, mock_close, client, db):
         """Test that health endpoint returns 503 when database connection fails."""
 
         with patch("django.db.connection.ensure_connection", side_effect=Exception("DB Error")):
             response = client.get("/health/")
             assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
 
-    def test_health_check_works_without_authentication(self, client, db):
+    @pytest.mark.django_db
+    @patch("apps.core.views.health.connection")
+    def test_health_check_probes_reused_database_connection(self, mock_connection, client):
+        """Test that the database check executes a query on an existing connection."""
+        response = client.get("/health/")
+
+        assert response.status_code == status.HTTP_200_OK
+        mock_connection.ensure_connection.assert_called_once_with()
+        mock_cursor = mock_connection.cursor.return_value.__enter__.return_value
+        mock_cursor.execute.assert_called_once_with("SELECT 1")
+
+    @patch("apps.core.views.health.close_old_connections")
+    def test_health_check_works_without_authentication(self, mock_close, client, db):
         """Test that health endpoint doesn't require authentication."""
         response = client.get("/health/")
         json_response = response.json()

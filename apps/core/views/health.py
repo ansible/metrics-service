@@ -47,9 +47,13 @@ class HealthView(AnsibleBaseView):
 
         # Database check
         try:
-            # Close any stale connections before health check
+            # Close expired or known-unusable connections before probing the database.
             close_old_connections()
             connection.ensure_connection()
+            # ensure_connection() only checks whether Django has a connection object.
+            # Execute a query to validate a reused socket as well.
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
             health_status["checks"]["database"] = "ok"
         except Exception as e:
             health_status["status"] = STATUS_DEGRADED
